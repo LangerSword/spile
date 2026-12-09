@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata]
-       spile forward <model.gguf> --tokens ID,ID,... [-n N]";
+       spile forward <model.gguf> --tokens ID,ID,... [-n N] [--ctx N]
+                     [-p TEXT] [-n N] [--ctx N]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
             let mut tokens: Vec<u32> = Vec::new();
             let mut prompt_text: Option<String> = None;
             let mut n_new = 0usize;
+            let mut ctx: Option<usize> = None;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
                     },
                     "-p" => prompt_text = it.next().cloned(),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()),
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
                         eprintln!("unknown flag {other}\n{USAGE}");
@@ -67,7 +70,7 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
-            match forward(&path, prompt_text.as_deref(), &tokens, n_new) {
+            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -91,12 +94,16 @@ fn forward(
     prompt_text: Option<&str>,
     prompt_ids: &[u32],
     n_new: usize,
+    ctx: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let model = spile::model::Model::load(&g)?;
     let tok = spile::tokenizer::Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
-    let mut cache = spile::model::KvCache::new(&model.cfg);
+    let mut cache = match ctx {
+        Some(n) => spile::model::KvCache::with_ctx(&model.cfg, n),
+        None => spile::model::KvCache::new(&model.cfg),
+    };
 
     let prompt: Vec<u32> = match prompt_text {
         Some(text) => tok.encode(text, true),
@@ -110,12 +117,23 @@ fn forward(
         pos += 1;
     }
     print!("{}", tok.decode(&prompt, false));
+    let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
     for _ in 0..n_new {
         ids.push(next);
         print!("{}", tok.decode(&[next], false));
         use std::io::Write;
         std::io::stdout().flush().ok();
-        next = spile::model::argmax(&model.forward(next, pos, &mut cache)) as u32;
+        let logits = model.forward(next, pos, &mut cache);
+        if debug_margin {
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            eprintln!(
+                "step {pos} best {} ({:.6}) second {} ({:.6}) margin {:.6}",
+                order[0], logits[order[0]], order[1], logits[order[1]],
+                logits[order[0]] - logits[order[1]]
+            );
+        }
+        next = spile::model::argmax(&logits) as u32;
         pos += 1;
     }
     println!();

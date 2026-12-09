@@ -111,16 +111,28 @@ pub struct KvCache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
     len: usize,
+    ctx: usize,
+    row: usize,
 }
 
 impl KvCache {
     pub fn new(cfg: &ModelConfig) -> Self {
+        Self::with_ctx(cfg, cfg.ctx)
+    }
+
+    pub fn with_ctx(cfg: &ModelConfig, ctx: usize) -> Self {
         let row = cfg.n_kv_heads * cfg.head_dim;
         Self {
-            k: vec![vec![0.0; cfg.ctx * row]; cfg.n_layers],
-            v: vec![vec![0.0; cfg.ctx * row]; cfg.n_layers],
+            k: vec![vec![0.0; ctx * row]; cfg.n_layers],
+            v: vec![vec![0.0; ctx * row]; cfg.n_layers],
             len: 0,
+            ctx,
+            row,
         }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.ctx
     }
 
     pub fn len(&self) -> usize {
@@ -197,7 +209,7 @@ impl Model {
 
     /// One token through the whole network; returns the vocab logits.
     pub fn forward(&self, token: u32, pos: usize, cache: &mut KvCache) -> Vec<f32> {
-        assert!(pos < self.cfg.ctx, "position past the context");
+        assert!(pos < cache.capacity(), "position past the cache");
         assert_eq!(pos, cache.len, "the cache must hold exactly the previous positions");
         let c = &self.cfg;
         let mut h = vec![0.0f32; c.hidden];
@@ -205,7 +217,7 @@ impl Model {
         self.token_embd.row(token as usize, &mut h);
 
         let rope = Rope { theta: c.theta, n_rot: c.rope_dim };
-        let kv_row = c.n_kv_heads * c.head_dim;
+        let kv_row = cache.row;
         let mut x = vec![0.0f32; c.hidden];
         for (li, layer) in self.layers.iter().enumerate() {
             rmsnorm(&h, &layer.attn_norm, c.eps, &mut x);
