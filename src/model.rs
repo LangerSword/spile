@@ -1,5 +1,9 @@
 //! Loading a llama-family GGUF into tensors, and running its forward pass.
 
+use std::sync::Arc;
+
+use memmap2::Mmap;
+
 use crate::gguf::{Gguf, GgufError};
 use crate::ops::{rmsnorm, silu, softmax, Rope};
 use crate::quant::GgmlType;
@@ -177,7 +181,14 @@ impl KvCache {
     }
 }
 
-fn load_qt(g: &Gguf, name: &str) -> Result<Qt, ModelError> {
+/// Where a loader reads tensor bytes from: a copied buffer or a shared mapping.
+#[derive(Clone)]
+enum Source {
+    Copy,
+    Mapped(Arc<Mmap>),
+}
+
+fn load_qt(src: &Source, g: &Gguf, name: &str) -> Result<Qt, ModelError> {
     let info = g.tensor(name).ok_or(ModelError::Missing("a model tensor"))?;
     // 2D is a plain matrix; 3D stacks one matrix per expert along the row axis.
     let (rows, cols) = match info.dims.as_slice() {
@@ -185,9 +196,17 @@ fn load_qt(g: &Gguf, name: &str) -> Result<Qt, ModelError> {
         [cols, rows, extra] => ((*rows * *extra) as usize, *cols as usize),
         _ => return Err(ModelError::BadShape { name: name.to_string() }),
     };
-    let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
-    Qt::from_parts(info.ty, rows, cols, data.to_vec())
-        .ok_or_else(|| ModelError::BadShape { name: name.to_string() })
+    let qt = match src {
+        Source::Copy => {
+            let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
+            Qt::from_parts(info.ty, rows, cols, data.to_vec())
+        }
+        Source::Mapped(map) => {
+            let (start, _) = g.tensor_location(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
+            Qt::from_mapped(info.ty, rows, cols, map.clone(), start)
+        }
+    };
+    qt.ok_or_else(|| ModelError::BadShape { name: name.to_string() })
 }
 
 /// A 1D tensor (a norm weight) as f32.
@@ -201,12 +220,23 @@ fn load_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, ModelError> {
 }
 
 impl Model {
+    /// Load every tensor into memory.
     pub fn load(g: &Gguf) -> Result<Self, ModelError> {
+        Self::load_from(&Source::Copy, g)
+    }
+
+    /// Load with the tensors read straight from a mapped file: nothing is copied,
+    /// pages are read on demand and can be evicted, so the model may exceed RAM.
+    pub fn load_mapped(g: &Gguf, map: Arc<Mmap>) -> Result<Self, ModelError> {
+        Self::load_from(&Source::Mapped(map), g)
+    }
+
+    fn load_from(src: &Source, g: &Gguf) -> Result<Self, ModelError> {
         let cfg = ModelConfig::from_gguf(g)?;
-        let token_embd = load_qt(g, "token_embd.weight")?;
+        let token_embd = load_qt(src, g, "token_embd.weight")?;
         let output_norm = load_vec(g, "output_norm.weight")?;
         let output = if g.tensor("output.weight").is_some() {
-            load_qt(g, "output.weight")?
+            load_qt(src, g, "output.weight")?
         } else {
             // Tied embeddings: the lm head is the embedding matrix transposed.
             let d = g.tensor_data("token_embd.weight").ok_or(ModelError::Missing("token_embd.weight"))?;
@@ -230,18 +260,18 @@ impl Model {
             let mlp = if cfg.n_experts > 0 {
                 let shared = if g.tensor(&p("ffn_gate_shexp.weight")).is_some() {
                     Some((
-                        load_qt(g, &p("ffn_gate_shexp.weight"))?,
-                        load_qt(g, &p("ffn_up_shexp.weight"))?,
-                        load_qt(g, &p("ffn_down_shexp.weight"))?,
+                        load_qt(src, g, &p("ffn_gate_shexp.weight"))?,
+                        load_qt(src, g, &p("ffn_up_shexp.weight"))?,
+                        load_qt(src, g, &p("ffn_down_shexp.weight"))?,
                     ))
                 } else {
                     None
                 };
                 Mlp::Moe(Box::new(MoeLayer {
-                    router: load_qt(g, &p("ffn_gate_inp.weight"))?,
-                    w_gate_exps: load_qt(g, &p("ffn_gate_exps.weight"))?,
-                    w_up_exps: load_qt(g, &p("ffn_up_exps.weight"))?,
-                    w_down_exps: load_qt(g, &p("ffn_down_exps.weight"))?,
+                    router: load_qt(src, g, &p("ffn_gate_inp.weight"))?,
+                    w_gate_exps: load_qt(src, g, &p("ffn_gate_exps.weight"))?,
+                    w_up_exps: load_qt(src, g, &p("ffn_up_exps.weight"))?,
+                    w_down_exps: load_qt(src, g, &p("ffn_down_exps.weight"))?,
                     n_expert: cfg.n_experts,
                     n_used: cfg.n_experts_used,
                     ffn_expert: cfg.ffn_expert,
@@ -249,17 +279,17 @@ impl Model {
                 }))
             } else {
                 Mlp::Dense {
-                    w_gate: load_qt(g, &p("ffn_gate.weight"))?,
-                    w_up: load_qt(g, &p("ffn_up.weight"))?,
-                    w_down: load_qt(g, &p("ffn_down.weight"))?,
+                    w_gate: load_qt(src, g, &p("ffn_gate.weight"))?,
+                    w_up: load_qt(src, g, &p("ffn_up.weight"))?,
+                    w_down: load_qt(src, g, &p("ffn_down.weight"))?,
                 }
             };
             layers.push(Layer {
                 attn_norm: load_vec(g, &p("attn_norm.weight"))?,
-                wq: load_qt(g, &p("attn_q.weight"))?,
-                wk: load_qt(g, &p("attn_k.weight"))?,
-                wv: load_qt(g, &p("attn_v.weight"))?,
-                wo: load_qt(g, &p("attn_output.weight"))?,
+                wq: load_qt(src, g, &p("attn_q.weight"))?,
+                wk: load_qt(src, g, &p("attn_k.weight"))?,
+                wv: load_qt(src, g, &p("attn_v.weight"))?,
+                wo: load_qt(src, g, &p("attn_output.weight"))?,
                 ffn_norm: load_vec(g, &p("ffn_norm.weight"))?,
                 mlp,
             });

@@ -6,8 +6,7 @@ use std::process::ExitCode;
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata]
-       spile forward <model.gguf> --tokens ID,ID,... [-n N] [--ctx N]
-                     [-p TEXT] [-n N] [--ctx N]";
+       spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +44,7 @@ fn main() -> ExitCode {
             let mut prompt_text: Option<String> = None;
             let mut n_new = 0usize;
             let mut ctx: Option<usize> = None;
+            let mut use_mmap = false;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -55,6 +55,7 @@ fn main() -> ExitCode {
                     "-p" => prompt_text = it.next().cloned(),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()),
+                    "--mmap" => use_mmap = true,
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
                         eprintln!("unknown flag {other}\n{USAGE}");
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
-            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx) {
+            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx, use_mmap) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -95,10 +96,15 @@ fn forward(
     prompt_ids: &[u32],
     n_new: usize,
     ctx: Option<usize>,
+    use_mmap: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
-    let model = spile::model::Model::load(&g)?;
+    let model = if use_mmap {
+        spile::model::Model::load_mapped(&g, file.mapping())?
+    } else {
+        spile::model::Model::load(&g)?
+    };
     let tok = spile::tokenizer::Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
     let mut cache = match ctx {
         Some(n) => spile::model::KvCache::with_ctx(&model.cfg, n),

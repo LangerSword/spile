@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -165,6 +166,8 @@ pub struct Gguf<'a> {
     metadata: Vec<(String, Value)>,
     tensors: Vec<TensorInfo>,
     data: &'a [u8],
+    /// Offset of the tensor data section from the start of the file.
+    data_start: usize,
     alignment: usize,
 }
 
@@ -230,7 +233,7 @@ impl<'a> Gguf<'a> {
             let _ = end;
         }
 
-        Ok(Self { version, metadata, tensors, data, alignment })
+        Ok(Self { version, metadata, tensors, data, data_start, alignment })
     }
 
     pub fn alignment(&self) -> usize {
@@ -268,11 +271,18 @@ impl<'a> Gguf<'a> {
         let start = t.offset as usize;
         Some(&self.data[start..start + n])
     }
+
+    /// Absolute byte range of one tensor in the file: `(start, len)`.
+    pub fn tensor_location(&self, name: &str) -> Option<(usize, usize)> {
+        let t = self.tensor(name)?;
+        let n = t.n_bytes()?;
+        Some((self.data_start + t.offset as usize, n))
+    }
 }
 
 /// A memory-mapped GGUF file.
 pub struct GgufFile {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
 }
 
 impl GgufFile {
@@ -282,11 +292,16 @@ impl GgufFile {
         // this handle. Concurrent truncation by another process is the usual
         // mmap hazard; the engine treats a changed file as a fatal error.
         let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self { mmap })
+        Ok(Self { mmap: Arc::new(mmap) })
     }
 
     pub fn parse(&self) -> Result<Gguf<'_>, GgufError> {
         Gguf::parse(&self.mmap)
+    }
+
+    /// The shared mapping, for tensors that read straight from the file instead of copying.
+    pub fn mapping(&self) -> Arc<Mmap> {
+        self.mmap.clone()
     }
 }
 

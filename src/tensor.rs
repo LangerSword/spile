@@ -1,6 +1,38 @@
 //! Quantized tensors and the matvec kernels that read them.
 
+use std::sync::Arc;
+
+use memmap2::Mmap;
+
 use crate::quant::{dequantize, GgmlType};
+
+/// Where a tensor's bytes live.
+#[derive(Clone)]
+pub enum Storage {
+    /// Copied into memory at load.
+    Owned(Vec<u8>),
+    /// A window of a mapped file: the OS pages it in on demand and can evict it,
+    /// which is what makes a model bigger than RAM runnable.
+    Mapped { map: Arc<Mmap>, start: usize, len: usize },
+}
+
+impl Storage {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped { map, start, len } => &map[*start..*start + *len],
+        }
+    }
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(v) => write!(f, "Owned({} bytes)", v.len()),
+            Self::Mapped { start, len, .. } => write!(f, "Mapped({start}..{}, {} bytes)", start + len, len),
+        }
+    }
+}
 
 /// A 2D tensor kept in its quantized form: `rows` output rows of `cols` values each.
 ///
@@ -11,7 +43,7 @@ pub struct Qt {
     ty: GgmlType,
     rows: usize,
     cols: usize,
-    data: Vec<u8>,
+    data: Storage,
 }
 
 impl Qt {
@@ -22,7 +54,17 @@ impl Qt {
         if data.len() != row_bytes.checked_mul(rows)? {
             return None;
         }
-        Some(Self { ty, rows, cols, data })
+        Some(Self { ty, rows, cols, data: Storage::Owned(data) })
+    }
+
+    /// Build over a window of a mapped file: no copy, pages read on demand.
+    pub fn from_mapped(ty: GgmlType, rows: usize, cols: usize, map: Arc<Mmap>, start: usize) -> Option<Self> {
+        let row_bytes = ty.n_bytes_for(cols)?;
+        let len = row_bytes.checked_mul(rows)?;
+        if start.checked_add(len)? > map.len() {
+            return None;
+        }
+        Some(Self { ty, rows, cols, data: Storage::Mapped { map, start, len } })
     }
 
     pub fn ty(&self) -> GgmlType {
@@ -38,7 +80,7 @@ impl Qt {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
     }
 
     /// Dequantize one row into `out` (`out.len() == cols`).
@@ -47,7 +89,8 @@ impl Qt {
         assert_eq!(out.len(), self.cols, "row buffer has the wrong length");
         let (block_elems, block_bytes) = self.ty.block();
         let blocks = self.cols / block_elems;
-        let row = &self.data[r * blocks * block_bytes..(r + 1) * blocks * block_bytes];
+        let data = self.data.as_slice();
+        let row = &data[r * blocks * block_bytes..(r + 1) * blocks * block_bytes];
         for b in 0..blocks {
             dequantize(self.ty, &row[b * block_bytes..(b + 1) * block_bytes], &mut out[b * block_elems..(b + 1) * block_elems])
                 .expect("row data validated at construction");
@@ -67,10 +110,11 @@ impl Qt {
         let (block_elems, block_bytes) = self.ty.block();
         let blocks_per_row = self.cols / block_elems;
         let row_bytes = blocks_per_row * block_bytes;
+        let data = self.data.as_slice();
         // The largest block this engine knows is a Q4_K super-block.
         let mut scratch = [0.0f32; 256];
         for (r, o) in out.iter_mut().enumerate() {
-            let row = &self.data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
+            let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
             let mut sum = 0.0;
             for b in 0..blocks_per_row {
                 let dst = &mut scratch[..block_elems];

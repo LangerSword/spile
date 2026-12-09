@@ -196,11 +196,25 @@ fn build_fixture() -> Vec<u8> {
     w.finish(n_kv)
 }
 
+/// The fixture file at a stable path, written exactly once per process.
+/// A rename (not a rewrite in place) keeps a concurrent mapping valid.
+fn fixture_path() -> std::path::PathBuf {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/moe-fixture.gguf");
+        let tmp = path.with_extension("gguf.tmp");
+        std::fs::write(&tmp, build_fixture()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        path
+    })
+    .clone()
+}
+
 #[test]
 fn runs_a_synthetic_moe_model() {
     // Kept at a stable path so the llama.cpp parity run can use the same file.
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/moe-fixture.gguf");
-    std::fs::write(&path, build_fixture()).unwrap();
+    let path = fixture_path();
 
     let file = GgufFile::open(&path).unwrap();
     let g: Gguf = file.parse().unwrap();
@@ -220,4 +234,22 @@ fn runs_a_synthetic_moe_model() {
     let logits2 = model.forward(6, 0, &mut cache2);
     assert_ne!(argmax(&logits), usize::MAX);
     assert_ne!(logits, logits2);
+}
+
+#[test]
+fn a_mapped_model_computes_the_same_logits_as_a_copied_one() {
+    let path = fixture_path();
+    let file = GgufFile::open(&path).unwrap();
+    let g = file.parse().unwrap();
+
+    let copied = Model::load(&g).unwrap();
+    let mapped = Model::load_mapped(&g, file.mapping()).unwrap();
+
+    let mut c1 = KvCache::new(&copied.cfg);
+    let mut c2 = KvCache::new(&mapped.cfg);
+    for (pos, token) in [5u32, 17, 42, 3].into_iter().enumerate() {
+        let a = copied.forward(token, pos, &mut c1);
+        let b = mapped.forward(token, pos, &mut c2);
+        assert_eq!(a, b, "logits differ at position {pos}");
+    }
 }
