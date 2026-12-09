@@ -118,11 +118,12 @@ fn forward(
     }
     print!("{}", tok.decode(&prompt, false));
     let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
+    let mut raw_out = std::io::stdout();
     for _ in 0..n_new {
         ids.push(next);
-        print!("{}", tok.decode(&[next], false));
         use std::io::Write;
-        std::io::stdout().flush().ok();
+        raw_out.write_all(&tok.decode_bytes(&[next], false)).ok();
+        raw_out.flush().ok();
         let logits = model.forward(next, pos, &mut cache);
         if debug_margin {
             let mut order: Vec<usize> = (0..logits.len()).collect();

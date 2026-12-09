@@ -238,33 +238,35 @@ impl Tokenizer {
         }
     }
 
-    /// Detokenize; special tokens are dropped unless `special` is set.
-    pub fn decode(&self, ids: &[u32], special: bool) -> String {
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut out = String::new();
+    /// Detokenize to raw bytes; special tokens are dropped unless `special` is set.
+    /// Bytes, not text: a byte-fallback token can be half of a UTF-8 sequence.
+    pub fn decode_bytes(&self, ids: &[u32], special: bool) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
         for &id in ids {
             let Some(piece) = self.piece(id) else { continue };
             let ty = self.types[id as usize];
             if ty == TOKEN_TYPE_BYTE {
                 if let Some(hex) = piece.strip_prefix("<0x").and_then(|p| p.strip_suffix('>')) {
                     if let Ok(b) = u8::from_str_radix(hex, 16) {
-                        bytes.push(b);
+                        out.push(b);
                         continue;
                     }
                 }
             }
-            out.push_str(&String::from_utf8_lossy(&bytes));
-            bytes.clear();
             if ty == TOKEN_TYPE_CONTROL {
                 if special {
-                    out.push_str(piece);
+                    out.extend_from_slice(piece.as_bytes());
                 }
                 continue;
             }
-            out.push_str(piece);
+            out.extend_from_slice(piece.replace(ESCAPED_SPACE, " ").as_bytes());
         }
-        out.push_str(&String::from_utf8_lossy(&bytes));
-        out.replace(ESCAPED_SPACE, " ")
+        out
+    }
+
+    /// Detokenize to text, replacing any invalid UTF-8 with U+FFFD.
+    pub fn decode(&self, ids: &[u32], special: bool) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids, special)).into_owned()
     }
 }
 
@@ -329,6 +331,23 @@ mod tests {
         let z = b'z' as usize;
         assert_eq!(ids[2..], [2 + z as u32]);
         assert_eq!(t.decode(&ids, false), " az");
+    }
+
+    #[test]
+    fn decode_keeps_raw_bytes_until_the_end() {
+        let mut pieces = vec!["▁".to_string(), "hi".to_string()];
+        let mut scores = vec![0.0, 0.0];
+        let mut types = vec![1, 1];
+        for p in ["<0xD3>", "<0x81>"] {
+            pieces.push(p.to_string());
+            scores.push(0.0);
+            types.push(TOKEN_TYPE_BYTE);
+        }
+        let t = Tokenizer::from_parts(pieces, scores, types, None, None, None);
+        // 0xD3 0x81 is only valid UTF-8 as part of a longer sequence: bytes must survive.
+        assert_eq!(t.decode_bytes(&[0, 1, 2, 3], false), b" hi\xd3\x81".to_vec());
+        // A lone 0xD3 is invalid UTF-8, so as text it comes back as a replacement character.
+        assert!(t.decode(&[2], false).contains('\u{FFFD}'));
     }
 
     #[test]

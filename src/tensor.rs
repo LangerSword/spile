@@ -56,14 +56,21 @@ impl Qt {
 
     /// `out[r] = dot(row r, x)` for a single token vector.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        self.matvec_rows(0, x, out);
+    }
+
+    /// `out[r] = dot(row start + r, x)`: one matvec over a window of rows, for
+    /// tensors that stack several matrices (experts) along the row axis.
+    pub fn matvec_rows(&self, start: usize, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
-        assert_eq!(out.len(), self.rows, "matvec output has the wrong length");
+        assert!(start + out.len() <= self.rows, "matvec row window out of range");
         let (block_elems, block_bytes) = self.ty.block();
         let blocks_per_row = self.cols / block_elems;
+        let row_bytes = blocks_per_row * block_bytes;
         // The largest block this engine knows is a Q4_K super-block.
         let mut scratch = [0.0f32; 256];
-        for r in 0..self.rows {
-            let row = &self.data[r * blocks_per_row * block_bytes..(r + 1) * blocks_per_row * block_bytes];
+        for (r, o) in out.iter_mut().enumerate() {
+            let row = &self.data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
             let mut sum = 0.0;
             for b in 0..blocks_per_row {
                 let dst = &mut scratch[..block_elems];
@@ -76,7 +83,7 @@ impl Qt {
                 let xs = &x[b * block_elems..(b + 1) * block_elems];
                 sum += dst.iter().zip(xs).map(|(w, v)| w * v).sum::<f32>();
             }
-            out[r] = sum;
+            *o = sum;
         }
     }
 }
@@ -164,6 +171,20 @@ mod tests {
         let mut out = [0.0; 3];
         w.row(1, &mut out);
         assert_eq!(out, [4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn matvec_rows_reads_a_window_of_rows() {
+        let w = Qt::from_parts(
+            GgmlType::F32,
+            3,
+            2,
+            f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        )
+        .unwrap();
+        let mut out = [0.0; 2];
+        w.matvec_rows(1, &[1.0, 1.0], &mut out);
+        assert_eq!(out, [7.0, 11.0]);
     }
 
     #[test]

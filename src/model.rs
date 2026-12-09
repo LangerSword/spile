@@ -41,6 +41,12 @@ pub struct ModelConfig {
     /// How many values of each head are rotated.
     pub rope_dim: usize,
     pub ffn: usize,
+    /// Routed experts per layer, 0 for a dense model.
+    pub n_experts: usize,
+    /// Experts a token is routed to.
+    pub n_experts_used: usize,
+    /// Per-expert feed-forward width.
+    pub ffn_expert: usize,
     pub eps: f32,
     pub theta: f32,
     pub vocab: usize,
@@ -68,6 +74,8 @@ impl ModelConfig {
             return Err(ModelError::BadShape { name: "attention head count".into() });
         }
         let head_dim = hidden / n_heads;
+        let ffn = u32_key("llama.feed_forward_length")? as usize;
+        let n_experts = opt_u32("llama.expert_count").map(|v| v as usize).unwrap_or(0);
         Ok(Self {
             n_layers,
             hidden,
@@ -75,13 +83,40 @@ impl ModelConfig {
             n_kv_heads: opt_u32("llama.attention.head_count_kv").map(|v| v as usize).unwrap_or(n_heads),
             head_dim,
             rope_dim: opt_u32("llama.rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
-            ffn: u32_key("llama.feed_forward_length")? as usize,
+            ffn,
+            n_experts,
+            n_experts_used: opt_u32("llama.expert_used_count").map(|v| v as usize).unwrap_or(0),
+            ffn_expert: opt_u32("llama.expert_feed_forward_length").map(|v| v as usize).unwrap_or(ffn),
             eps: f32_key("llama.attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
             theta: f32_key("llama.rope.freq_base").unwrap_or(10_000.0),
             vocab,
             ctx: opt_u32("llama.context_length").map(|v| v as usize).unwrap_or(4096),
         })
     }
+}
+
+/// The routed-expert half of a block.
+struct MoeLayer {
+    router: Qt,
+    /// Stacked experts; expert `e` owns rows `e * ffn_expert ..`.
+    w_gate_exps: Qt,
+    w_up_exps: Qt,
+    w_down_exps: Qt,
+    n_expert: usize,
+    n_used: usize,
+    ffn_expert: usize,
+    /// An always-on shared expert, added on top of the routed ones.
+    shared: Option<(Qt, Qt, Qt)>,
+}
+
+/// The feed-forward half of a block: one dense MLP or a routed MoE.
+enum Mlp {
+    Dense {
+        w_gate: Qt,
+        w_up: Qt,
+        w_down: Qt,
+    },
+    Moe(Box<MoeLayer>),
 }
 
 /// One transformer block, weights kept quantized.
@@ -92,9 +127,7 @@ struct Layer {
     wv: Qt,
     wo: Qt,
     ffn_norm: Vec<f32>,
-    w_gate: Qt,
-    w_up: Qt,
-    w_down: Qt,
+    mlp: Mlp,
 }
 
 pub struct Model {
@@ -146,11 +179,14 @@ impl KvCache {
 
 fn load_qt(g: &Gguf, name: &str) -> Result<Qt, ModelError> {
     let info = g.tensor(name).ok_or(ModelError::Missing("a model tensor"))?;
-    if info.dims.len() != 2 {
-        return Err(ModelError::BadShape { name: name.to_string() });
-    }
+    // 2D is a plain matrix; 3D stacks one matrix per expert along the row axis.
+    let (rows, cols) = match info.dims.as_slice() {
+        [cols, rows] => (*rows as usize, *cols as usize),
+        [cols, rows, extra] => ((*rows * *extra) as usize, *cols as usize),
+        _ => return Err(ModelError::BadShape { name: name.to_string() }),
+    };
     let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
-    Qt::from_parts(info.ty, info.dims[1] as usize, info.dims[0] as usize, data.to_vec())
+    Qt::from_parts(info.ty, rows, cols, data.to_vec())
         .ok_or_else(|| ModelError::BadShape { name: name.to_string() })
 }
 
@@ -191,6 +227,33 @@ impl Model {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{i}.{s}");
+            let mlp = if cfg.n_experts > 0 {
+                let shared = if g.tensor(&p("ffn_gate_shexp.weight")).is_some() {
+                    Some((
+                        load_qt(g, &p("ffn_gate_shexp.weight"))?,
+                        load_qt(g, &p("ffn_up_shexp.weight"))?,
+                        load_qt(g, &p("ffn_down_shexp.weight"))?,
+                    ))
+                } else {
+                    None
+                };
+                Mlp::Moe(Box::new(MoeLayer {
+                    router: load_qt(g, &p("ffn_gate_inp.weight"))?,
+                    w_gate_exps: load_qt(g, &p("ffn_gate_exps.weight"))?,
+                    w_up_exps: load_qt(g, &p("ffn_up_exps.weight"))?,
+                    w_down_exps: load_qt(g, &p("ffn_down_exps.weight"))?,
+                    n_expert: cfg.n_experts,
+                    n_used: cfg.n_experts_used,
+                    ffn_expert: cfg.ffn_expert,
+                    shared,
+                }))
+            } else {
+                Mlp::Dense {
+                    w_gate: load_qt(g, &p("ffn_gate.weight"))?,
+                    w_up: load_qt(g, &p("ffn_up.weight"))?,
+                    w_down: load_qt(g, &p("ffn_down.weight"))?,
+                }
+            };
             layers.push(Layer {
                 attn_norm: load_vec(g, &p("attn_norm.weight"))?,
                 wq: load_qt(g, &p("attn_q.weight"))?,
@@ -198,9 +261,7 @@ impl Model {
                 wv: load_qt(g, &p("attn_v.weight"))?,
                 wo: load_qt(g, &p("attn_output.weight"))?,
                 ffn_norm: load_vec(g, &p("ffn_norm.weight"))?,
-                w_gate: load_qt(g, &p("ffn_gate.weight"))?,
-                w_up: load_qt(g, &p("ffn_up.weight"))?,
-                w_down: load_qt(g, &p("ffn_down.weight"))?,
+                mlp,
             });
         }
 
@@ -264,15 +325,62 @@ impl Model {
             }
 
             rmsnorm(&h, &layer.ffn_norm, c.eps, &mut x);
-            let mut gate = vec![0.0f32; c.ffn];
-            let mut up = vec![0.0f32; c.ffn];
-            layer.w_gate.matvec(&x, &mut gate);
-            layer.w_up.matvec(&x, &mut up);
-            for (g, u) in gate.iter_mut().zip(&up) {
-                *g = silu(*g) * u;
-            }
-            let mut ffn_out = vec![0.0f32; c.hidden];
-            layer.w_down.matvec(&gate, &mut ffn_out);
+            let ffn_out = match &layer.mlp {
+                Mlp::Dense { w_gate, w_up, w_down } => {
+                    let mut gate = vec![0.0f32; c.ffn];
+                    let mut up = vec![0.0f32; c.ffn];
+                    w_gate.matvec(&x, &mut gate);
+                    w_up.matvec(&x, &mut up);
+                    for (g, u) in gate.iter_mut().zip(&up) {
+                        *g = silu(*g) * u;
+                    }
+                    let mut out = vec![0.0f32; c.hidden];
+                    w_down.matvec(&gate, &mut out);
+                    out
+                }
+                Mlp::Moe(m) => {
+                    let MoeLayer { router, w_gate_exps, w_up_exps, w_down_exps, n_expert, n_used, ffn_expert, shared } = &**m;
+                    let mut probs = vec![0.0f32; *n_expert];
+                    router.matvec(&x, &mut probs);
+                    softmax(&mut probs);
+                    let mut order: Vec<usize> = (0..*n_expert).collect();
+                    order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+                    let picked = &order[..*n_used];
+                    // llama.cpp renormalizes the top-k weights by default.
+                    let total: f32 = picked.iter().map(|&e| probs[e]).sum();
+                    let mut out = vec![0.0f32; c.hidden];
+                    let mut gate = vec![0.0f32; *ffn_expert];
+                    let mut up = vec![0.0f32; *ffn_expert];
+                    let mut down = vec![0.0f32; c.hidden];
+                    for &e in picked {
+                        let w = probs[e] / total;
+                        w_gate_exps.matvec_rows(e * ffn_expert, &x, &mut gate);
+                        w_up_exps.matvec_rows(e * ffn_expert, &x, &mut up);
+                        for (g, u) in gate.iter_mut().zip(&up) {
+                            *g = silu(*g) * u;
+                        }
+                        w_down_exps.matvec_rows(e * c.hidden, &gate, &mut down);
+                        for (o, d) in out.iter_mut().zip(&down) {
+                            *o += w * d;
+                        }
+                    }
+                    if let Some((sg, su, sd)) = shared {
+                        let mut gate = vec![0.0f32; c.ffn];
+                        let mut up = vec![0.0f32; c.ffn];
+                        sg.matvec(&x, &mut gate);
+                        su.matvec(&x, &mut up);
+                        for (g, u) in gate.iter_mut().zip(&up) {
+                            *g = silu(*g) * u;
+                        }
+                        let mut out_sh = vec![0.0f32; c.hidden];
+                        sd.matvec(&gate, &mut out_sh);
+                        for (o, s) in out.iter_mut().zip(&out_sh) {
+                            *o += s;
+                        }
+                    }
+                    out
+                }
+            };
             for (h_i, f) in h.iter_mut().zip(&ffn_out) {
                 *h_i += f;
             }
