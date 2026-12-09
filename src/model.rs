@@ -104,9 +104,6 @@ pub struct Model {
     /// The lm head; the token embedding transposed when the file ties them.
     output: Qt,
     layers: Vec<Layer>,
-    /// Token pieces from the vocabulary, for detokenizing ids back to text.
-    pieces: Vec<String>,
-    piece_types: Vec<i32>,
 }
 
 /// Per-layer key/value history for one sequence.
@@ -195,20 +192,7 @@ impl Model {
             });
         }
 
-        let pieces = g
-            .get("tokenizer.ggml.tokens")
-            .and_then(|v| v.as_str_array())
-            .unwrap_or_default()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let piece_types = g
-            .get("tokenizer.ggml.token_type")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().map(|v| match v { crate::gguf::Value::I32(t) => *t, _ => 1 }).collect())
-            .unwrap_or_default();
-
-        Ok(Self { cfg, token_embd, output_norm, output, layers, pieces, piece_types })
+        Ok(Self { cfg, token_embd, output_norm, output, layers })
     }
 
     /// One token through the whole network; returns the vocab logits.
@@ -288,24 +272,6 @@ impl Model {
         let mut logits = vec![0.0f32; c.vocab];
         self.output.matvec(&normed, &mut logits);
         logits
-    }
-
-    /// The token text, for comparing generated ids against a reference decoder.
-    pub fn token_text(&self, id: u32) -> Option<String> {
-        let piece = self.pieces.get(id as usize)?;
-        let ty = self.piece_types.get(id as usize).copied().unwrap_or(1);
-        // token_type 6 is a byte token, written "<0xNN>".
-        if ty == 6 {
-            let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
-            let byte = u8::from_str_radix(hex, 16).ok()?;
-            return Some(String::from_utf8_lossy(&[byte]).into_owned());
-        }
-        Some(piece.replace('▁', " "))
-    }
-
-    /// Decode ids to text (the inverse of tokenization, without merging).
-    pub fn decode(&self, ids: &[u32]) -> String {
-        ids.iter().filter_map(|&id| self.token_text(id)).collect()
     }
 }
 

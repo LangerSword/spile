@@ -41,6 +41,7 @@ fn main() -> ExitCode {
         Some("forward") => {
             let mut path: Option<PathBuf> = None;
             let mut tokens: Vec<u32> = Vec::new();
+            let mut prompt_text: Option<String> = None;
             let mut n_new = 0usize;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
                         Some(ids) => tokens = ids,
                         None => return ExitCode::from(2),
                     },
+                    "-p" => prompt_text = it.next().cloned(),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
@@ -57,11 +59,15 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let (Some(path), false) = (path, tokens.is_empty()) else {
+            let Some(path) = path else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match forward(&path, &tokens, n_new) {
+            if tokens.is_empty() && prompt_text.is_none() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            match forward(&path, prompt_text.as_deref(), &tokens, n_new) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -80,23 +86,35 @@ fn parse_ids(s: &str) -> Vec<u32> {
     s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
 }
 
-fn forward(path: &Path, prompt: &[u32], n_new: usize) -> Result<(), Box<dyn std::error::Error>> {
+fn forward(
+    path: &Path,
+    prompt_text: Option<&str>,
+    prompt_ids: &[u32],
+    n_new: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let model = spile::model::Model::load(&g)?;
+    let tok = spile::tokenizer::Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
     let mut cache = spile::model::KvCache::new(&model.cfg);
 
-    let mut ids = prompt.to_vec();
+    let prompt: Vec<u32> = match prompt_text {
+        Some(text) => tok.encode(text, true),
+        None => prompt_ids.to_vec(),
+    };
+    let mut ids = prompt.clone();
     let mut pos = 0;
     let mut next = 0;
-    for &t in prompt {
+    for &t in &prompt {
         next = spile::model::argmax(&model.forward(t, pos, &mut cache)) as u32;
         pos += 1;
     }
-    print!("{}", model.decode(prompt).trim_start_matches("<s>"));
+    print!("{}", tok.decode(&prompt, false));
     for _ in 0..n_new {
         ids.push(next);
-        print!("{}", model.token_text(next).unwrap_or_default());
+        print!("{}", tok.decode(&[next], false));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
         next = spile::model::argmax(&model.forward(next, pos, &mut cache)) as u32;
         pos += 1;
     }
