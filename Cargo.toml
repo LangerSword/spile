@@ -1,0 +1,16 @@
+[package]
+name = "spile"
+version = "0.1.0"
+edition = "2021"
+description = "Rust inference engine for MoE models that do not fit in VRAM"
+license = "MIT"
+
+[dependencies]
+memmap2 = "0.9"
+half = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1

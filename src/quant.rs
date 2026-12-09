@@ -1,0 +1,257 @@
+//! Quantized tensor formats and dequantizers.
+
+use half::f16;
+
+/// The GGML tensor types this engine understands, by their on-disk id.
+#[allow(non_camel_case_types)] // names follow ggml's own type names
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgmlType {
+    F32,
+    F16,
+    BF16,
+    Q4_0,
+    Q8_0,
+    Q4_K,
+}
+
+impl GgmlType {
+    pub fn from_id(id: u32) -> Option<Self> {
+        Some(match id {
+            0 => Self::F32,
+            1 => Self::F16,
+            2 => Self::Q4_0,
+            8 => Self::Q8_0,
+            12 => Self::Q4_K,
+            30 => Self::BF16,
+            _ => return None,
+        })
+    }
+
+    pub fn id(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q8_0 => 8,
+            Self::Q4_K => 12,
+            Self::BF16 => 30,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
+            Self::Q8_0 => "Q8_0",
+            Self::Q4_K => "Q4_K",
+            Self::BF16 => "BF16",
+        }
+    }
+
+    /// (elements, bytes) of one storage block.
+    pub fn block(self) -> (usize, usize) {
+        match self {
+            Self::F32 => (1, 4),
+            Self::F16 => (1, 2),
+            Self::BF16 => (1, 2),
+            Self::Q4_0 => (32, 18),
+            Self::Q8_0 => (32, 34),
+            Self::Q4_K => (256, 144),
+        }
+    }
+
+    /// Bytes needed for `n` elements, when `n` covers whole blocks.
+    pub fn n_bytes_for(self, n: usize) -> Option<usize> {
+        let (be, bb) = self.block();
+        if !n.is_multiple_of(be) {
+            return None;
+        }
+        Some(n / be * bb)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QuantError {
+    UnsupportedType(u32),
+    BadLength { expected: usize, got: usize },
+}
+
+impl std::fmt::Display for QuantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedType(id) => write!(f, "unsupported tensor type id {id}"),
+            Self::BadLength { expected, got } => {
+                write!(f, "tensor data is {got} bytes, expected {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QuantError {}
+
+/// Dequantize `src` (whole blocks of `ty`) into `dst` as f32.
+pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    let (be, bb) = ty.block();
+    if !dst.len().is_multiple_of(be) || src.len() != dst.len() / be * bb {
+        return Err(QuantError::BadLength {
+            expected: dst.len() / be * bb,
+            got: src.len(),
+        });
+    }
+    match ty {
+        GgmlType::F32 => {
+            let (words, rem) = src.as_chunks::<4>();
+            debug_assert!(rem.is_empty());
+            for (o, c) in dst.iter_mut().zip(words) {
+                *o = f32::from_le_bytes(*c);
+            }
+        }
+        GgmlType::F16 => {
+            let (words, rem) = src.as_chunks::<2>();
+            debug_assert!(rem.is_empty());
+            for (o, c) in dst.iter_mut().zip(words) {
+                *o = f16::from_bits(u16::from_le_bytes(*c)).to_f32();
+            }
+        }
+        GgmlType::BF16 => {
+            let (words, rem) = src.as_chunks::<2>();
+            debug_assert!(rem.is_empty());
+            for (o, c) in dst.iter_mut().zip(words) {
+                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+            }
+        }
+        GgmlType::Q4_0 => dequant_q4_0(src, dst),
+        GgmlType::Q8_0 => dequant_q8_0(src, dst),
+        GgmlType::Q4_K => dequant_q4_k(src, dst),
+    }
+    Ok(())
+}
+
+fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
+    let (blocks, rem) = src.as_chunks::<18>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let qs = &block[2..18];
+        let out = &mut dst[b * 32..b * 32 + 32];
+        for (j, &q) in qs.iter().enumerate() {
+            out[j] = d * ((q & 0xF) as i32 - 8) as f32;
+            out[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
+        }
+    }
+}
+
+fn dequant_q8_0(src: &[u8], dst: &mut [f32]) {
+    let (blocks, rem) = src.as_chunks::<34>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let out = &mut dst[b * 32..b * 32 + 32];
+        for (j, &q) in block[2..34].iter().enumerate() {
+            out[j] = d * (q as i8) as f32;
+        }
+    }
+}
+
+/// 6-bit scale/min unpacking of a Q4_K super-block, as in ggml.
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+fn dequant_q4_k(src: &[u8], dst: &mut [f32]) {
+    let (blocks, rem) = src.as_chunks::<144>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+        let out = &mut dst[b * 256..b * 256 + 256];
+        let mut is = 0usize;
+        for (g, j) in (0..256).step_by(64).enumerate() {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * sc0 as f32;
+            let n1 = dmin * m0 as f32;
+            let d2 = d * sc1 as f32;
+            let n2 = dmin * m1 as f32;
+            let q = &qs[g * 32..g * 32 + 32];
+            for l in 0..32 {
+                out[j + l] = d1 * (q[l] & 0xF) as f32 - n1;
+                out[j + 32 + l] = d2 * (q[l] >> 4) as f32 - n2;
+            }
+            is += 2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_k_unpacks_scales_mins_and_nibble_order() {
+        // One super-block: d = 1.0, dmin = 0.5.
+        // scales: sub-block 0 scale = 1, sub-block 1 scale = 2,
+        //         sub-block 0 min = 2,   sub-block 1 min = 0.
+        let mut block = vec![0u8; 144];
+        block[0..2].copy_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        block[2..4].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+        block[4] = 1; // scale 0
+        block[5] = 2; // scale 1
+        block[8] = 2; // min 0
+        // qs[0..32]: low nibble 3, high nibble 5
+        for q in &mut block[16..48] {
+            *q = 0x53;
+        }
+        let mut out = vec![0.0f32; 256];
+        dequantize(GgmlType::Q4_K, &block, &mut out).unwrap();
+        for v in &out[0..32] {
+            assert_eq!(*v, 1.0 * 3.0 - 0.5 * 2.0);
+        }
+        for v in &out[32..64] {
+            assert_eq!(*v, 1.0 * 2.0 * 5.0);
+        }
+        for v in &out[64..] {
+            assert_eq!(*v, -0.0);
+        }
+    }
+
+    #[test]
+    fn q4_0_splits_nibbles_and_subtracts_eight() {
+        let mut block = vec![0u8; 18];
+        block[0..2].copy_from_slice(&f16::from_f32(2.0).to_bits().to_le_bytes());
+        for (i, q) in block[2..].iter_mut().enumerate() {
+            *q = ((i as u8) & 0xF) | (((15 - i as u8) & 0xF) << 4);
+        }
+        let mut out = vec![0.0f32; 32];
+        dequantize(GgmlType::Q4_0, &block, &mut out).unwrap();
+        for i in 0..16 {
+            assert_eq!(out[i], 2.0 * (i as f32 - 8.0));
+            assert_eq!(out[i + 16], 2.0 * ((15 - i) as f32 - 8.0));
+        }
+    }
+
+    #[test]
+    fn bf16_is_the_high_half_of_f32() {
+        let src = [0x00u8, 0x3F]; // 0x3F00 -> 0.5
+        let mut out = [0.0f32; 1];
+        dequantize(GgmlType::BF16, &src, &mut out).unwrap();
+        assert_eq!(out[0], 0.5);
+    }
+
+    #[test]
+    fn rejects_short_source() {
+        let mut out = vec![0.0f32; 32];
+        assert_eq!(
+            dequantize(GgmlType::Q8_0, &[0u8; 10], &mut out),
+            Err(QuantError::BadLength { expected: 34, got: 10 })
+        );
+    }
+}
