@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::quant::{dequantize, GgmlType};
+use crate::quant::{dequantize, dot, GgmlType};
 
 /// Where a tensor's bytes live.
 #[derive(Clone)]
@@ -111,21 +111,15 @@ impl Qt {
         let blocks_per_row = self.cols / block_elems;
         let row_bytes = blocks_per_row * block_bytes;
         let data = self.data.as_slice();
-        // The largest block this engine knows is a Q4_K super-block.
-        let mut scratch = [0.0f32; 256];
         for (r, o) in out.iter_mut().enumerate() {
             let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
             let mut sum = 0.0;
             for b in 0..blocks_per_row {
-                let dst = &mut scratch[..block_elems];
-                dequantize(
+                sum += dot(
                     self.ty,
                     &row[b * block_bytes..(b + 1) * block_bytes],
-                    dst,
-                )
-                .expect("row data validated at construction");
-                let xs = &x[b * block_elems..(b + 1) * block_elems];
-                sum += dst.iter().zip(xs).map(|(w, v)| w * v).sum::<f32>();
+                    &x[b * block_elems..(b + 1) * block_elems],
+                );
             }
             *o = sum;
         }

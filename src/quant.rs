@@ -128,6 +128,82 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
     Ok(())
 }
 
+/// Dot product of one block (`src`) with `x`, without materializing the
+/// dequantized values. The arithmetic per block is the same as `dequantize`
+/// followed by a dot product.
+pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let (be, bb) = ty.block();
+    assert_eq!(src.len(), bb);
+    assert_eq!(x.len(), be);
+    match ty {
+        GgmlType::F32 => src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(x)
+            .map(|(c, v)| f32::from_le_bytes(*c) * v)
+            .sum(),
+        GgmlType::F16 => src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(x)
+            .map(|(c, v)| f16::from_bits(u16::from_le_bytes(*c)).to_f32() * v)
+            .sum(),
+        GgmlType::BF16 => src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(x)
+            .map(|(c, v)| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16) * v)
+            .sum(),
+        GgmlType::Q4_0 => {
+            let d = f16::from_bits(u16::from_le_bytes([src[0], src[1]])).to_f32();
+            let mut sum = 0.0;
+            for (j, &q) in src[2..18].iter().enumerate() {
+                sum += (d * ((q & 0xF) as i32 - 8) as f32) * x[j];
+            }
+            for (j, &q) in src[2..18].iter().enumerate() {
+                sum += (d * ((q >> 4) as i32 - 8) as f32) * x[j + 16];
+            }
+            sum
+        }
+        GgmlType::Q8_0 => {
+            let d = f16::from_bits(u16::from_le_bytes([src[0], src[1]])).to_f32();
+            let mut sum = 0.0;
+            for (j, &q) in src[2..34].iter().enumerate() {
+                sum += (d * (q as i8) as f32) * x[j];
+            }
+            sum
+        }
+        GgmlType::Q4_K => {
+            let d = f16::from_bits(u16::from_le_bytes([src[0], src[1]])).to_f32();
+            let dmin = f16::from_bits(u16::from_le_bytes([src[2], src[3]])).to_f32();
+            let scales = &src[4..16];
+            let qs = &src[16..144];
+            let mut sum = 0.0;
+            let mut is = 0usize;
+            for (g, j) in (0..256).step_by(64).enumerate() {
+                let (sc0, m0) = get_scale_min_k4(is, scales);
+                let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+                let d1 = d * sc0 as f32;
+                let n1 = dmin * m0 as f32;
+                let d2 = d * sc1 as f32;
+                let n2 = dmin * m1 as f32;
+                let q = &qs[g * 32..g * 32 + 32];
+                for l in 0..32 {
+                    sum += (d1 * (q[l] & 0xF) as f32 - n1) * x[j + l];
+                }
+                for l in 0..32 {
+                    sum += (d2 * (q[l] >> 4) as f32 - n2) * x[j + 32 + l];
+                }
+                is += 2;
+            }
+            sum
+        }
+    }
+}
+
 fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<18>();
     debug_assert!(rem.is_empty());
@@ -194,6 +270,34 @@ fn dequant_q4_k(src: &[u8], dst: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_matches_dequantize_then_dot() {
+        for ty in [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+        ] {
+            let (be, bb) = ty.block();
+            let src: Vec<u8> = match ty {
+                // Finite bit patterns for the float types; any bytes for the quants.
+                GgmlType::F32 => (0..be).flat_map(|i| ((i as f32 - 2.5) * 0.5).to_le_bytes()).collect(),
+                GgmlType::F16 | GgmlType::BF16 => {
+                    (0..be).flat_map(|i| ((i as u16 * 977) % 0x7C00).to_le_bytes()).collect()
+                }
+                _ => (0..bb).map(|i| ((i * 37 + 11) % 251) as u8).collect(),
+            };
+            let x: Vec<f32> = (0..be).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let mut dq = vec![0.0; be];
+            dequantize(ty, &src, &mut dq).unwrap();
+            let expect: f32 = dq.iter().zip(&x).map(|(a, b)| a * b).sum();
+            let got = dot(ty, &src, &x);
+            assert_eq!(expect.to_bits(), got.to_bits(), "{ty:?}: {expect} != {got}");
+        }
+    }
 
     #[test]
     fn q4_k_unpacks_scales_mins_and_nibble_order() {
