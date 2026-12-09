@@ -41,6 +41,19 @@ impl Qt {
         &self.data
     }
 
+    /// Dequantize one row into `out` (`out.len() == cols`).
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        assert!(r < self.rows, "row out of range");
+        assert_eq!(out.len(), self.cols, "row buffer has the wrong length");
+        let (block_elems, block_bytes) = self.ty.block();
+        let blocks = self.cols / block_elems;
+        let row = &self.data[r * blocks * block_bytes..(r + 1) * blocks * block_bytes];
+        for b in 0..blocks {
+            dequantize(self.ty, &row[b * block_bytes..(b + 1) * block_bytes], &mut out[b * block_elems..(b + 1) * block_elems])
+                .expect("row data validated at construction");
+        }
+    }
+
     /// `out[r] = dot(row r, x)` for a single token vector.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
@@ -137,6 +150,20 @@ mod tests {
         let mut out = [0.0; 1];
         w.matvec(&[1.0; 256], &mut out);
         assert_eq!(out[0], 32.0 * 2.0 + 32.0 * 10.0);
+    }
+
+    #[test]
+    fn row_dequantizes_one_row_only() {
+        let w = Qt::from_parts(
+            GgmlType::F32,
+            2,
+            3,
+            f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        )
+        .unwrap();
+        let mut out = [0.0; 3];
+        w.row(1, &mut out);
+        assert_eq!(out, [4.0, 5.0, 6.0]);
     }
 
     #[test]

@@ -31,6 +31,34 @@ pub enum Value {
 }
 
 impl Value {
+    /// One-line rendering for the CLI, with arrays summarized.
+    pub fn short(&self) -> String {
+        match self {
+            Self::U8(v) => v.to_string(),
+            Self::I8(v) => v.to_string(),
+            Self::U16(v) => v.to_string(),
+            Self::I16(v) => v.to_string(),
+            Self::U32(v) => v.to_string(),
+            Self::I32(v) => v.to_string(),
+            Self::U64(v) => v.to_string(),
+            Self::I64(v) => v.to_string(),
+            Self::F32(v) => v.to_string(),
+            Self::F64(v) => v.to_string(),
+            Self::Bool(v) => v.to_string(),
+            Self::Str(s) => {
+                if s.len() > 80 {
+                    format!("\"{}…\" ({} chars)", &s[..72], s.len())
+                } else {
+                    format!("\"{s}\"")
+                }
+            }
+            Self::Array(items) => {
+                let inner: Vec<String> = items.iter().take(6).map(|i| i.short()).collect();
+                format!("[{}]", inner.join(", "))
+            }
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
