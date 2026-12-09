@@ -1,0 +1,146 @@
+//! Quantized tensors and the matvec kernels that read them.
+
+use crate::quant::{dequantize, GgmlType};
+
+/// A 2D tensor kept in its quantized form: `rows` output rows of `cols` values each.
+///
+/// The data is row-major with no padding between rows, so each row is a whole
+/// number of quant blocks.
+#[derive(Debug, Clone)]
+pub struct Qt {
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    data: Vec<u8>,
+}
+
+impl Qt {
+    /// Build from raw bytes. Returns None unless `data` is exactly the size the
+    /// shape and type call for.
+    pub fn from_parts(ty: GgmlType, rows: usize, cols: usize, data: Vec<u8>) -> Option<Self> {
+        let row_bytes = ty.n_bytes_for(cols)?;
+        if data.len() != row_bytes.checked_mul(rows)? {
+            return None;
+        }
+        Some(Self { ty, rows, cols, data })
+    }
+
+    pub fn ty(&self) -> GgmlType {
+        self.ty
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// `out[r] = dot(row r, x)` for a single token vector.
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
+        assert_eq!(out.len(), self.rows, "matvec output has the wrong length");
+        let (block_elems, block_bytes) = self.ty.block();
+        let blocks_per_row = self.cols / block_elems;
+        // The largest block this engine knows is a Q4_K super-block.
+        let mut scratch = [0.0f32; 256];
+        for r in 0..self.rows {
+            let row = &self.data[r * blocks_per_row * block_bytes..(r + 1) * blocks_per_row * block_bytes];
+            let mut sum = 0.0;
+            for b in 0..blocks_per_row {
+                let dst = &mut scratch[..block_elems];
+                dequantize(
+                    self.ty,
+                    &row[b * block_bytes..(b + 1) * block_bytes],
+                    dst,
+                )
+                .expect("row data validated at construction");
+                let xs = &x[b * block_elems..(b + 1) * block_elems];
+                sum += dst.iter().zip(xs).map(|(w, v)| w * v).sum::<f32>();
+            }
+            out[r] = sum;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+    use half::f16;
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn f32_matvec_matches_a_hand_product() {
+        let w = Qt::from_parts(
+            GgmlType::F32,
+            2,
+            3,
+            f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        )
+        .unwrap();
+        let mut out = [0.0; 2];
+        w.matvec(&[1.0, 1.0, 1.0], &mut out);
+        assert_eq!(out, [6.0, 15.0]);
+        w.matvec(&[1.0, 0.0, 0.0], &mut out);
+        assert_eq!(out, [1.0, 4.0]);
+    }
+
+    #[test]
+    fn f16_matvec_dequantizes_on_the_fly() {
+        let data: Vec<u8> = [0.5f32, -1.0, 2.0]
+            .iter()
+            .flat_map(|f| f16::from_f32(*f).to_bits().to_le_bytes())
+            .collect();
+        let w = Qt::from_parts(GgmlType::F16, 1, 3, data).unwrap();
+        let mut out = [0.0; 1];
+        w.matvec(&[2.0, 2.0, 1.0], &mut out);
+        assert_eq!(out, [1.0 - 2.0 + 2.0]);
+    }
+
+    #[test]
+    fn q8_0_matvec_dots_each_block() {
+        // one row of 32 values: d = 1.0, q = 1..=32
+        let mut data = Vec::new();
+        data.extend_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        for i in 1..=32i8 {
+            data.push(i as u8);
+        }
+        let w = Qt::from_parts(GgmlType::Q8_0, 1, 32, data).unwrap();
+        let mut out = [0.0; 1];
+        w.matvec(&[1.0; 32], &mut out);
+        assert_eq!(out[0], (1..=32).map(|i| i as f32).sum::<f32>());
+    }
+
+    #[test]
+    fn q4_k_matvec_reads_the_right_sub_block() {
+        // same block as the q4_k dequant test: sub-block 0 values are
+        // 1*3 - 0.5*2 = 2.0, sub-block 1 values are 1*2*5 = 10.0, rest 0.
+        let mut block = vec![0u8; 144];
+        block[0..2].copy_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        block[2..4].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+        block[4] = 1;
+        block[5] = 2;
+        block[8] = 2;
+        for q in &mut block[16..48] {
+            *q = 0x53;
+        }
+        let w = Qt::from_parts(GgmlType::Q4_K, 1, 256, block).unwrap();
+        let mut out = [0.0; 1];
+        w.matvec(&[1.0; 256], &mut out);
+        assert_eq!(out[0], 32.0 * 2.0 + 32.0 * 10.0);
+    }
+
+    #[test]
+    fn rejects_data_of_the_wrong_size() {
+        assert!(Qt::from_parts(GgmlType::Q8_0, 1, 32, vec![0; 33]).is_none());
+    }
+}
