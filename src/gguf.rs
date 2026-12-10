@@ -67,15 +67,19 @@ impl Value {
         }
     }
     pub fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::U32(v) => Some(*v),
-            _ => None,
-        }
+        self.as_u64().and_then(|v| u32::try_from(v).ok())
     }
     pub fn as_u64(&self) -> Option<u64> {
+        // Writers store integers at any width or signedness: accept them all.
         match self {
-            Self::U64(v) => Some(*v),
+            Self::U8(v) => Some(*v as u64),
+            Self::U16(v) => Some(*v as u64),
             Self::U32(v) => Some(*v as u64),
+            Self::U64(v) => Some(*v),
+            Self::I8(v) => u64::try_from(*v).ok(),
+            Self::I16(v) => u64::try_from(*v).ok(),
+            Self::I32(v) => u64::try_from(*v).ok(),
+            Self::I64(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
