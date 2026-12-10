@@ -78,7 +78,7 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
-            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx, use_mmap, sampler, seed) {
+            match forward(&path, prompt_text.as_deref(), &tokens, &GenOptions { n_new, ctx, use_mmap, sampler, seed }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -97,16 +97,22 @@ fn parse_ids(s: &str) -> Vec<u32> {
     s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
 }
 
-fn forward(
-    path: &Path,
-    prompt_text: Option<&str>,
-    prompt_ids: &[u32],
+/// Everything one generation run needs beyond the model and prompt.
+struct GenOptions {
     n_new: usize,
     ctx: Option<usize>,
     use_mmap: bool,
     sampler: spile::ops::Sampler,
     seed: u64,
+}
+
+fn forward(
+    path: &Path,
+    prompt_text: Option<&str>,
+    prompt_ids: &[u32],
+    opts: &GenOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let GenOptions { n_new, ctx, use_mmap, sampler, seed } = *opts;
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let model = if use_mmap {
