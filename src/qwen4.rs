@@ -6,7 +6,7 @@ use crate::gguf::Gguf;
 
 #[derive(Debug)]
 pub enum Qwen4Error {
-    Missing(&'static str),
+    Missing(String),
 }
 
 impl std::fmt::Display for Qwen4Error {
@@ -115,21 +115,21 @@ impl Qwen4Config {
                 "ple.heads_per_ngram" => "qwen4exp.ple.heads_per_ngram",
                 "ple.conv_kernel" => "qwen4exp.ple.conv_kernel",
                 "embedding_length_per_layer_input" => "qwen4exp.embedding_length_per_layer_input",
-                _ => return Err(Qwen4Error::Missing("a known qwen4exp key")),
+                _ => return Err(Qwen4Error::Missing("a known qwen4exp key".into())),
             })
         };
         let u32_of = |name: &'static str| -> Result<u32, Qwen4Error> {
-            g.get(key(name)?).and_then(|v| v.as_u32()).ok_or(Qwen4Error::Missing(key(name)?))
+            g.get(key(name)?).and_then(|v| v.as_u32()).ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
         let usize_of = |name: &'static str| -> Result<usize, Qwen4Error> { Ok(u32_of(name)? as usize) };
         let f32_of = |name: &'static str| -> Result<f32, Qwen4Error> {
-            g.get(key(name)?).and_then(|v| v.as_f32()).ok_or(Qwen4Error::Missing(key(name)?))
+            g.get(key(name)?).and_then(|v| v.as_f32()).ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
         let u32_arr = |name: &'static str| -> Result<Vec<u32>, Qwen4Error> {
             g.get(key(name)?)
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|v| v.as_u32()).collect())
-                .ok_or(Qwen4Error::Missing(key(name)?))
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
 
         let n_layers = usize_of("block_count")?;
@@ -141,15 +141,15 @@ impl Qwen4Config {
                     .map(|v| matches!(v, crate::gguf::Value::Bool(true)))
                     .collect()
             })
-            .ok_or(Qwen4Error::Missing(key("attention.recurrent_layers")?))?;
+            .ok_or(Qwen4Error::Missing(key("attention.recurrent_layers")?.into()))?;
         if recurrent.len() != n_layers {
-            return Err(Qwen4Error::Missing("one recurrent_layers flag per block"));
+            return Err(Qwen4Error::Missing("one recurrent_layers flag per block".into()));
         }
         let vocab = g
             .get("tokenizer.ggml.tokens")
             .and_then(|v| v.as_array())
             .map(|a| a.len())
-            .ok_or(Qwen4Error::Missing("tokenizer.ggml.tokens"))?;
+            .ok_or(Qwen4Error::Missing("tokenizer.ggml.tokens".into()))?;
 
         Ok(Self {
             n_layers,
@@ -308,12 +308,12 @@ impl Qwen4Model {
         };
         let mut bound: std::collections::HashSet<String> = Default::default();
         let qt = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Qt, Qwen4Error> {
-            let t = load_qt(&src, g, name).map_err(|_| Qwen4Error::Missing("a model tensor"))?;
+            let t = load_qt(&src, g, name).map_err(|_| Qwen4Error::Missing(name.into()))?;
             bound.insert(name.to_string());
             Ok(t)
         };
         let vec_w = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Vec<f32>, Qwen4Error> {
-            let t = load_vec(g, name).map_err(|_| Qwen4Error::Missing("a norm tensor"))?;
+            let t = load_vec(g, name).map_err(|_| Qwen4Error::Missing(name.into()))?;
             bound.insert(name.to_string());
             Ok(t)
         };
