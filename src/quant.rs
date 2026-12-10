@@ -12,6 +12,7 @@ pub enum GgmlType {
     Q4_0,
     Q8_0,
     Q4_K,
+    Q6_K,
 }
 
 impl GgmlType {
@@ -22,6 +23,7 @@ impl GgmlType {
             2 => Self::Q4_0,
             8 => Self::Q8_0,
             12 => Self::Q4_K,
+            14 => Self::Q6_K,
             30 => Self::BF16,
             _ => return None,
         })
@@ -34,6 +36,7 @@ impl GgmlType {
             Self::Q4_0 => 2,
             Self::Q8_0 => 8,
             Self::Q4_K => 12,
+            Self::Q6_K => 14,
             Self::BF16 => 30,
         }
     }
@@ -45,6 +48,7 @@ impl GgmlType {
             Self::Q4_0 => "Q4_0",
             Self::Q8_0 => "Q8_0",
             Self::Q4_K => "Q4_K",
+            Self::Q6_K => "Q6_K",
             Self::BF16 => "BF16",
         }
     }
@@ -58,6 +62,7 @@ impl GgmlType {
             Self::Q4_0 => (32, 18),
             Self::Q8_0 => (32, 34),
             Self::Q4_K => (256, 144),
+            Self::Q6_K => (256, 210),
         }
     }
 
@@ -124,6 +129,7 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::Q4_0 => dequant_q4_0(src, dst),
         GgmlType::Q8_0 => dequant_q8_0(src, dst),
         GgmlType::Q4_K => dequant_q4_k(src, dst),
+        GgmlType::Q6_K => dequant_q6_k(src, dst),
     }
     Ok(())
 }
@@ -198,6 +204,17 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                     sum += (d2 * (q[l] >> 4) as f32 - n2) * x[j + 32 + l];
                 }
                 is += 2;
+            }
+            sum
+        }
+        GgmlType::Q6_K => {
+            // No SIMD path: dequantize in place order, then dot, so this is
+            // exactly the dequantize-then-dot result.
+            let mut scratch = [0.0f32; 256];
+            dequant_q6_k(src, &mut scratch);
+            let mut sum = 0.0;
+            for (w, v) in scratch.iter().zip(x) {
+                sum += w * v;
             }
             sum
         }
@@ -355,6 +372,36 @@ unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
     total
 }
 
+fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
+    let (blocks, rem) = src.as_chunks::<210>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[208], block[209]])).to_f32();
+        let ql = &block[0..128];
+        let qh = &block[128..192];
+        let sc = &block[192..208];
+        let out = &mut dst[b * 256..b * 256 + 256];
+        // Two halves of 128 values; within a half, the 32-byte groups interleave.
+        for n in 0..2 {
+            let ql = &ql[n * 64..(n + 1) * 64];
+            let qh = &qh[n * 32..(n + 1) * 32];
+            let sc = &sc[n * 8..(n + 1) * 8];
+            let out = &mut out[n * 128..(n + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[l] & 0xF) as i32 | (((qh[l] >> 0) & 3) as i32) << 4) - 32;
+                let q2 = ((ql[l + 32] & 0xF) as i32 | (((qh[l] >> 2) & 3) as i32) << 4) - 32;
+                let q3 = ((ql[l] >> 4) as i32 | (((qh[l] >> 4) & 3) as i32) << 4) - 32;
+                let q4 = ((ql[l + 32] >> 4) as i32 | (((qh[l] >> 6) & 3) as i32) << 4) - 32;
+                out[l] = d * (sc[is] as i8) as f32 * q1 as f32;
+                out[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+                out[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+                out[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+            }
+        }
+    }
+}
+
 fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<18>();
     debug_assert!(rem.is_empty());
@@ -431,6 +478,7 @@ mod tests {
             GgmlType::Q4_0,
             GgmlType::Q8_0,
             GgmlType::Q4_K,
+            GgmlType::Q6_K,
         ] {
             let (be, bb) = ty.block();
             let src: Vec<u8> = match ty {
@@ -473,6 +521,29 @@ mod tests {
             let fast = dot_row(ty, &src, &x);
             assert!((fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0), "{ty:?}: {fast} vs {scalar}");
         }
+    }
+
+    #[test]
+    fn q6_k_reads_six_bit_groups_and_scales() {
+        // One super-block: d = 1.0, every scale 1, all nibbles zero except the
+        // first group of the first half.
+        let mut block = vec![0u8; 210];
+        block[208..210].copy_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        for s in &mut block[192..208] {
+            *s = 1;
+        }
+        block[0] = 0x21; // ql[0]: low nibble 1, high nibble 2
+        block[32] = 0x43; // ql[32]: low nibble 3, high nibble 4
+        block[128] = 0xE4; // qh[0]: q1 += 0, q2 += 1, q3 += 2, q4 += 3 (x16)
+        let mut out = vec![0.0f32; 256];
+        dequantize(GgmlType::Q6_K, &block, &mut out).unwrap();
+        // each 6-bit value is centered on 32
+        assert_eq!(out[0], 1.0 - 32.0);
+        assert_eq!(out[32], 19.0 - 32.0);
+        assert_eq!(out[64], 34.0 - 32.0);
+        assert_eq!(out[96], 52.0 - 32.0);
+        // untouched values read as zero minus the 32 offset
+        assert_eq!(out[1], -32.0);
     }
 
     #[test]
