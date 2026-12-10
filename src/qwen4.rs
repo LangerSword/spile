@@ -245,7 +245,8 @@ pub struct LinearAttn {
 /// The routed + shared experts of one block.
 pub struct Moe {
     pub gate_inp: Qt,
-    pub gate_inp_shexp: Qt,
+    /// Shared-expert router (a 1D vector).
+    pub gate_inp_shexp: Vec<f32>,
     pub gate_exps: Qt,
     pub up_exps: Qt,
     pub down_exps: Qt,
@@ -391,7 +392,7 @@ impl Qwen4Model {
                 linear,
                 moe: Moe {
                     gate_inp: qt(&p("ffn_gate_inp.weight"), &mut bound)?,
-                    gate_inp_shexp: qt(&p("ffn_gate_inp_shexp.weight"), &mut bound)?,
+                    gate_inp_shexp: vec_w(&p("ffn_gate_inp_shexp.weight"), &mut bound)?,
                     gate_exps: qt(&p("ffn_gate_exps.weight"), &mut bound)?,
                     up_exps: qt(&p("ffn_up_exps.weight"), &mut bound)?,
                     down_exps: qt(&p("ffn_down_exps.weight"), &mut bound)?,
