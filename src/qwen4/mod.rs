@@ -4,6 +4,12 @@
 
 use crate::gguf::Gguf;
 
+pub mod attention;
+pub mod deltanet;
+pub mod hc;
+pub mod moe;
+pub mod ple;
+
 #[derive(Debug)]
 pub enum Qwen4Error {
     Missing(String),
