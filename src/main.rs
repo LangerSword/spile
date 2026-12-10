@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use spile::gguf::GgufFile;
 
-const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata]
+const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata] [--dump NAME]
+       spile dequant <block.bin> --type TYPE
        spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]
                      [--temp T] [--top-k K] [--top-p P] [--seed S]";
 
@@ -16,10 +17,13 @@ fn main() -> ExitCode {
             let mut path: Option<PathBuf> = None;
             let mut show_tensors = false;
             let mut show_metadata = false;
-            for a in &args[1..] {
+            let mut dump: Option<String> = None;
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
                 match a.as_str() {
                     "--tensors" => show_tensors = true,
                     "--metadata" => show_metadata = true,
+                    "--dump" => dump = it.next().cloned(),
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
                         eprintln!("unknown flag {other}\n{USAGE}");
@@ -31,7 +35,46 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
+            if let Some(name) = dump {
+                return match dump_tensor(&path, &name) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("spile: {path}: {e}", path = path.display());
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             match inspect(&path, show_tensors, show_metadata) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("spile: {path}: {e}", path = path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("dequant") => {
+            let mut path: Option<PathBuf> = None;
+            let mut ty_name: Option<String> = None;
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--type" => ty_name = it.next().cloned(),
+                    other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
+                    other => {
+                        eprintln!("unknown flag {other}\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(path), Some(ty_name)) = (path, ty_name) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(ty) = spile::quant::GgmlType::from_name(&ty_name) else {
+                eprintln!("unknown type {ty_name}\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            match dequant_file(&path, ty) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -97,6 +140,32 @@ fn parse_ids(s: &str) -> Vec<u32> {
     s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
 }
 
+/// Write one tensor's raw bytes to stdout.
+fn dump_tensor(path: &Path, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let file = GgufFile::open(path)?;
+    let g = file.parse()?;
+    let data = g.tensor_data(name).ok_or(format!("no tensor named {name}"))?;
+    std::io::stdout().write_all(data)?;
+    Ok(())
+}
+
+/// Dequantize a raw block file and print one value per line.
+fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn std::error::Error>> {
+    let src = std::fs::read(path)?;
+    let (be, bb) = ty.block();
+    if src.len() % bb != 0 {
+        return Err(format!("{} bytes is not a whole number of {bb}-byte blocks", src.len()).into());
+    }
+    let n = src.len() / bb * be;
+    let mut out = vec![0.0f32; n];
+    spile::quant::dequantize(ty, &src, &mut out)?;
+    for v in out {
+        println!("{v}");
+    }
+    Ok(())
+}
+
 /// Everything one generation run needs beyond the model and prompt.
 struct GenOptions {
     n_new: usize,
@@ -135,11 +204,22 @@ fn forward(
         spile::model::profile_start();
     }
     let mut ids = prompt.clone();
+    let dump_logits = std::env::var_os("SPILE_DUMP_LOGITS").is_some();
+    let dump = |pos: usize, logits: &[f32]| {
+        if dump_logits {
+            eprintln!("# {pos}");
+            for v in logits {
+                eprintln!("{v:.6}");
+            }
+        }
+    };
     let mut pos = 0;
     let mut next = 0;
     let mut rng = spile::ops::Rng::new(seed);
     for &t in &prompt {
-        next = spile::ops::sample(&model.forward(t, pos, &mut cache), &sampler, &mut rng) as u32;
+        let logits = model.forward(t, pos, &mut cache);
+        dump(pos, &logits);
+        next = spile::ops::sample(&logits, &sampler, &mut rng) as u32;
         pos += 1;
     }
     print!("{}", tok.decode(&prompt, false));
@@ -151,6 +231,7 @@ fn forward(
         raw_out.write_all(&tok.decode_bytes(&[next], false)).ok();
         raw_out.flush().ok();
         let logits = model.forward(next, pos, &mut cache);
+        dump(pos, &logits);
         if debug_margin {
             let mut order: Vec<usize> = (0..logits.len()).collect();
             order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));

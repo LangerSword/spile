@@ -2,6 +2,8 @@
 
 use half::f16;
 
+use crate::iq_tables::KVALUES_IQ4NL;
+
 /// The GGML tensor types this engine understands, by their on-disk id.
 #[allow(non_camel_case_types)] // names follow ggml's own type names
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +15,8 @@ pub enum GgmlType {
     Q8_0,
     Q4_K,
     Q6_K,
+    IQ3_XXS,
+    IQ4_NL,
 }
 
 impl GgmlType {
@@ -24,9 +28,17 @@ impl GgmlType {
             8 => Self::Q8_0,
             12 => Self::Q4_K,
             14 => Self::Q6_K,
+            18 => Self::IQ3_XXS,
+            20 => Self::IQ4_NL,
             30 => Self::BF16,
             _ => return None,
         })
+    }
+
+    /// Parse a type name such as "Q8_0" or "iq3_xxs".
+    pub fn from_name(name: &str) -> Option<Self> {
+        let want = name.trim().to_ascii_uppercase();
+        (0..=64).filter_map(Self::from_id).find(|t| t.name().eq_ignore_ascii_case(&want))
     }
 
     pub fn id(self) -> u32 {
@@ -37,6 +49,8 @@ impl GgmlType {
             Self::Q8_0 => 8,
             Self::Q4_K => 12,
             Self::Q6_K => 14,
+            Self::IQ3_XXS => 18,
+            Self::IQ4_NL => 20,
             Self::BF16 => 30,
         }
     }
@@ -49,6 +63,8 @@ impl GgmlType {
             Self::Q8_0 => "Q8_0",
             Self::Q4_K => "Q4_K",
             Self::Q6_K => "Q6_K",
+            Self::IQ3_XXS => "IQ3_XXS",
+            Self::IQ4_NL => "IQ4_NL",
             Self::BF16 => "BF16",
         }
     }
@@ -63,6 +79,8 @@ impl GgmlType {
             Self::Q8_0 => (32, 34),
             Self::Q4_K => (256, 144),
             Self::Q6_K => (256, 210),
+            Self::IQ3_XXS => (256, 98),
+            Self::IQ4_NL => (32, 18),
         }
     }
 
@@ -130,6 +148,8 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::Q8_0 => dequant_q8_0(src, dst),
         GgmlType::Q4_K => dequant_q4_k(src, dst),
         GgmlType::Q6_K => dequant_q6_k(src, dst),
+        GgmlType::IQ3_XXS => dequant_iq3_xxs(src, dst),
+        GgmlType::IQ4_NL => dequant_iq4_nl(src, dst),
     }
     Ok(())
 }
@@ -215,6 +235,26 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             let mut sum = 0.0;
             for (w, v) in scratch.iter().zip(x) {
                 sum += w * v;
+            }
+            sum
+        }
+        GgmlType::IQ3_XXS => {
+            let mut scratch = [0.0f32; 256];
+            dequant_iq3_xxs(src, &mut scratch);
+            let mut sum = 0.0;
+            for (w, v) in scratch.iter().zip(x) {
+                sum += w * v;
+            }
+            sum
+        }
+        GgmlType::IQ4_NL => {
+            let d = f16::from_bits(u16::from_le_bytes([src[0], src[1]])).to_f32();
+            let mut sum = 0.0;
+            for (j, &q) in src[2..18].iter().enumerate() {
+                sum += (d * KVALUES_IQ4NL[(q & 0xF) as usize] as f32) * x[j];
+            }
+            for (j, &q) in src[2..18].iter().enumerate() {
+                sum += (d * KVALUES_IQ4NL[(q >> 4) as usize] as f32) * x[j + 16];
             }
             sum
         }
@@ -402,6 +442,51 @@ fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// IQ3_XXS: 256 values per 98-byte block - an f16 scale, 64 bytes of grid
+/// indices, then 8 groups of 4 bytes each holding a 4-bit group scale and four
+/// 7-bit sign masks.
+fn dequant_iq3_xxs(src: &[u8], dst: &mut [f32]) {
+    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    let (blocks, rem) = src.as_chunks::<98>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let qs = &block[2..66];
+        let scales_and_signs = &block[66..98];
+        let out = &mut dst[b * 256..b * 256 + 256];
+        for ib32 in 0..8usize {
+            let aux = u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            for l in 0..4usize {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize].to_le_bytes();
+                let base = ib32 * 32 + l * 8;
+                for j in 0..4usize {
+                    let s1 = if signs & (1 << j) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if signs & (1 << (j + 4)) != 0 { -1.0 } else { 1.0 };
+                    out[base + j] = db * grid1[j] as f32 * s1;
+                    out[base + 4 + j] = db * grid2[j] as f32 * s2;
+                }
+            }
+        }
+    }
+}
+
+fn dequant_iq4_nl(src: &[u8], dst: &mut [f32]) {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    let (blocks, rem) = src.as_chunks::<18>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let out = &mut dst[b * 32..b * 32 + 32];
+        for (j, &q) in block[2..18].iter().enumerate() {
+            out[j] = d * KVALUES_IQ4NL[(q & 0xF) as usize] as f32;
+            out[j + 16] = d * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+        }
+    }
+}
+
 fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<18>();
     debug_assert!(rem.is_empty());
@@ -479,6 +564,8 @@ mod tests {
             GgmlType::Q8_0,
             GgmlType::Q4_K,
             GgmlType::Q6_K,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_NL,
         ] {
             let (be, bb) = ty.block();
             let src: Vec<u8> = match ty {
