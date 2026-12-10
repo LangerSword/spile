@@ -34,6 +34,9 @@ pub struct Tokenizer {
     byte_encoder: [char; 256],
     /// Unicode char -> GPT-2 byte, the inverse, for BPE decoding.
     byte_decoder: HashMap<char, u8>,
+    /// Byte-encoded word -> merged ids: agent traffic repeats the same words
+    /// constantly, and merges are the expensive part (the idea from GigaToken).
+    bpe_cache: std::sync::Mutex<HashMap<String, Vec<u32>>>,
     /// "<0xNN>" piece id per byte, for the byte fallback.
     byte_to_id: [Option<u32>; 256],
     pub bos: Option<u32>,
@@ -118,6 +121,7 @@ impl Tokenizer {
             bpe_ranks: HashMap::new(),
             byte_encoder: gpt2_byte_encoder(),
             byte_decoder: HashMap::new(),
+            bpe_cache: std::sync::Mutex::new(HashMap::new()),
             byte_to_id,
             bos,
             eos,
@@ -183,14 +187,37 @@ impl Tokenizer {
     }
 
     /// Byte-level BPE: pre-tokenize, byte-encode each word, merge by rank,
-    /// then map to ids with a byte fallback.
+    /// then map to ids with a byte fallback. Merged words are cached.
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
+        let mut cache = self.bpe_cache.lock().unwrap_or_else(|e| e.into_inner());
         for word in qwen_split(text) {
             let word: String = word
                 .as_bytes()
                 .iter()
                 .map(|&b| self.byte_encoder[b as usize])
                 .collect();
+            if let Some(ids) = cache.get(&word) {
+                out.extend_from_slice(ids);
+                continue;
+            }
+            let ids = self.bpe_word(&word);
+            if cache.len() >= 65536 {
+                cache.clear();
+            }
+            cache.insert(word, ids.clone());
+            out.extend_from_slice(&ids);
+        }
+    }
+
+    /// Number of cached words (a diagnostic).
+    pub fn bpe_cache_entries(&self) -> usize {
+        self.bpe_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Merge one byte-encoded word and map its symbols to ids.
+    fn bpe_word(&self, word: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        {
             // Symbols are the word's chars, chained as a linked list.
             let chars: Vec<char> = word.chars().collect();
             let mut prev: Vec<Option<usize>> = (0..chars.len()).map(|i| i.checked_sub(1)).collect();
@@ -264,6 +291,7 @@ impl Tokenizer {
                 }
             }
         }
+        out
     }
 
     /// Spaces become "▁", and one "▁" is prepended before the first word.

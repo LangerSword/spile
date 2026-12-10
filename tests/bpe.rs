@@ -145,6 +145,19 @@ fn a_missing_byte_piece_falls_back_to_unk() {
 }
 
 #[test]
+fn repeated_words_are_cached_and_encode_the_same() {
+    let t = mini();
+    let text = "hello world hello world hello world";
+    let first = t.encode(text, false);
+    let entries = t.bpe_cache_entries();
+    let second = t.encode(text, false);
+    assert_eq!(first, second, "the cache must not change the ids");
+    assert!(entries > 0, "words should have been cached");
+    // The second pass added no new words.
+    assert_eq!(t.bpe_cache_entries(), entries);
+}
+
+#[test]
 fn add_special_prepends_bos_only_when_the_checkpoint_has_one() {
     let pieces = to_vec(&["<s>", "a"]);
     let types = vec![NORMAL; 2];
