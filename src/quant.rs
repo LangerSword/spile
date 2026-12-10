@@ -213,6 +213,7 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
         match ty {
             GgmlType::Q8_0 => return unsafe { dot_q8_0_avx2(row, x) },
             GgmlType::Q4_0 => return unsafe { dot_q4_0_avx2(row, x) },
+            GgmlType::Q4_K => return unsafe { dot_q4_k_avx2(row, x) },
             _ => {}
         }
     }
@@ -301,6 +302,55 @@ unsafe fn dot_q4_0_avx2(row: &[u8], x: &[f32]) -> f32 {
             acc = _mm256_add_ps(acc, _mm256_mul_ps(hf, xv));
         }
         total += hsum(acc) * d;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+    let low_mask = _mm_set1_epi8(0x0F);
+    let mut total = 0.0;
+    let (blocks, _) = row.as_chunks::<144>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+        let xs = &x[b * 256..(b + 1) * 256];
+        let mut is = 0usize;
+        for (g, j) in (0..256).step_by(64).enumerate() {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = _mm256_set1_ps(d * sc0 as f32);
+            let n1 = _mm256_set1_ps(dmin * m0 as f32);
+            let d2 = _mm256_set1_ps(d * sc1 as f32);
+            let n2 = _mm256_set1_ps(dmin * m1 as f32);
+            let q = &qs[g * 32..g * 32 + 32];
+            let mut acc_lo = _mm256_setzero_ps();
+            let mut acc_hi = _mm256_setzero_ps();
+            for l in (0..32).step_by(8) {
+                let qv = _mm_loadl_epi64(q.as_ptr().add(l) as *const __m128i);
+                let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(qv, low_mask)));
+                let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qv, 4), low_mask)));
+                let xl = _mm256_loadu_ps(xs[j + l..].as_ptr());
+                let xh = _mm256_loadu_ps(xs[j + 32 + l..].as_ptr());
+                acc_lo = _mm256_add_ps(acc_lo, _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d1, lo), n1), xl));
+                acc_hi = _mm256_add_ps(acc_hi, _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d2, hi), n2), xh));
+            }
+            total += hsum(_mm256_add_ps(acc_lo, acc_hi));
+            is += 2;
+        }
     }
     total
 }
@@ -402,14 +452,19 @@ mod tests {
 
     #[test]
     fn dot_row_matches_the_scalar_loop() {
-        for ty in [GgmlType::Q8_0, GgmlType::Q4_0] {
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K] {
             let (be, bb) = ty.block();
             let blocks = 3;
             let mut src: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
-            // A sane f16 scale (1.0) in every block, so the comparison is not NaN.
+            // A sane f16 scale (1.0) in every block, so the comparison is not NaN;
+            // Q4_K also has a min, which must be finite too.
             for b in 0..blocks {
                 src[b * bb] = 0x00;
                 src[b * bb + 1] = 0x3C;
+                if ty == GgmlType::Q4_K {
+                    src[b * bb + 2] = 0x00;
+                    src[b * bb + 3] = 0x38;
+                }
             }
             let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
             let scalar: f32 = (0..blocks)
