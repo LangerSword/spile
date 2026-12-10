@@ -342,14 +342,16 @@ impl Qwen4Model {
             norm_key: vec_w(&pp("ple_norm_key.weight"), &mut bound)?,
             norm_query: vec_w(&pp("ple_norm_query.weight"), &mut bound)?,
         };
-        let nextn = if g.tensor("nextn.eh_proj.weight").is_some() {
+        // The MTP head sits in the last block, named blk.<last>.nextn.*
+        let np = |s: &str| format!("blk.{}.nextn.{s}", cfg.n_layers - 1);
+        let nextn = if g.tensor(&np("eh_proj.weight")).is_some() {
             Some(Nextn {
-                eh_proj: qt("nextn.eh_proj.weight", &mut bound)?,
-                enorm: vec_w("nextn.enorm.weight", &mut bound)?,
-                hnorm: vec_w("nextn.hnorm.weight", &mut bound)?,
-                hc_head_down: qt("nextn.hc_head_down.weight", &mut bound)?,
-                hc_head_norm: vec_w("nextn.hc_head_norm.weight", &mut bound)?,
-                hc_head_up: qt("nextn.hc_head_up.weight", &mut bound)?,
+                eh_proj: qt(&np("eh_proj.weight"), &mut bound)?,
+                enorm: vec_w(&np("enorm.weight"), &mut bound)?,
+                hnorm: vec_w(&np("hnorm.weight"), &mut bound)?,
+                hc_head_down: qt(&np("hc_head_down.weight"), &mut bound)?,
+                hc_head_norm: vec_w(&np("hc_head_norm.weight"), &mut bound)?,
+                hc_head_up: qt(&np("hc_head_up.weight"), &mut bound)?,
             })
         } else {
             None
