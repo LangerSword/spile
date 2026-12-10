@@ -37,6 +37,99 @@ pub struct Rope {
     pub n_rot: usize,
 }
 
+/// Deterministic pseudo-random source (xorshift64*), so a seed repeats a run.
+#[derive(Debug, Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    /// Uniform in [0, 1).
+    pub fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// Sampling parameters. `temp` 0 means greedy.
+#[derive(Debug, Clone, Copy)]
+pub struct Sampler {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self { temp: 0.0, top_k: 0, top_p: 1.0 }
+    }
+}
+
+/// Pick a token from `logits` (values are left untouched).
+pub fn sample(logits: &[f32], s: &Sampler, rng: &mut Rng) -> usize {
+    if s.temp <= 0.0 {
+        return logits.iter().enumerate().fold(0, |best, (i, &v)| if v > logits[best] { i } else { best });
+    }
+    let mut scaled: Vec<f32> = logits.iter().map(|v| v / s.temp).collect();
+    if s.top_k > 0 && s.top_k < scaled.len() {
+        let mut order: Vec<usize> = (0..scaled.len()).collect();
+        order.sort_unstable_by(|&a, &b| scaled[b].total_cmp(&scaled[a]));
+        let cutoff = scaled[order[s.top_k - 1]];
+        for v in scaled.iter_mut() {
+            if *v < cutoff {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+    softmax(&mut scaled);
+    if s.top_p < 1.0 {
+        // Keep the smallest set of most likely tokens whose mass reaches top_p.
+        let mut order: Vec<usize> = (0..scaled.len()).collect();
+        order.sort_unstable_by(|&a, &b| scaled[b].total_cmp(&scaled[a]));
+        let mut mass = 0.0;
+        let mut keep = order.len();
+        for (rank, &i) in order.iter().enumerate() {
+            mass += scaled[i];
+            if mass >= s.top_p {
+                keep = rank + 1;
+                break;
+            }
+        }
+        let kept: std::collections::HashSet<usize> = order[..keep].iter().copied().collect();
+        for (i, v) in scaled.iter_mut().enumerate() {
+            if !kept.contains(&i) {
+                *v = 0.0;
+            }
+        }
+        let sum: f32 = scaled.iter().sum();
+        for v in scaled.iter_mut() {
+            *v /= sum;
+        }
+    }
+    let mut r = rng.next_f32();
+    for (i, &p) in scaled.iter().enumerate() {
+        if r < p {
+            return i;
+        }
+        r -= p;
+    }
+    // Rounding can leave r just past the last mass: take the most likely token.
+    scaled
+        .iter()
+        .enumerate()
+        .fold(0, |best, (i, &v)| if v > scaled[best] { i } else { best })
+}
+
 impl Rope {
     /// Rotate `n_heads` heads of `head_dim` starting at `pos`.
     pub fn apply(&self, x: &mut [f32], n_heads: usize, head_dim: usize, pos: usize) {
@@ -134,5 +227,56 @@ mod tests {
         Rope { theta: 10_000.0, n_rot: 2 }.apply(&mut x, 1, 4, 1);
         assert_eq!(x[2], 5.0);
         assert_eq!(x[3], 6.0);
+    }
+
+    #[test]
+    fn greedy_sampling_is_argmax() {
+        let logits = [0.1, 0.9, 0.3];
+        let mut rng = Rng::new(7);
+        for _ in 0..10 {
+            assert_eq!(sample(&logits, &Sampler::default(), &mut rng), 1);
+        }
+    }
+
+    #[test]
+    fn top_k_one_is_argmax_even_with_temperature() {
+        let logits = [0.1, 0.9, 0.3];
+        let mut rng = Rng::new(7);
+        let s = Sampler { temp: 1.0, top_k: 1, top_p: 1.0 };
+        for _ in 0..10 {
+            assert_eq!(sample(&logits, &s, &mut rng), 1);
+        }
+    }
+
+    #[test]
+    fn sampling_is_deterministic_for_a_seed() {
+        let logits = [0.2, 0.5, 0.25, 0.05];
+        let s = Sampler { temp: 0.8, top_k: 0, top_p: 1.0 };
+        let run = |seed| {
+            let mut rng = Rng::new(seed);
+            (0..20).map(|_| sample(&logits, &s, &mut rng)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(42), run(42));
+        assert_ne!(run(42), run(43));
+    }
+
+    #[test]
+    fn top_p_keeps_only_the_likely_mass() {
+        // 0.9 dominates: with top_p 0.5 only it can be drawn.
+        let logits = [10.0, 0.0, 0.0];
+        let s = Sampler { temp: 1.0, top_k: 0, top_p: 0.5 };
+        let mut rng = Rng::new(3);
+        for _ in 0..20 {
+            assert_eq!(sample(&logits, &s, &mut rng), 0);
+        }
+    }
+
+    #[test]
+    fn rng_stays_in_the_unit_interval() {
+        let mut rng = Rng::new(1);
+        for _ in 0..1000 {
+            let v = rng.next_f32();
+            assert!((0.0..1.0).contains(&v), "{v}");
+        }
     }
 }

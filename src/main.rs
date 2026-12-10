@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata]
-       spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]";
+       spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]
+                     [--temp T] [--top-k K] [--top-p P] [--seed S]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +46,8 @@ fn main() -> ExitCode {
             let mut n_new = 0usize;
             let mut ctx: Option<usize> = None;
             let mut use_mmap = false;
+            let mut sampler = spile::ops::Sampler::default();
+            let mut seed = 0u64;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -55,6 +58,10 @@ fn main() -> ExitCode {
                     "-p" => prompt_text = it.next().cloned(),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()),
+                    "--temp" => sampler.temp = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0),
+                    "--top-k" => sampler.top_k = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    "--top-p" => sampler.top_p = it.next().and_then(|s| s.parse().ok()).unwrap_or(1.0),
+                    "--seed" => seed = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--mmap" => use_mmap = true,
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
@@ -71,7 +78,7 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
-            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx, use_mmap) {
+            match forward(&path, prompt_text.as_deref(), &tokens, n_new, ctx, use_mmap, sampler, seed) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -97,6 +104,8 @@ fn forward(
     n_new: usize,
     ctx: Option<usize>,
     use_mmap: bool,
+    sampler: spile::ops::Sampler,
+    seed: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
@@ -122,8 +131,9 @@ fn forward(
     let mut ids = prompt.clone();
     let mut pos = 0;
     let mut next = 0;
+    let mut rng = spile::ops::Rng::new(seed);
     for &t in &prompt {
-        next = spile::model::argmax(&model.forward(t, pos, &mut cache)) as u32;
+        next = spile::ops::sample(&model.forward(t, pos, &mut cache), &sampler, &mut rng) as u32;
         pos += 1;
     }
     print!("{}", tok.decode(&prompt, false));
@@ -144,7 +154,7 @@ fn forward(
                 logits[order[0]] - logits[order[1]]
             );
         }
-        next = spile::model::argmax(&logits) as u32;
+        next = spile::ops::sample(&logits, &sampler, &mut rng) as u32;
         pos += 1;
     }
     println!();
