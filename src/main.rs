@@ -86,14 +86,18 @@ fn main() -> ExitCode {
         Some("qwen4") => {
             let mut path: Option<PathBuf> = None;
             let mut tokens: Vec<u32> = Vec::new();
+            let mut prompt_text: Option<String> = None;
             let mut n_new = 0usize;
             let mut ctx = 512usize;
+            let mut cache_mb = 1024usize;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--tokens" => tokens = it.next().map(|s| parse_ids(s)).unwrap_or_default(),
+                    "-p" => prompt_text = Some(it.next().cloned().unwrap_or_default()),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()).unwrap_or(512),
+                    "--expert-cache-mb" => cache_mb = it.next().and_then(|s| s.parse().ok()).unwrap_or(1024),
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
                         eprintln!("unknown flag {other}\n{USAGE}");
@@ -105,7 +109,7 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match load_qwen4(&path, &tokens, n_new, ctx) {
+            match load_qwen4(&path, prompt_text.as_deref(), &tokens, n_new, ctx, cache_mb) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -200,9 +204,11 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
 /// Bind every Qwen4 tensor through the mapping, then optionally run a forward.
 fn load_qwen4(
     path: &Path,
-    tokens: &[u32],
+    prompt_text: Option<&str>,
+    prompt_ids: &[u32],
     n_new: usize,
     ctx: usize,
+    cache_mb: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
@@ -221,32 +227,41 @@ fn load_qwen4(
         (_, Some(a)) => println!("blk0     attention q {:?}x{:?} v {:?}x{:?}", a.q.rows(), a.q.cols(), a.v.rows(), a.v.cols()),
         _ => println!("blk0     neither linear nor attention"),
     }
-    if tokens.is_empty() {
+    if prompt_text.is_none() && prompt_ids.is_empty() {
         return Ok(());
     }
+    let tok = spile::tokenizer::Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
+    let tokens: Vec<u32> = match prompt_text {
+        Some(text) => tok.encode(text, false),
+        None => prompt_ids.to_vec(),
+    };
 
-    let mut st = spile::qwen4::block::ModelState::new(&model, ctx);
+    let mut st = spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
-    for &t in tokens {
+    for &t in &tokens {
         next = spile::model::argmax(&spile::qwen4::block::forward(&model, t, pos, &mut st)) as u32;
         pos += 1;
     }
-    let mut ids: Vec<u32> = tokens.to_vec();
+    let mut ids: Vec<u32> = tokens.clone();
+    print!("{}", tok.decode(&tokens, false));
     for _ in 0..n_new {
         ids.push(next);
+        use std::io::Write;
+        std::io::stdout().write_all(&tok.decode_bytes(&[next], false)).ok();
+        std::io::stdout().flush().ok();
         let logits = spile::qwen4::block::forward(&model, next, pos, &mut st);
         pos += 1;
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-        let top: Vec<String> = order.iter().take(5).map(|&i| format!("{i}:{:.3}", logits[i])).collect();
-        println!("tok {next:>6}  top5 {}", top.join(" "));
-        next = order[0] as u32;
+        next = spile::model::argmax(&logits) as u32;
     }
     let secs = started.elapsed().as_secs_f64();
-    println!("ids {ids:?}");
-    println!("{pos} positions in {secs:.2} s ({:.2} tok/s)", pos as f64 / secs);
+    println!();
+    let s = st.expert_cache_stats();
+    println!(
+        "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",
+        pos as f64 / secs, s.hits, s.misses, s.evictions, s.bytes_used / (1024 * 1024)
+    );
     Ok(())
 }
 

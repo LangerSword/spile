@@ -26,16 +26,19 @@
 //!   `Qwen4ExpForCausalLM` ignores `mtp.*` on load, and its forward only runs
 //!   the decoder layers plus the lm head.
 
+use crate::cache::ExpertCache;
 use crate::qwen4::{attention, deltanet, hc, moe, ple, LayerKind, Qwen4Model};
 
 /// Per-layer carry-over of one sequence: a growing KV cache for every
-/// full-attention block, a DeltaNet state for every recurrent block, and the
-/// recent token history PLE hashes.
+/// full-attention block, a DeltaNet state for every recurrent block, the
+/// recent token history PLE hashes, and the expert cache the MoE reads through.
 pub struct ModelState {
     layers: Vec<LayerState>,
     /// The last `ple_ngram` tokens, oldest first: what PLE hashes for the
     /// current position (the reference keeps the same window in its cache).
     tokens: Vec<u32>,
+    /// Hot experts kept in RAM; a miss pages them in from the model mapping.
+    expert_cache: ExpertCache,
 }
 
 /// One block's carry-over: exactly one of the two, matching the layer kind.
@@ -46,8 +49,15 @@ enum LayerState {
 
 impl ModelState {
     /// A fresh state for one sequence: `ctx` positions of KV cache per
-    /// full-attention block, zeroed DeltaNet states, empty token history.
+    /// full-attention block, zeroed DeltaNet states, empty token history and
+    /// the default expert cache.
     pub fn new(model: &Qwen4Model, ctx: usize) -> Self {
+        Self::with_expert_cache(model, ctx, 1024 * 1024 * 1024)
+    }
+
+    /// As [`ModelState::new`], with a given expert-cache budget in bytes
+    /// (0 keeps no experts, every read goes to the model mapping).
+    pub fn with_expert_cache(model: &Qwen4Model, ctx: usize, expert_cache_bytes: usize) -> Self {
         let cfg = &model.cfg;
         assert!(ctx > 0, "the attention cache needs at least one position");
         let layers = (0..cfg.n_layers)
@@ -56,7 +66,16 @@ impl ModelState {
                 LayerKind::Attention => LayerState::Attention(attention::AttnCache::new(cfg, ctx)),
             })
             .collect();
-        Self { layers, tokens: Vec::with_capacity(cfg.ple_ngram.max(1)) }
+        Self {
+            layers,
+            tokens: Vec::with_capacity(cfg.ple_ngram.max(1)),
+            expert_cache: ExpertCache::new(expert_cache_bytes),
+        }
+    }
+
+    /// Hit/miss counters of the expert cache so far.
+    pub fn expert_cache_stats(&self) -> crate::cache::CacheStats {
+        self.expert_cache.stats()
     }
 }
 
@@ -116,7 +135,7 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
 
         // The MoE half: the same mix / run / apply.
         let x = hc::mix(cfg, &layer.hc_ffn, &stream);
-        let y = moe::forward(cfg, &layer.moe, &x);
+        let y = moe::forward_cached(cfg, &layer.moe, &x, &mut st.expert_cache, i as u16);
         stream = hc::apply(cfg, &layer.hc_ffn, &stream, &y);
     }
 
