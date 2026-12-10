@@ -1,2 +1,402 @@
 //! Hyper-connections: the low-rank mix that carries a block's residual stream
 //! through its attention and feed-forward sublayers.
+//!
+//! The reference is `Qwen4ExpTextGatedResidual` in transformers' qwen4_exp
+//! modeling. Instead of one hidden-sized residual vector, a block keeps
+//! `hc_count` parallel streams, laid out stream-major: stream `s` occupies
+//! `[s * hidden, (s + 1) * hidden)`. One hyper-connection
+//!
+//! 1. RMS-normalizes every stream on its own (grouped by `hidden`, the
+//!    reference's `group_size`), scaled by the `[hc_count * hidden]` gamma;
+//! 2. mixes the normalized streams into the single hidden vector a sublayer
+//!    reads: `mean_s(sigmoid(up(silu(down(x_s) / hc))) * x_s)`;
+//! 3. scatters the sublayer output back into every stream:
+//!    `stream_s + 2 * sigmoid(inject(x_s) / hc) * sublayer_out`.
+//!
+//! `down` and `inject` share one input, so the checkpoint merges them row-wise
+//! into `Hc::down_inject`: the first `lowrank` rows are `down`, the last
+//! `hc_count` rows are `inject`. The widths are read from the bound tensors,
+//! never assumed.
+
+use crate::ops::{rmsnorm, silu};
+use crate::qwen4::{Hc, Qwen4Config};
+
+/// The width of the flattened stream vector: `hc_count` hidden-sized streams.
+fn hc_dim(cfg: &Qwen4Config) -> usize {
+    cfg.hc_count * cfg.hidden
+}
+
+/// Logistic sigmoid, the gate the reference applies to both mix weights.
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// The low-rank width of the mix, read from the bound tensors.
+///
+/// `Hc::up` turns `lowrank` values into the whole stream and `down_inject`
+/// holds the `lowrank` down rows followed by the `hc_count` inject rows, so the
+/// two must agree with each other and with the stream width.
+fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    assert_eq!(hc.up.rows(), dim, "hc up must produce one value per stream element");
+    assert_eq!(hc.down_inject.cols(), dim, "hc down_inject must read the whole stream");
+    assert!(hc.down_inject.rows() >= hc_count, "hc down_inject must hold the down and inject rows");
+    let lowrank = hc.down_inject.rows() - hc_count;
+    assert_eq!(hc.up.cols(), lowrank, "hc up must consume the down rows of down_inject");
+    lowrank
+}
+
+/// The grouped RMS norm over the streams.
+///
+/// Each hidden-sized stream is normalized on its own, then scaled by its slice
+/// of the gamma. A gamma of `hidden` values (rather than `hc_count * hidden`)
+/// is shared by every stream.
+fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    let dim = hc_dim(cfg);
+    assert_eq!(stream.len(), dim, "hyper-connection stream has the wrong length");
+    assert!(
+        hc.norm.len() == dim || hc.norm.len() == hidden,
+        "hc norm gamma must be {hidden} or {dim} long, got {}",
+        hc.norm.len()
+    );
+    let mut out = vec![0.0; dim];
+    for (s, (o, x)) in out.chunks_exact_mut(hidden).zip(stream.chunks_exact(hidden)).enumerate() {
+        let gamma = if hc.norm.len() == hidden {
+            &hc.norm[..]
+        } else {
+            &hc.norm[s * hidden..(s + 1) * hidden]
+        };
+        rmsnorm(x, gamma, cfg.eps, o);
+    }
+    out
+}
+
+/// The reference's gated reduction of the streams to one hidden vector.
+///
+/// This is what a sublayer reads: `mean_s(sigmoid(up(silu(down(x_s) / hc))) * x_s)`
+/// over the normalized streams. The final output mixer is the same function
+/// with the head's hyper-connection.
+pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let inv = 1.0 / hc_count as f32;
+    let xn = norm_streams(cfg, hc, stream);
+
+    let lowrank = lowrank(cfg, hc);
+    let mut lo = vec![0.0; lowrank];
+    hc.down_inject.matvec_rows(0, &xn, &mut lo);
+    for v in lo.iter_mut() {
+        *v = silu(*v * inv);
+    }
+
+    let mut gate = vec![0.0; hc_dim(cfg)];
+    hc.up.matvec(&lo, &mut gate);
+
+    let mut out = vec![0.0; hidden];
+    for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
+        for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
+            *o += sigmoid(*g) * x;
+        }
+    }
+    for v in out.iter_mut() {
+        *v *= inv;
+    }
+    out
+}
+
+/// The per-stream scatter weights `2 * sigmoid(inject(x_s) / hc)`.
+fn inject_weights(cfg: &Qwen4Config, hc: &Hc, xn: &[f32]) -> Vec<f32> {
+    let hc_count = cfg.hc_count;
+    let inv = 1.0 / hc_count as f32;
+    let lowrank = lowrank(cfg, hc);
+    let mut logits = vec![0.0; hc_count];
+    hc.down_inject.matvec_rows(lowrank, xn, &mut logits);
+    logits.iter().map(|v| 2.0 * sigmoid(*v * inv)).collect()
+}
+
+/// Add a sublayer's output back into every stream.
+///
+/// `stream` holds `hc_count` hidden-sized streams, `sublayer_out` is the
+/// sublayer's hidden-sized output, and the result is the updated streams
+/// flattened (`hc_count * hidden`). A zero sublayer output leaves the streams
+/// untouched, as the reference's plain residual add implies.
+pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    assert_eq!(sublayer_out.len(), hidden, "sublayer output has the wrong length");
+    let xn = norm_streams(cfg, hc, stream);
+    let weights = inject_weights(cfg, hc, &xn);
+    let mut out = stream.to_vec();
+    for (s, o) in out.chunks_exact_mut(hidden).enumerate() {
+        for (o, b) in o.iter_mut().zip(sublayer_out) {
+            *o += weights[s] * b;
+        }
+    }
+    out
+}
+
+/// Collapse the streams to one hidden vector by their plain mean.
+///
+/// The reference's weighted reduction is [`mix`] (it needs the hyper-connection
+/// weights); this mean is the collapse for a consumer that reads a single
+/// hidden row per token, e.g. an exported layer input.
+pub fn reduce(cfg: &Qwen4Config, stream: &[f32]) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    assert_eq!(stream.len(), hc_dim(cfg), "hyper-connection stream has the wrong length");
+    let mut out = vec![0.0; hidden];
+    for x in stream.chunks_exact(hidden) {
+        for (o, v) in out.iter_mut().zip(x) {
+            *o += v;
+        }
+    }
+    let inv = 1.0 / cfg.hc_count as f32;
+    for v in out.iter_mut() {
+        *v *= inv;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+    use crate::tensor::Qt;
+
+    /// A test config: only the fields the hyper-connection reads matter.
+    /// `eps` is 0 so a stream of whole numbers normalizes exactly.
+    fn cfg(hc_count: usize, hidden: usize) -> Qwen4Config {
+        Qwen4Config {
+            n_layers: 1,
+            hidden,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: hidden,
+            value_dim: hidden,
+            rope_dim: 0,
+            rope_sections: vec![],
+            theta: 10_000.0,
+            eps: 0.0,
+            n_experts: 0,
+            n_experts_used: 0,
+            ffn_expert: 0,
+            ffn_shared: 0,
+            n_nextn: 0,
+            ssm_conv: 0,
+            ssm_state: 0,
+            ssm_groups: 0,
+            ssm_dt_rank: 0,
+            ssm_inner: 0,
+            recurrent: vec![],
+            full_attn_interval: 0,
+            hc_count,
+            hc_lowrank: 1,
+            indexer_heads: 0,
+            indexer_key_dim: 0,
+            indexer_top_k: 0,
+            compress_ratios: vec![],
+            ple_layers: vec![],
+            ple_ngram: 0,
+            ple_heads_per_ngram: 0,
+            ple_conv: 0,
+            ple_embd: 0,
+            ctx: 1,
+            vocab: 1,
+        }
+    }
+
+    /// An F32 `Qt` from row-major values.
+    fn qt(rows: usize, cols: usize, vals: &[f32]) -> Qt {
+        assert_eq!(vals.len(), rows * cols);
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Qt::from_parts(GgmlType::F32, rows, cols, bytes).expect("f32 tensor of the right shape")
+    }
+
+    /// A hyper-connection over `cfg` with a given lowrank and all-ones gammas.
+    fn hc(cfg: &Qwen4Config, lowrank: usize) -> Hc {
+        let dim = hc_dim(cfg);
+        Hc {
+            norm: vec![1.0; dim],
+            up: qt(dim, lowrank, &vec![0.1; dim * lowrank]),
+            down_inject: qt(lowrank + cfg.hc_count, dim, &vec![0.1; (lowrank + cfg.hc_count) * dim]),
+        }
+    }
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn apply_and_mix_keep_one_stream_per_hidden_copy() {
+        let c = cfg(3, 4);
+        let h = hc(&c, 2);
+        let stream = vec![0.5; 3 * 4];
+        let out = apply(&c, &h, &stream, &[0.25; 4]);
+        assert_eq!(out.len(), 3 * 4);
+        assert_eq!(mix(&c, &h, &stream).len(), 4);
+        assert_eq!(reduce(&c, &stream).len(), 4);
+    }
+
+    #[test]
+    fn reduce_of_apply_is_one_hidden_vector() {
+        let c = cfg(2, 3);
+        let h = hc(&c, 1);
+        let stream = [0.3, -0.5, 1.0, 2.0, 0.0, -1.0];
+        let out = apply(&c, &h, &stream, &[1.0, -2.0, 0.5]);
+        assert_eq!(out.len(), 6);
+        assert_eq!(reduce(&c, &out).len(), c.hidden);
+    }
+
+    #[test]
+    fn a_zero_sublayer_output_leaves_the_streams_unchanged() {
+        let c = cfg(2, 3);
+        let h = hc(&c, 1);
+        let stream = [0.7, -1.2, 0.3, 2.0, 0.1, -0.5];
+        let out = apply(&c, &h, &stream, &[0.0; 3]);
+        // Every stream is exactly its old value, so every linear combination
+        // of the streams (the mean, the gated mix) is unchanged too.
+        assert_eq!(out, stream);
+        assert_eq!(reduce(&c, &out), reduce(&c, &stream));
+        assert_eq!(mix(&c, &h, &out), mix(&c, &h, &stream));
+    }
+
+    #[test]
+    fn apply_scatters_with_two_sigmoid_weights() {
+        // hc = 2, hidden = 2, lowrank = 1: the merged tensor is one down row
+        // followed by the two inject rows.
+        let c = cfg(2, 2);
+        let h = Hc {
+            norm: vec![1.0; 4],
+            up: qt(4, 1, &[0.0; 4]),
+            // down row: all nines (never read); inject rows: [2,0,0,0] and [0,3,0,0].
+            down_inject: qt(3, 4, &[9.0, 9.0, 9.0, 9.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0]),
+        };
+        // Every stream normalizes to itself (rms 1).
+        let stream = [1.0, 1.0, 1.0, 1.0];
+        let sublayer = [1.0, -1.0];
+        let out = apply(&c, &h, &stream, &sublayer);
+        // inject logits are 2 and 3, halved (1/hc) then doubled by sigmoid.
+        let w0 = 2.0 / (1.0 + (-1.0f32).exp());
+        let w1 = 2.0 / (1.0 + (-1.5f32).exp());
+        close(out[0], 1.0 + w0);
+        close(out[1], 1.0 - w0);
+        close(out[2], 1.0 + w1);
+        close(out[3], 1.0 - w1);
+    }
+
+    #[test]
+    fn mix_is_the_sigmoid_gated_mean_of_the_streams() {
+        // hc = 2, hidden = 2, lowrank = 1.
+        let c = cfg(2, 2);
+        let h = Hc {
+            norm: vec![1.0; 4],
+            up: qt(4, 1, &[1.0, 2.0, 0.0, 0.0]),
+            // down row: [2, 0, 0, 0]; inject rows are never read by the mix.
+            down_inject: qt(3, 4, &[2.0, 0.0, 0.0, 0.0, 7.0, 7.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0]),
+        };
+        let stream = [1.0, 1.0, 1.0, 1.0];
+        let mixed = mix(&c, &h, &stream);
+        // lo = 2; / hc = 1; silu(1); gate = up @ lo = [silu, 2 * silu, 0, 0].
+        let lo = 1.0f32 / (1.0 + (-1.0f32).exp());
+        let g0 = 1.0 / (1.0 + (-lo).exp());
+        let g1 = 1.0 / (1.0 + (-2.0 * lo).exp());
+        // (sigmoid(gate) * xn_0 + sigmoid(0) * xn_1) / 2, per hidden index.
+        close(mixed[0], (g0 + 0.5) / 2.0);
+        close(mixed[1], (g1 + 0.5) / 2.0);
+    }
+
+    #[test]
+    fn the_norm_is_grouped_per_stream() {
+        // A gamma that zeroes the second stream: the first stream's norm must
+        // not depend on the second stream's magnitude.
+        let c = cfg(2, 2);
+        let h = Hc {
+            norm: vec![1.0, 1.0, 0.0, 0.0],
+            up: qt(4, 1, &[0.0; 4]),
+            down_inject: qt(3, 4, &[0.0; 12]),
+        };
+        let a = [3.0, 4.0, 5.0, 6.0];
+        let mut b = a;
+        b[2] *= 100.0;
+        b[3] *= 100.0;
+        let xn_a = norm_streams(&c, &h, &a);
+        let xn_b = norm_streams(&c, &h, &b);
+        // Stream 0: rms = sqrt((9 + 16) / 2) = 5 / sqrt(2).
+        close(xn_a[0], 3.0 / (12.5f32).sqrt());
+        close(xn_a[1], 4.0 / (12.5f32).sqrt());
+        assert_eq!(xn_a[..2], xn_b[..2]);
+        assert_eq!(xn_a[2..], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_shared_gamma_scales_every_stream() {
+        let c = cfg(2, 2);
+        let h = Hc {
+            norm: vec![2.0, 2.0],
+            up: qt(4, 1, &[0.0; 4]),
+            down_inject: qt(3, 4, &[0.0; 12]),
+        };
+        // Each stream is normalized on its own, then both by the shared gamma.
+        let xn = norm_streams(&c, &h, &[3.0, 4.0, 6.0, 8.0]);
+        close(xn[0], 2.0 * 3.0 / (12.5f32).sqrt());
+        close(xn[1], 2.0 * 4.0 / (12.5f32).sqrt());
+        close(xn[2], 2.0 * 6.0 / 50.0f32.sqrt());
+        close(xn[3], 2.0 * 8.0 / 50.0f32.sqrt());
+    }
+
+    #[test]
+    fn reduce_is_the_mean_over_streams() {
+        let c = cfg(2, 2);
+        assert_eq!(reduce(&c, &[1.0, 2.0, 3.0, 4.0]), [2.0, 3.0]);
+    }
+
+    #[test]
+    fn the_lowrank_width_comes_from_the_tensors() {
+        let c = cfg(2, 4);
+        // up consumes 3 values even though the config's hc_lowrank says 1.
+        let h = hc(&c, 3);
+        assert_eq!(lowrank(&c, &h), 3);
+        let stream = [0.1; 8];
+        assert_eq!(mix(&c, &h, &stream).len(), 4);
+        assert_eq!(apply(&c, &h, &stream, &[0.1; 4]).len(), 8);
+    }
+
+    #[test]
+    fn repeats_are_bit_identical() {
+        let c = cfg(3, 2);
+        let h = hc(&c, 2);
+        let stream: Vec<f32> = (0..6).map(|i| (i as f32 * 0.37).sin()).collect();
+        let out = [0.2, -0.4];
+        assert_eq!(apply(&c, &h, &stream, &out), apply(&c, &h, &stream, &out));
+        assert_eq!(mix(&c, &h, &stream), mix(&c, &h, &stream));
+        assert_eq!(reduce(&c, &stream), reduce(&c, &stream));
+    }
+
+    #[test]
+    #[should_panic(expected = "stream has the wrong length")]
+    fn apply_rejects_a_stream_of_the_wrong_length() {
+        let c = cfg(2, 3);
+        let h = hc(&c, 1);
+        apply(&c, &h, &[0.0; 5], &[0.0; 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "sublayer output has the wrong length")]
+    fn apply_rejects_a_sublayer_output_of_the_wrong_length() {
+        let c = cfg(2, 3);
+        let h = hc(&c, 1);
+        apply(&c, &h, &[0.0; 6], &[0.0; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "hc up must consume the down rows")]
+    fn rejects_an_up_projection_that_does_not_match_the_merged_rows() {
+        let c = cfg(2, 2);
+        let h = Hc {
+            norm: vec![1.0; 4],
+            up: qt(4, 5, &[0.0; 20]),
+            down_inject: qt(3, 4, &[0.0; 12]),
+        };
+        mix(&c, &h, &[0.0; 4]);
+    }
+}

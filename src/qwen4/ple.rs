@@ -1,1 +1,481 @@
 //! The per-layer-token embedding (PLE) and the n-gram embedding branch.
+//!
+//! PLE gives one decoder layer an extra input: the hashed n-gram embedding of
+//! the token history, projected to one key per hyper-connection stream and to a
+//! shared value, gated by the normalized hidden state, then refined by a dilated
+//! depthwise convolution. The block adds the result to its hidden state.
+//!
+//! Reference: `transformers/models/qwen4_exp/modeling_qwen4_exp.py`,
+//! `Qwen4ExpTextNGramEmbedding` + `Qwen4ExpTextPLELayer`.
+//!
+//! Stated by the reference: the n-gram hash (an order-`n` mix of the last `n`
+//! tokens with splitmix64-derived odd multipliers, one prime-sized vocabulary
+//! slice per head), the grouped RMS norms, the signed-square-root gate, the
+//! SiLU depthwise convolution dilated by the n-gram size, and the
+//! `gated_value + conv` output that the block adds to the residual.
+//!
+//! Inferred, because [`Qwen4Config`] carries no PLE hash constants (the GGUF
+//! keeps them in `qwen4exp.ple.*` metadata this crate does not read yet): the
+//! per-head slice sizes and offsets are the reference's prime walk started from
+//! the token vocabulary, and the seed is the reference default (1234).
+
+use crate::ops::{rmsnorm, silu};
+use crate::qwen4::{Ple, Qwen4Config};
+
+// SplitMix64 constants, as in the reference's `_splitmix64`.
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
+const PRIME_1: u64 = 10_007;
+/// The reference's default hash seed.
+const HASH_SEED: u64 = 1234;
+/// Position of this PLE module among the model's PLE layers: [`Ple`] holds one.
+const PLE_LAYER_INDEX: usize = 0;
+
+/// Number of hashed heads: one set of `heads_per_ngram` per n-gram order.
+fn head_count(cfg: &Qwen4Config) -> usize {
+    cfg.ple_ngram.saturating_sub(1) * cfg.ple_heads_per_ngram
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(SPLITMIX_GAMMA);
+    value = (value ^ (value >> 30)).wrapping_mul(SPLITMIX_M1);
+    value = (value ^ (value >> 27)).wrapping_mul(SPLITMIX_M2);
+    value ^ (value >> 31)
+}
+
+/// One odd multiplier per context position, from the reference's
+/// `_build_layer_multipliers`: large enough to spread small token ids apart,
+/// and bounded so the products cannot overflow.
+fn layer_multipliers(cfg: &Qwen4Config) -> Vec<u64> {
+    let unigram = cfg.vocab.max(1) as u64;
+    let multiplier_max = ((1u64 << 63) - 1) / unigram;
+    let half_bound = (multiplier_max / 2).max(1);
+    let base_seed = HASH_SEED.wrapping_add(PRIME_1 * PLE_LAYER_INDEX as u64);
+    (0..cfg.ple_ngram)
+        .map(|index| {
+            let value = base_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(index as u64 + 1));
+            2 * (splitmix64(value) % half_bound) + 1
+        })
+        .collect()
+}
+
+fn is_prime(value: usize) -> bool {
+    if value < 2 {
+        return false;
+    }
+    if value.is_multiple_of(2) {
+        return value == 2;
+    }
+    (3..=value.isqrt()).step_by(2).all(|d| !value.is_multiple_of(d))
+}
+
+/// The `count`-th prime strictly after `start`, as in `_find_nth_prime_after`.
+fn nth_prime_after(start: usize, count: usize) -> usize {
+    let mut prime = start;
+    for _ in 0..count {
+        prime += 1;
+        while !is_prime(prime) {
+            prime += 1;
+        }
+    }
+    prime
+}
+
+/// Sizes and offsets of each head's vocabulary slice in the PLE table.
+///
+/// The reference gives every head its own prime-sized slice, walking the primes
+/// from `ngram_vocab_size_base` and accumulating the offsets. That base, the
+/// seed's effect and the resulting arrays are GGUF metadata; since
+/// [`Qwen4Config`] does not carry them, the token vocabulary stands in for the
+/// base: the walk is the reference's, only its starting point is inferred.
+fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
+    let base = cfg.vocab.max(1);
+    let heads = head_count(cfg);
+    let mut sizes = Vec::with_capacity(heads);
+    let mut offsets = Vec::with_capacity(heads);
+    let mut total = 0;
+    for head in 0..heads {
+        let size = nth_prime_after(base - 1, PLE_LAYER_INDEX * heads + head + 1);
+        sizes.push(size);
+        offsets.push(total);
+        total += size;
+    }
+    (sizes, offsets)
+}
+
+/// One hashed table row per n-gram head, for the token at `end` of `token_ids`.
+///
+/// Empty when there is no token to hash. Missing predecessors (before the
+/// sequence start) count as token 0: the reference substitutes the EOS token,
+/// which [`Qwen4Config`] does not carry.
+fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize> {
+    let heads = head_count(cfg);
+    if token_ids.is_empty() || heads == 0 {
+        return Vec::new();
+    }
+    let end = end.min(token_ids.len() - 1);
+    let token = |back: usize| -> u64 {
+        if back <= end {
+            token_ids[end - back] as u64
+        } else {
+            0
+        }
+    };
+    let multipliers = layer_multipliers(cfg);
+    let (sizes, offsets) = head_ranges(cfg);
+    let mut ids = Vec::with_capacity(heads);
+    for ngram in 2..=cfg.ple_ngram {
+        let mut mixed = token(0).wrapping_mul(multipliers[0]);
+        for (position, &multiplier) in multipliers.iter().enumerate().take(ngram).skip(1) {
+            mixed ^= token(position).wrapping_mul(multiplier);
+        }
+        let first = (ngram - 2) * cfg.ple_heads_per_ngram;
+        for head in first..first + cfg.ple_heads_per_ngram {
+            ids.push((mixed % sizes[head] as u64) as usize + offsets[head]);
+        }
+    }
+    ids
+}
+
+/// The hashed n-gram embedding of the last token of `token_ids`.
+///
+/// One value per head (n-gram order major, head minor), in head order: the row
+/// index into the PLE table that each head selects. The values are row indices
+/// rather than gathered rows because the table lives in [`Ple`], which this
+/// signature does not take; [`forward`] gathers them.
+pub fn ngram_embedding(cfg: &Qwen4Config, token_ids: &[u32]) -> Vec<f32> {
+    let end = token_ids.len().saturating_sub(1);
+    ngram_row_ids(cfg, token_ids, end).into_iter().map(|id| id as f32).collect()
+}
+
+/// The reference's `Qwen4ExpTextRMSNorm(group_size = hidden_size)`: one RMS norm
+/// per group, each with its own slice of the 1-D weight. The GGUF stores these
+/// weights already one-centred, so there is no `1 +`.
+fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, eps: f32) -> Vec<f32> {
+    assert_eq!(x.len(), weight.len(), "a norm weight must match its input");
+    assert!(groups > 0 && x.len().is_multiple_of(groups), "input must split into whole groups");
+    let group = x.len() / groups;
+    let mut out = vec![0.0; x.len()];
+    for ((xs, ws), os) in x.chunks(group).zip(weight.chunks(group)).zip(out.chunks_mut(group)) {
+        rmsnorm(xs, ws, eps, os);
+    }
+    out
+}
+
+/// The PLE contribution of one position: what the block adds to its hidden
+/// state.
+///
+/// `token_ids` is the token history and `pos` the position of the current
+/// token; the n-gram window ends there (clamped to the history). `x` is the
+/// block's hidden state, `hc_count * hidden` wide. The return value is the
+/// reference's PLE output (gated value plus the short convolution) - the block
+/// adds it to `x`, it is not the summed residual.
+///
+/// The convolution is dilated by the n-gram size and causal, but this call is
+/// stateless: taps that reach positions before `pos` have no conv state to read,
+/// so they read zero, exactly as the reference zero-pads when it runs without a
+/// cache.
+pub fn forward(cfg: &Qwen4Config, w: &Ple, token_ids: &[u32], x: &[f32], pos: usize) -> Vec<f32> {
+    let hc = cfg.hc_count;
+    let hidden = cfg.hidden;
+    let hc_dim = hc * hidden;
+    let heads = head_count(cfg);
+    let head_dim = w.token_embd.cols();
+    let emb_dim = heads * head_dim;
+
+    assert_eq!(x.len(), hc_dim, "the hidden state must be hc_count * hidden wide");
+    assert_eq!(w.key.rows(), hc_dim);
+    assert_eq!(w.key.cols(), emb_dim);
+    assert_eq!(w.value.rows(), hidden);
+    assert_eq!(w.value.cols(), emb_dim);
+    assert_eq!(w.conv1d.rows(), hc_dim);
+    assert_eq!(w.conv1d.cols(), cfg.ple_conv);
+    assert!(cfg.ple_conv >= 1, "the PLE convolution needs a kernel");
+
+    // 1. The n-gram embedding: one table row per head, concatenated. The table
+    //    is the huge global embedding, so it is read row by row, never expanded.
+    let ids = ngram_row_ids(cfg, token_ids, pos);
+    let mut emb = vec![0.0; emb_dim];
+    for (head, chunk) in emb.chunks_mut(head_dim).enumerate() {
+        let Some(&id) = ids.get(head) else {
+            // no token to hash: the embedding stays zero
+            break;
+        };
+        assert!(
+            id < w.token_embd.rows(),
+            "n-gram head {head} hashes to row {id}, past the PLE table's {} rows",
+            w.token_embd.rows()
+        );
+        w.token_embd.row(id, chunk);
+    }
+
+    // 2. Key per hyper-connection stream, value shared by all of them.
+    let mut key = vec![0.0; hc_dim];
+    w.key.matvec(&emb, &mut key);
+    let mut value = vec![0.0; hidden];
+    w.value.matvec(&emb, &mut value);
+
+    // 3. The grouped norms of the key and of the block's hidden state.
+    let key_normed = grouped_rmsnorm(&key, &w.norm_key, hc, cfg.eps);
+    let query_normed = grouped_rmsnorm(x, &w.norm_query, hc, cfg.eps);
+
+    // 4. One gate per stream: the key/query dot product scaled by sqrt(hidden),
+    //    through a signed square root.
+    let scale = 1.0 / (hidden as f32).sqrt();
+    let gate: Vec<f32> = (0..hc)
+        .map(|stream| {
+            let at = stream * hidden..(stream + 1) * hidden;
+            let dot: f32 = key_normed[at.clone()]
+                .iter()
+                .zip(&query_normed[at])
+                .map(|(k, q)| k * q)
+                .sum();
+            let g = dot * scale;
+            if g > 0.0 {
+                g.max(1e-6).sqrt()
+            } else if g < 0.0 {
+                -(-g).max(1e-6).sqrt()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    // 5. The gated value: one copy of `value` per stream, scaled by its gate.
+    let mut gated = vec![0.0; hc_dim];
+    for (stream, &g) in gate.iter().enumerate() {
+        let weight = 1.0 / (1.0 + (-g).exp());
+        for (out, &v) in gated[stream * hidden..(stream + 1) * hidden].iter_mut().zip(&value) {
+            *out = weight * v;
+        }
+    }
+
+    // 6. norm_conv, then the depthwise convolution, then SiLU.
+    let conv_in = grouped_rmsnorm(&gated, &w.norm_conv, hc, cfg.eps);
+    let kernel = cfg.ple_conv;
+    let mut conv_w = vec![0.0; hc_dim * kernel];
+    for (channel, taps) in conv_w.chunks_mut(kernel).enumerate() {
+        w.conv1d.row(channel, taps);
+    }
+    // out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k) * ngram_size]: only the last
+    // tap lands on the current position, the others need earlier positions'
+    // conv inputs (see the note on history above).
+    let last = kernel - 1;
+
+    // 7. The block adds this to its hidden state.
+    let mut out = gated;
+    for ((o, &normalized), taps) in out.iter_mut().zip(&conv_in).zip(conv_w.chunks(kernel)) {
+        *o += silu(taps[last] * normalized);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+    use crate::tensor::Qt;
+
+    /// A small Qwen4 shape: hidden 8, 2 hyper-connection streams, 4 n-gram heads
+    /// of width 4.
+    fn cfg() -> Qwen4Config {
+        Qwen4Config {
+            n_layers: 4,
+            hidden: 8,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 4,
+            value_dim: 4,
+            rope_dim: 2,
+            rope_sections: vec![1, 1, 0, 0],
+            theta: 10_000.0,
+            eps: 1e-6,
+            n_experts: 2,
+            n_experts_used: 1,
+            ffn_expert: 4,
+            ffn_shared: 4,
+            n_nextn: 0,
+            ssm_conv: 2,
+            ssm_state: 4,
+            ssm_groups: 1,
+            ssm_dt_rank: 2,
+            ssm_inner: 8,
+            recurrent: vec![true; 4],
+            full_attn_interval: 4,
+            hc_count: 2,
+            hc_lowrank: 4,
+            indexer_heads: 1,
+            indexer_key_dim: 2,
+            indexer_top_k: 2,
+            compress_ratios: vec![1; 4],
+            ple_layers: vec![1],
+            ple_ngram: 3,
+            ple_heads_per_ngram: 2,
+            ple_conv: 2,
+            ple_embd: 4,
+            ctx: 32,
+            vocab: 16,
+        }
+    }
+
+    /// The checkpoint's real head layout: 16 heads of 128 values, 4 streams.
+    fn wide_cfg() -> Qwen4Config {
+        Qwen4Config {
+            hidden: 64,
+            hc_count: 4,
+            ple_heads_per_ngram: 8,
+            ple_embd: 128,
+            ple_conv: 4,
+            vocab: 32,
+            ..cfg()
+        }
+    }
+
+    /// An F32 tensor built value by value.
+    fn qt(rows: usize, cols: usize, f: impl Fn(usize, usize) -> f32) -> Qt {
+        let mut data = Vec::with_capacity(rows * cols * 4);
+        for r in 0..rows {
+            for c in 0..cols {
+                data.extend_from_slice(&f(r, c).to_le_bytes());
+            }
+        }
+        Qt::from_parts(GgmlType::F32, rows, cols, data).unwrap()
+    }
+
+    fn n_heads(cfg: &Qwen4Config) -> usize {
+        head_count(cfg)
+    }
+
+    /// A PLE whose n-gram table is `table(r, c)` and whose projections are
+    /// small non-zero patterns.
+    fn ple(cfg: &Qwen4Config, table: impl Fn(usize, usize) -> f32) -> Ple {
+        let heads = n_heads(cfg);
+        let (sizes, offsets) = head_ranges(cfg);
+        let rows = offsets[heads - 1] + sizes[heads - 1];
+        let hc_dim = cfg.hc_count * cfg.hidden;
+        Ple {
+            token_embd: qt(rows, cfg.ple_embd, table),
+            key: qt(hc_dim, heads * cfg.ple_embd, |r, c| ((r + c) % 7) as f32 * 0.1 - 0.3),
+            value: qt(cfg.hidden, heads * cfg.ple_embd, |r, c| ((r * 3 + c) % 5) as f32 * 0.2 - 0.4),
+            conv1d: qt(hc_dim, cfg.ple_conv, |r, c| ((r + c) % 3) as f32 * 0.5 - 0.25),
+            norm_conv: vec![1.0; hc_dim],
+            norm_key: vec![1.0; hc_dim],
+            norm_query: vec![1.0; hc_dim],
+        }
+    }
+
+    fn hidden_state(cfg: &Qwen4Config) -> Vec<f32> {
+        (0..cfg.hc_count * cfg.hidden).map(|i| (i as f32 * 0.37).sin()).collect()
+    }
+
+    // -- n-gram branch ------------------------------------------------------
+
+    #[test]
+    fn ngram_embedding_has_one_entry_per_head() {
+        let c = cfg();
+        assert_eq!(ngram_embedding(&c, &[1, 2, 3, 4, 5]).len(), n_heads(&c));
+    }
+
+    #[test]
+    fn ngram_embedding_is_empty_without_tokens() {
+        let c = cfg();
+        assert!(ngram_embedding(&c, &[]).is_empty());
+    }
+
+    #[test]
+    fn ngram_embedding_is_deterministic() {
+        let c = cfg();
+        assert_eq!(ngram_embedding(&c, &[3, 6, 9, 12]), ngram_embedding(&c, &[3, 6, 9, 12]));
+    }
+
+    #[test]
+    fn ngram_embedding_changes_when_the_last_token_changes() {
+        let c = cfg();
+        assert_ne!(ngram_embedding(&c, &[1, 2, 3, 4, 5]), ngram_embedding(&c, &[1, 2, 3, 4, 7]));
+    }
+
+    #[test]
+    fn ngram_embedding_ignores_tokens_outside_the_window() {
+        let c = cfg(); // ngram size 3: only the last three tokens hash
+        let base = ngram_embedding(&c, &[1, 2, 3, 4, 5]);
+        assert_eq!(ngram_embedding(&c, &[9, 2, 3, 4, 5]), base);
+        assert_eq!(ngram_embedding(&c, &[1, 8, 3, 4, 5]), base);
+    }
+
+    #[test]
+    fn ngram_embedding_stays_inside_the_table() {
+        let c = cfg();
+        let (sizes, offsets) = head_ranges(&c);
+        let total = offsets[sizes.len() - 1] + sizes[sizes.len() - 1];
+        for id in ngram_embedding(&c, &[4, 5, 6, 7, 8]) {
+            assert!((0.0..total as f32).contains(&id), "{id} outside {total}");
+        }
+    }
+
+    // -- the PLE layer ------------------------------------------------------
+
+    #[test]
+    fn forward_returns_one_value_per_hyper_connection_stream() {
+        let c = cfg();
+        let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
+        let out = forward(&c, &p, &[1, 2, 3], &hidden_state(&c), 2);
+        assert_eq!(out.len(), c.hc_count * c.hidden);
+        assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+    }
+
+    #[test]
+    fn forward_is_deterministic() {
+        let c = cfg();
+        let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
+        let x = hidden_state(&c);
+        assert_eq!(forward(&c, &p, &[3, 5, 7, 9], &x, 3), forward(&c, &p, &[3, 5, 7, 9], &x, 3));
+    }
+
+    #[test]
+    fn an_all_zero_table_yields_zeros() {
+        let c = cfg();
+        let p = ple(&c, |_, _| 0.0);
+        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3);
+        assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
+    }
+
+    #[test]
+    fn forward_depends_on_the_last_token() {
+        let c = cfg();
+        let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
+        let x = hidden_state(&c);
+        assert_ne!(forward(&c, &p, &[1, 2, 3, 4, 5], &x, 4), forward(&c, &p, &[1, 2, 3, 4, 7], &x, 4));
+    }
+
+    #[test]
+    fn forward_ignores_tokens_outside_the_window() {
+        let c = cfg();
+        let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
+        let x = hidden_state(&c);
+        assert_eq!(forward(&c, &p, &[9, 2, 3, 4], &x, 3), forward(&c, &p, &[1, 2, 3, 4], &x, 3));
+    }
+
+    #[test]
+    fn forward_is_scale_invariant_in_the_hidden_state() {
+        // x only feeds norm_query, and an RMS norm divides out any positive scale.
+        let c = cfg();
+        let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
+        let x = hidden_state(&c);
+        let scaled: Vec<f32> = x.iter().map(|v| v * 5.0).collect();
+        let (a, b) = (forward(&c, &p, &[2, 4, 6], &x, 2), forward(&c, &p, &[2, 4, 6], &scaled, 2));
+        for (u, v) in a.iter().zip(&b) {
+            assert!((u - v).abs() < 1e-5, "{u} != {v}");
+        }
+    }
+
+    #[test]
+    fn forward_handles_the_checkpoint_head_layout() {
+        let c = wide_cfg();
+        assert_eq!(n_heads(&c), 16);
+        let p = ple(&c, |r, col| ((r * 13 + col) % 17) as f32 * 0.05 - 0.4);
+        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3);
+        assert_eq!(out.len(), c.hc_count * c.hidden);
+        assert!(out.iter().any(|v| *v != 0.0));
+    }
+}
