@@ -57,6 +57,16 @@ impl W {
         }
     }
 
+    fn arr_u64(&mut self, k: &str, vs: &[u64]) {
+        self.key(k);
+        self.out.extend_from_slice(&9u32.to_le_bytes());
+        self.out.extend_from_slice(&10u32.to_le_bytes());
+        self.out.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+        for v in vs {
+            self.out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
     fn arr_bool(&mut self, k: &str, vs: &[bool]) {
         self.key(k);
         self.out.extend_from_slice(&9u32.to_le_bytes());
@@ -112,7 +122,8 @@ fn fixture() -> Vec<u8> {
     w.u32("qwen4exp.attention.indexer.head_count", 4);
     w.u32("qwen4exp.attention.indexer.key_length", 128);
     w.u32("qwen4exp.attention.indexer.top_k", 2048);
-    w.arr_u32("qwen4exp.attention.compress_ratios", &[1u32; N_LAYERS]);
+    // u64 elements, like the real checkpoint's numeric arrays.
+    w.arr_u64("qwen4exp.attention.compress_ratios", &[1u64; N_LAYERS]);
     w.arr_u32("qwen4exp.ple.layers", &[1]);
     w.u32("qwen4exp.ple.ngram_size", 3);
     w.u32("qwen4exp.ple.heads_per_ngram", 8);

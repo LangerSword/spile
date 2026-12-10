@@ -126,10 +126,14 @@ impl Qwen4Config {
             g.get(key(name)?).and_then(|v| v.as_f32()).ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
         let u32_arr = |name: &'static str| -> Result<Vec<u32>, Qwen4Error> {
-            g.get(key(name)?)
+            let arr = g
+                .get(key(name)?)
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_u32()).collect())
-                .ok_or(Qwen4Error::Missing(key(name)?.into()))
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))?;
+            // GGUFs store these as either u32 or u64 depending on the writer.
+            arr.iter()
+                .map(|v| v.as_u64().map(|x| x as u32).ok_or(Qwen4Error::Missing(key(name)?.into())))
+                .collect()
         };
 
         let n_layers = usize_of("block_count")?;
