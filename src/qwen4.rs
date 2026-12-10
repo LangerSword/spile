@@ -325,14 +325,16 @@ impl Qwen4Model {
             up: qt("output_hc_up.weight", &mut bound)?,
             down_inject: qt("output_hc_down.weight", &mut bound)?,
         };
+        let ple_layer = *cfg.ple_layers.first().ok_or(Qwen4Error::Missing("qwen4exp.ple.layers".into()))? as usize;
+        let pp = |s: &str| format!("blk.{ple_layer}.{s}");
         let ple = Ple {
             token_embd: qt("per_layer_token_embd.weight", &mut bound)?,
-            key: qt("ple_key.weight", &mut bound)?,
-            value: qt("ple_value.weight", &mut bound)?,
-            conv1d: qt("ple_conv1d.weight", &mut bound)?,
-            norm_conv: vec_w("ple_norm_conv.weight", &mut bound)?,
-            norm_key: vec_w("ple_norm_key.weight", &mut bound)?,
-            norm_query: vec_w("ple_norm_query.weight", &mut bound)?,
+            key: qt(&pp("ple_key.weight"), &mut bound)?,
+            value: qt(&pp("ple_value.weight"), &mut bound)?,
+            conv1d: qt(&pp("ple_conv1d.weight"), &mut bound)?,
+            norm_conv: vec_w(&pp("ple_norm_conv.weight"), &mut bound)?,
+            norm_key: vec_w(&pp("ple_norm_key.weight"), &mut bound)?,
+            norm_query: vec_w(&pp("ple_norm_query.weight"), &mut bound)?,
         };
         let nextn = if g.tensor("nextn.eh_proj.weight").is_some() {
             Some(Nextn {
