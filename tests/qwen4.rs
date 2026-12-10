@@ -129,6 +129,9 @@ fn fixture() -> Vec<u8> {
     w.u32("qwen4exp.ple.heads_per_ngram", 8);
     w.u32("qwen4exp.ple.conv_kernel", 4);
     w.u32("qwen4exp.embedding_length_per_layer_input", 128);
+    w.arr_u32("qwen4exp.ple.head_offsets", &[0, 10000019, 20000038]);
+    w.arr_u32("qwen4exp.ple.head_vocab_sizes", &[10000019, 10000019, 10000019]);
+    w.arr_u64("qwen4exp.ple.layer_multipliers", &[23703573157769, 20109073645365, 8052911324071]);
     let pieces: Vec<&str> = vec!["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"];
     w.key("tokenizer.ggml.tokens");
     let mut arr = 9u32.to_le_bytes().to_vec();
@@ -180,6 +183,9 @@ fn parses_every_qwen4exp_key() {
     assert_eq!(c.ple_heads_per_ngram, 8);
     assert_eq!(c.ple_conv, 4);
     assert_eq!(c.ple_embd, 128);
+    assert_eq!(c.ple_head_offsets, vec![0, 10000019, 20000038]);
+    assert_eq!(c.ple_head_vocab_sizes, vec![10000019, 10000019, 10000019]);
+    assert_eq!(c.ple_layer_multipliers, vec![23703573157769, 20109073645365, 8052911324071]);
     assert_eq!(c.ctx, 1_048_576);
     assert_eq!(c.vocab, 8);
 }

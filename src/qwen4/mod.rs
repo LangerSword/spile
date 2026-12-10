@@ -79,6 +79,11 @@ pub struct Qwen4Config {
     pub ple_heads_per_ngram: usize,
     pub ple_conv: usize,
     pub ple_embd: usize,
+    /// Per-head hash-table offsets and slice sizes (from the checkpoint).
+    pub ple_head_offsets: Vec<u32>,
+    pub ple_head_vocab_sizes: Vec<u32>,
+    /// One odd multiplier per n-gram position.
+    pub ple_layer_multipliers: Vec<i64>,
     pub ctx: usize,
     pub vocab: usize,
 }
@@ -122,6 +127,9 @@ impl Qwen4Config {
                 "ple.heads_per_ngram" => "qwen4exp.ple.heads_per_ngram",
                 "ple.conv_kernel" => "qwen4exp.ple.conv_kernel",
                 "embedding_length_per_layer_input" => "qwen4exp.embedding_length_per_layer_input",
+                "ple.head_offsets" => "qwen4exp.ple.head_offsets",
+                "ple.head_vocab_sizes" => "qwen4exp.ple.head_vocab_sizes",
+                "ple.layer_multipliers" => "qwen4exp.ple.layer_multipliers",
                 _ => return Err(Qwen4Error::Missing("a known qwen4exp key".into())),
             })
         };
@@ -141,6 +149,20 @@ impl Qwen4Config {
             arr.iter()
                 .map(|v| v.as_u64().map(|x| x as u32).ok_or(Qwen4Error::Missing(key(name)?.into())))
                 .collect()
+        };
+        let i64_arr = |name: &'static str| -> Result<Vec<i64>, Qwen4Error> {
+            let arr = g
+                .get(key(name)?)
+                .and_then(|v| v.as_array())
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))?;
+            arr.iter()
+                .map(|v| match v {
+                    crate::gguf::Value::I64(x) => Some(*x),
+                    crate::gguf::Value::I32(x) => Some(*x as i64),
+                    other => other.as_u64().map(|x| x as i64),
+                })
+                .collect::<Option<Vec<i64>>>()
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
 
         let n_layers = usize_of("block_count")?;
@@ -196,6 +218,9 @@ impl Qwen4Config {
             ple_heads_per_ngram: usize_of("ple.heads_per_ngram")?,
             ple_conv: usize_of("ple.conv_kernel")?,
             ple_embd: usize_of("embedding_length_per_layer_input")?,
+            ple_head_offsets: u32_arr("ple.head_offsets")?,
+            ple_head_vocab_sizes: u32_arr("ple.head_vocab_sizes")?,
+            ple_layer_multipliers: i64_arr("ple.layer_multipliers")?,
             ctx: usize_of("context_length")?,
             vocab,
         })

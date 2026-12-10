@@ -212,6 +212,9 @@ mod tests {
             ple_embd: 0,
             ctx: 1,
             vocab: 1,
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_layer_multipliers: Vec::new(),
         }
     }
 

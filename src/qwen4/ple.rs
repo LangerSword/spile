@@ -48,6 +48,9 @@ fn splitmix64(mut value: u64) -> u64 {
 /// `_build_layer_multipliers`: large enough to spread small token ids apart,
 /// and bounded so the products cannot overflow.
 fn layer_multipliers(cfg: &Qwen4Config) -> Vec<u64> {
+    if !cfg.ple_layer_multipliers.is_empty() {
+        return cfg.ple_layer_multipliers.iter().map(|&v| v as u64).collect();
+    }
     let unigram = cfg.vocab.max(1) as u64;
     let multiplier_max = ((1u64 << 63) - 1) / unigram;
     let half_bound = (multiplier_max / 2).max(1);
@@ -90,6 +93,12 @@ fn nth_prime_after(start: usize, count: usize) -> usize {
 /// [`Qwen4Config`] does not carry them, the token vocabulary stands in for the
 /// base: the walk is the reference's, only its starting point is inferred.
 fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
+    if !cfg.ple_head_vocab_sizes.is_empty() {
+        return (
+            cfg.ple_head_vocab_sizes.iter().map(|&v| v as usize).collect(),
+            cfg.ple_head_offsets.iter().map(|&v| v as usize).collect(),
+        );
+    }
     let base = cfg.vocab.max(1);
     let heads = head_count(cfg);
     let mut sizes = Vec::with_capacity(heads);
@@ -316,6 +325,9 @@ mod tests {
             ple_embd: 4,
             ctx: 32,
             vocab: 16,
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_layer_multipliers: Vec::new(),
         }
     }
 
@@ -328,6 +340,9 @@ mod tests {
             ple_embd: 128,
             ple_conv: 4,
             vocab: 32,
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_layer_multipliers: Vec::new(),
             ..cfg()
         }
     }
