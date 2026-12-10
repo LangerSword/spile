@@ -260,12 +260,12 @@ impl KvCache {
 
 /// Where a loader reads tensor bytes from: a copied buffer or a shared mapping.
 #[derive(Clone)]
-enum Source {
+pub(crate) enum Source {
     Copy,
     Mapped(Arc<Mmap>),
 }
 
-fn load_qt(src: &Source, g: &Gguf, name: &str) -> Result<Qt, ModelError> {
+pub(crate) fn load_qt(src: &Source, g: &Gguf, name: &str) -> Result<Qt, ModelError> {
     let info = g.tensor(name).ok_or(ModelError::Missing("a model tensor"))?;
     // 2D is a plain matrix; 3D stacks one matrix per expert along the row axis.
     let (rows, cols) = match info.dims.as_slice() {
@@ -287,7 +287,7 @@ fn load_qt(src: &Source, g: &Gguf, name: &str) -> Result<Qt, ModelError> {
 }
 
 /// A 1D tensor (a norm weight) as f32.
-fn load_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, ModelError> {
+pub(crate) fn load_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, ModelError> {
     let info = g.tensor(name).ok_or(ModelError::Missing("a norm tensor"))?;
     let n = info.n_elements();
     let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;

@@ -204,3 +204,213 @@ impl Qwen4Config {
         self.recurrent.iter().filter(|r| !**r).count()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------
+
+use crate::model::{load_qt, load_vec, Source};
+use crate::tensor::Qt;
+
+/// A full-attention block: GQA with partial rotary, plus the sparse indexer.
+pub struct FullAttn {
+    pub q: Qt,
+    pub k: Qt,
+    pub v: Qt,
+    pub o: Qt,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub idx_q: Qt,
+    pub idx_k: Qt,
+    pub idx_q_norm: Vec<f32>,
+    pub idx_k_norm: Vec<f32>,
+}
+
+/// A Gated DeltaNet block (the 30 recurrent layers).
+pub struct LinearAttn {
+    pub qkv_gate: Qt,
+    pub conv1d: Qt,
+    pub a: Qt,
+    pub beta_alpha: Qt,
+    pub dt_bias: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub out: Qt,
+}
+
+/// The routed + shared experts of one block.
+pub struct Moe {
+    pub gate_inp: Qt,
+    pub gate_inp_shexp: Qt,
+    pub gate_exps: Qt,
+    pub up_exps: Qt,
+    pub down_exps: Qt,
+    pub gate_sh: Qt,
+    pub up_sh: Qt,
+    pub down_sh: Qt,
+}
+
+/// One hyper-connection: a norm plus a low-rank up/down pair with an inject.
+pub struct Hc {
+    pub norm: Vec<f32>,
+    pub up: Qt,
+    pub down_inject: Qt,
+}
+
+pub struct Qwen4Layer {
+    pub full: Option<FullAttn>,
+    pub linear: Option<LinearAttn>,
+    pub moe: Moe,
+    pub hc_attn: Hc,
+    pub hc_ffn: Hc,
+}
+
+/// The global PLE (per-layer-token embedding) tensors.
+pub struct Ple {
+    pub token_embd: Qt,
+    pub key: Qt,
+    pub value: Qt,
+    pub conv1d: Qt,
+    pub norm_conv: Vec<f32>,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+}
+
+/// The MTP (next-token prediction) head.
+pub struct Nextn {
+    pub eh_proj: Qt,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub hc_head_down: Qt,
+    pub hc_head_norm: Vec<f32>,
+    pub hc_head_up: Qt,
+}
+
+pub struct Qwen4Model {
+    pub cfg: Qwen4Config,
+    pub token_embd: Qt,
+    pub output: Qt,
+    pub output_hc: Hc,
+    pub ple: Ple,
+    pub nextn: Option<Nextn>,
+    pub layers: Vec<Qwen4Layer>,
+    /// Tensors in the file that no field claimed; empty for a complete map.
+    pub unbound: Vec<String>,
+}
+
+impl Qwen4Model {
+    /// Bind every tensor in the file by name. Reads through the mapping when
+    /// one is given, so a 28 GB checkpoint never becomes resident.
+    pub fn load(g: &Gguf, map: Option<std::sync::Arc<memmap2::Mmap>>) -> Result<Self, Qwen4Error> {
+        let cfg = Qwen4Config::from_gguf(g)?;
+        let src = match map {
+            Some(m) => Source::Mapped(m),
+            None => Source::Copy,
+        };
+        let mut bound: std::collections::HashSet<String> = Default::default();
+        let qt = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Qt, Qwen4Error> {
+            let t = load_qt(&src, g, name).map_err(|_| Qwen4Error::Missing("a model tensor"))?;
+            bound.insert(name.to_string());
+            Ok(t)
+        };
+        let vec_w = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Vec<f32>, Qwen4Error> {
+            let t = load_vec(g, name).map_err(|_| Qwen4Error::Missing("a norm tensor"))?;
+            bound.insert(name.to_string());
+            Ok(t)
+        };
+
+        let token_embd = qt("token_embd.weight", &mut bound)?;
+        let output = qt("output.weight", &mut bound)?;
+        let output_hc = Hc {
+            norm: vec_w("output_hc_norm.weight", &mut bound)?,
+            up: qt("output_hc_up.weight", &mut bound)?,
+            down_inject: qt("output_hc_down.weight", &mut bound)?,
+        };
+        let ple = Ple {
+            token_embd: qt("per_layer_token_embd.weight", &mut bound)?,
+            key: qt("ple_key.weight", &mut bound)?,
+            value: qt("ple_value.weight", &mut bound)?,
+            conv1d: qt("ple_conv1d.weight", &mut bound)?,
+            norm_conv: vec_w("ple_norm_conv.weight", &mut bound)?,
+            norm_key: vec_w("ple_norm_key.weight", &mut bound)?,
+            norm_query: vec_w("ple_norm_query.weight", &mut bound)?,
+        };
+        let nextn = if g.tensor("nextn.eh_proj.weight").is_some() {
+            Some(Nextn {
+                eh_proj: qt("nextn.eh_proj.weight", &mut bound)?,
+                enorm: vec_w("nextn.enorm.weight", &mut bound)?,
+                hnorm: vec_w("nextn.hnorm.weight", &mut bound)?,
+                hc_head_down: qt("nextn.hc_head_down.weight", &mut bound)?,
+                hc_head_norm: vec_w("nextn.hc_head_norm.weight", &mut bound)?,
+                hc_head_up: qt("nextn.hc_head_up.weight", &mut bound)?,
+            })
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let full = if cfg.layer_kind(i) == LayerKind::Attention {
+                Some(FullAttn {
+                    q: qt(&p("attn_q.weight"), &mut bound)?,
+                    k: qt(&p("attn_k.weight"), &mut bound)?,
+                    v: qt(&p("attn_v.weight"), &mut bound)?,
+                    o: qt(&p("attn_output.weight"), &mut bound)?,
+                    q_norm: vec_w(&p("attn_q_norm.weight"), &mut bound)?,
+                    k_norm: vec_w(&p("attn_k_norm.weight"), &mut bound)?,
+                    idx_q: qt(&p("indexer.q_proj.weight"), &mut bound)?,
+                    idx_k: qt(&p("indexer.k_proj.weight"), &mut bound)?,
+                    idx_q_norm: vec_w(&p("indexer.q_norm.weight"), &mut bound)?,
+                    idx_k_norm: vec_w(&p("indexer.k_norm.weight"), &mut bound)?,
+                })
+            } else {
+                None
+            };
+            let linear = if cfg.layer_kind(i) == LayerKind::Recurrent {
+                Some(LinearAttn {
+                    qkv_gate: qt(&p("attn_qkv_gate.weight"), &mut bound)?,
+                    conv1d: qt(&p("ssm_conv1d.weight"), &mut bound)?,
+                    a: qt(&p("ssm_a"), &mut bound)?,
+                    beta_alpha: qt(&p("ssm_beta_alpha.weight"), &mut bound)?,
+                    dt_bias: vec_w(&p("ssm_dt.bias"), &mut bound)?,
+                    norm: vec_w(&p("ssm_norm.weight"), &mut bound)?,
+                    out: qt(&p("ssm_out.weight"), &mut bound)?,
+                })
+            } else {
+                None
+            };
+            layers.push(Qwen4Layer {
+                full,
+                linear,
+                moe: Moe {
+                    gate_inp: qt(&p("ffn_gate_inp.weight"), &mut bound)?,
+                    gate_inp_shexp: qt(&p("ffn_gate_inp_shexp.weight"), &mut bound)?,
+                    gate_exps: qt(&p("ffn_gate_exps.weight"), &mut bound)?,
+                    up_exps: qt(&p("ffn_up_exps.weight"), &mut bound)?,
+                    down_exps: qt(&p("ffn_down_exps.weight"), &mut bound)?,
+                    gate_sh: qt(&p("ffn_gate_shexp.weight"), &mut bound)?,
+                    up_sh: qt(&p("ffn_up_shexp.weight"), &mut bound)?,
+                    down_sh: qt(&p("ffn_down_shexp.weight"), &mut bound)?,
+                },
+                hc_attn: Hc {
+                    norm: vec_w(&p("hc_attn_norm.weight"), &mut bound)?,
+                    up: qt(&p("hc_attn_up.weight"), &mut bound)?,
+                    down_inject: qt(&p("hc_attn_down_inject.weight"), &mut bound)?,
+                },
+                hc_ffn: Hc {
+                    norm: vec_w(&p("hc_ffn_norm.weight"), &mut bound)?,
+                    up: qt(&p("hc_ffn_up.weight"), &mut bound)?,
+                    down_inject: qt(&p("hc_ffn_down_inject.weight"), &mut bound)?,
+                },
+            });
+        }
+
+        let unbound: Vec<String> = g
+            .tensors()
+            .iter()
+            .map(|t| t.name.clone())
+            .filter(|n| !bound.contains(n))
+            .collect();
+        Ok(Self { cfg, token_embd, output, output_hc, ple, nextn, layers, unbound })
+    }
+}

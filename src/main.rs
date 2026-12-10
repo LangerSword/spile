@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata] [--dump NAME]
+       spile qwen4 <model.gguf>
        spile dequant <block.bin> --type TYPE
        spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]
                      [--temp T] [--top-k K] [--top-p P] [--seed S]";
@@ -75,6 +76,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             match dequant_file(&path, ty) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("spile: {path}: {e}", path = path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("qwen4") => {
+            let Some(path) = args.get(1).map(PathBuf::from) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            match load_qwen4(&path) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -162,6 +176,28 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     spile::quant::dequantize(ty, &src, &mut out)?;
     for v in out {
         println!("{v}");
+    }
+    Ok(())
+}
+
+/// Bind every Qwen4 tensor through the mapping and report coverage.
+fn load_qwen4(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let file = GgufFile::open(path)?;
+    let g = file.parse()?;
+    let model = spile::qwen4::Qwen4Model::load(&g, Some(file.mapping()))?;
+    let total = g.tensor_count();
+    let unbound = &model.unbound;
+    println!("qwen4    {} layers, {} tensors bound, {} unbound", model.cfg.n_layers, total - unbound.len(), unbound.len());
+    if !unbound.is_empty() {
+        for name in unbound.iter().take(20) {
+            println!("  unbound: {name}");
+        }
+    }
+    let l0 = &model.layers[0];
+    match (&l0.linear, &l0.full) {
+        (Some(s), _) => println!("blk0     linear qkv_gate {:?}x{:?} out {:?}x{:?}", s.qkv_gate.rows(), s.qkv_gate.cols(), s.out.rows(), s.out.cols()),
+        (_, Some(a)) => println!("blk0     attention q {:?}x{:?} v {:?}x{:?}", a.q.rows(), a.q.cols(), a.v.rows(), a.v.cols()),
+        _ => println!("blk0     neither linear nor attention"),
     }
     Ok(())
 }
