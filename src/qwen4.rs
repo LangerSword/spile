@@ -234,7 +234,8 @@ pub struct FullAttn {
 pub struct LinearAttn {
     pub qkv_gate: Qt,
     pub conv1d: Qt,
-    pub a: Qt,
+    /// Per-head decay (a 1D tensor).
+    pub a: Vec<f32>,
     pub beta_alpha: Qt,
     pub dt_bias: Vec<f32>,
     pub norm: Vec<f32>,
@@ -376,7 +377,7 @@ impl Qwen4Model {
                 Some(LinearAttn {
                     qkv_gate: qt(&p("attn_qkv_gate.weight"), &mut bound)?,
                     conv1d: qt(&p("ssm_conv1d.weight"), &mut bound)?,
-                    a: qt(&p("ssm_a"), &mut bound)?,
+                    a: vec_w(&p("ssm_a"), &mut bound)?,
                     beta_alpha: qt(&p("ssm_beta_alpha.weight"), &mut bound)?,
                     dt_bias: vec_w(&p("ssm_dt.bias"), &mut bound)?,
                     norm: vec_w(&p("ssm_norm.weight"), &mut bound)?,
