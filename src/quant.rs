@@ -301,6 +301,8 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             GgmlType::Q8_0 => return unsafe { dot_q8_0_avx2(row, x) },
             GgmlType::Q4_0 => return unsafe { dot_q4_0_avx2(row, x) },
             GgmlType::Q4_K => return unsafe { dot_q4_k_avx2(row, x) },
+            GgmlType::IQ3_XXS => return unsafe { dot_iq3_xxs_avx2(row, x) },
+            GgmlType::IQ4_XS => return unsafe { dot_iq4_xs_avx2(row, x) },
             _ => {}
         }
     }
@@ -438,6 +440,145 @@ unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
             total += hsum(_mm256_add_ps(acc_lo, acc_hi));
             is += 2;
         }
+    }
+    total
+}
+
+/// IQ3_XXS: 256 values per 98-byte block. Per 32-value group the scalar path
+/// unpacks a 4-bit group scale and four 7-bit sign masks, then multiplies the
+/// 4-byte grid entry of two index bytes by the signs. The grid lookups stay
+/// scalar (each byte pair indexes a 256-entry table), but the sign
+/// application, the group scale and the dot with `x` run 8 lanes at a time:
+/// the two grid words of an 8-value slice assemble into one vector, masked
+/// lane-wise by +-1 built from the sign byte.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    #[inline]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+    // Lane j tests sign bit j: the first 4 lanes take grid1's bits 0..4, the
+    // next 4 grid2's bits 4..8, exactly the scalar path's s1/s2 split.
+    let lane_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    let one = _mm256_set1_ps(1.0);
+    let minus_one = _mm256_set1_ps(-1.0);
+    let zero = _mm256_setzero_si256();
+    let mut total = 0.0;
+    let (blocks, _) = row.as_chunks::<98>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let qs = &block[2..66];
+        let scales_and_signs = &block[66..98];
+        let xs = &x[b * 256..(b + 1) * 256];
+        for ib32 in 0..8usize {
+            let aux = u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            let mut acc = _mm256_setzero_ps();
+            for l in 0..4usize {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as i32;
+                let g1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize];
+                let g2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize];
+                // Eight grid values as bytes: g1's four, then g2's four.
+                let bytes = (g1 as u64) | ((g2 as u64) << 32);
+                let q = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
+                let signbits = _mm256_and_si256(_mm256_set1_epi32(signs), lane_bits);
+                let sgn = _mm256_blendv_ps(
+                    one,
+                    minus_one,
+                    _mm256_castsi256_ps(_mm256_cmpgt_epi32(signbits, zero)),
+                );
+                let qf = _mm256_mul_ps(_mm256_cvtepi32_ps(q), sgn);
+                let xv = _mm256_loadu_ps(xs[ib32 * 32 + l * 8..].as_ptr());
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(qf, xv));
+            }
+            total += hsum(acc) * db;
+        }
+    }
+    total
+}
+
+/// IQ4_XS: 256 values per 136-byte block. The eight group scales are unpacked
+/// 8-wide in one go (low nibbles from the packed bytes, 2 high bits each from
+/// the u16), then each 16-byte group of nibbles is decoded through the 16-entry
+/// codebook with a byte shuffle and accumulated 8 lanes at a time - low
+/// nibbles first, then high, in the scalar path's order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    use crate::iq_tables::KVALUES_IQ4NL;
+    #[inline]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+    let mut kv = [0u8; 16];
+    for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+        *k = v as u8;
+    }
+    let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
+    let low_mask = _mm_set1_epi8(0x0F);
+    let mut total = 0.0;
+    let (blocks, _) = row.as_chunks::<136>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+        let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+        let qs = &block[8..136];
+        let xs = &x[b * 256..(b + 1) * 256];
+        // One 8-lane unpack: lane ib is the full 6-bit scale of group ib.
+        let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+        let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+        let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+        let sh = _mm_and_si128(
+            _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+            _mm_set1_epi32(0x0F),
+        );
+        let evens = _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+        let odds = _mm_or_si128(
+            hi,
+            _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+        );
+        let ls = _mm256_set_m128i(_mm_unpackhi_epi32(evens, odds), _mm_unpacklo_epi32(evens, odds));
+        let dlv = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+            _mm256_set1_ps(d),
+        );
+        let mut dl = [0.0f32; 8];
+        _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        for ib in 0..8usize {
+            let dlb = _mm256_set1_ps(dl[ib]);
+            let qv = _mm_loadu_si128(qs[ib * 16..].as_ptr() as *const __m128i);
+            let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+            let vh = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+            let xb = xs[ib * 32..].as_ptr();
+            let a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vl));
+            let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
+            let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
+            let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)));
+            acc0 =
+                _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))));
+            acc1 =
+                _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))));
+            acc1 =
+                _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))));
+        }
+        total += hsum(_mm256_add_ps(acc0, acc1));
     }
     total
 }
@@ -697,6 +838,30 @@ mod tests {
                 .sum();
             let fast = dot_row(ty, &src, &x);
             assert!((fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0), "{ty:?}: {fast} vs {scalar}");
+        }
+    }
+
+    #[test]
+    fn iq_avx2_paths_match_the_scalar_dot() {
+        // Real-shaped super-blocks (finite f16 scale, random payload) for each
+        // IQ type that has an AVX2 kernel: the AVX2 path must agree with the
+        // scalar block dot to within 1e-4 relative, worst case printed.
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+            let (be, bb) = ty.block();
+            let blocks = 4;
+            let mut src: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            for b in 0..blocks {
+                src[b * bb] = 0x00; // d = 1.0
+                src[b * bb + 1] = 0x3C;
+            }
+            let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let scalar: f32 = (0..blocks)
+                .map(|b| dot(ty, &src[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]))
+                .sum();
+            let fast = dot_row(ty, &src, &x);
+            let rel = (fast - scalar).abs() / scalar.abs().max(1.0);
+            println!("{ty:?}: max rel diff {rel:.3e} (avx2 {fast} vs scalar {scalar})");
+            assert!(rel <= 1e-4, "{ty:?}: {fast} vs {scalar} (rel diff {rel:.3e})");
         }
     }
 
