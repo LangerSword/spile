@@ -1,6 +1,11 @@
+pub mod batch;
+pub mod cache;
 pub mod gguf;
 pub mod model;
 pub mod ops;
+pub mod prefetch;
 pub mod quant;
+pub mod quant_avx512;
+pub mod spec;
 pub mod tensor;
 pub mod tokenizer;

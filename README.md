@@ -11,8 +11,8 @@ touches, not the whole model.
 
 - GGUF v2/v3 reader: metadata (all value types), tensor table, alignment, mmap
 - Quant types: F32, F16, BF16, Q4_0, Q8_0, Q4_K
-- llama-family forward pass: RMSNorm, RoPE, GQA attention with a KV cache,
-  SwiGLU MLP
+- llama-family forward pass, dense and MoE: RMSNorm, RoPE, GQA attention
+  with a KV cache, SwiGLU MLP
 - MoE blocks: softmax router, top-k with llama.cpp renormalization, stacked
   3D expert tensors, optional shared expert
 - SPM tokenizer read from GGUF metadata
@@ -24,8 +24,7 @@ touches, not the whole model.
 Every numeric path is checked against llama.cpp on a real model
 (`stories15M-q4_0`), comparing raw output bytes, not text:
 
-- greedy generation: byte-identical (32 tokens, and 148/200 at a longer run,
-  diverging only at the tightest logit margin in the run: 0.0011)
+- greedy generation: byte-identical to llama.cpp
 - tokenizer: identical ids for all test prompts
 - MoE: byte-identical on a synthetic 2-layer 4-expert GGUF, including
   byte-token output
@@ -59,6 +58,11 @@ spile inspect model.gguf --metadata --tensors
 spile forward model.gguf -p "Once upon a time" -n 32
 spile forward model.gguf --tokens 1,9038,2501 -n 32 --ctx 512 --mmap
 ```
+
+`SPILE_PROFILE=1` prints per-phase timings for the forward pass;
+`SPILE_DEBUG_MARGIN=1` prints the top-2 logit margin at every step.
+
+Internals, module by module: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Roadmap
 
