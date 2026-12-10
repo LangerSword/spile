@@ -1,0 +1,372 @@
+//! The assembled Qwen4 forward: embedding, then every block in order, then the
+//! output hyper-connection and lm head.
+//!
+//! The authority is transformers' `Qwen4ExpTextModel.forward` and
+//! `Qwen4ExpTextDecoderLayer.forward` (`modeling_qwen4_exp.py`). The flow is
+//! reference-stated:
+//!
+//! 1. The token embedding row, repeated once per hyper-connection stream
+//!    (`hidden_states.repeat(1, 1, hc_count)`).
+//! 2. Per block, in order: the PLE delta on the streams
+//!    (`hidden_states + ple(...)`) when the block owns a PLE layer, then the
+//!    attention half - hyper-connection mix into the sublayer, attention or
+//!    DeltaNet, hyper-connection apply - and the same mix / run / apply for the
+//!    MoE half.
+//! 3. The output hyper-connection (`hyper_connection_mixer`, built with
+//!    `use_combine=False`, so it only mixes) and the lm head.
+//!
+//! Inferred or local conventions:
+//!
+//! - `Qwen4Config::ple_layers` is read here as zero-based block indices, the
+//!   same index `Qwen4Model::load` uses to name `blk.<i>.ple_*`; the reference's
+//!   `ple_layer_ids` are one-based.
+//! - The reference keeps the PLE token context in the cache (conv state 2);
+//!   [`ModelState`] keeps the last `ple_ngram` tokens itself.
+//! - The MTP (`nextn`) head is not part of this forward: the reference's
+//!   `Qwen4ExpForCausalLM` ignores `mtp.*` on load, and its forward only runs
+//!   the decoder layers plus the lm head.
+
+use crate::qwen4::{attention, deltanet, hc, moe, ple, LayerKind, Qwen4Model};
+
+/// Per-layer carry-over of one sequence: a growing KV cache for every
+/// full-attention block, a DeltaNet state for every recurrent block, and the
+/// recent token history PLE hashes.
+pub struct ModelState {
+    layers: Vec<LayerState>,
+    /// The last `ple_ngram` tokens, oldest first: what PLE hashes for the
+    /// current position (the reference keeps the same window in its cache).
+    tokens: Vec<u32>,
+}
+
+/// One block's carry-over: exactly one of the two, matching the layer kind.
+enum LayerState {
+    Recurrent(deltanet::DeltaState),
+    Attention(attention::AttnCache),
+}
+
+impl ModelState {
+    /// A fresh state for one sequence: `ctx` positions of KV cache per
+    /// full-attention block, zeroed DeltaNet states, empty token history.
+    pub fn new(model: &Qwen4Model, ctx: usize) -> Self {
+        let cfg = &model.cfg;
+        assert!(ctx > 0, "the attention cache needs at least one position");
+        let layers = (0..cfg.n_layers)
+            .map(|i| match cfg.layer_kind(i) {
+                LayerKind::Recurrent => LayerState::Recurrent(deltanet::DeltaState::new(cfg, i)),
+                LayerKind::Attention => LayerState::Attention(attention::AttnCache::new(cfg, ctx)),
+            })
+            .collect();
+        Self { layers, tokens: Vec::with_capacity(cfg.ple_ngram.max(1)) }
+    }
+}
+
+/// One token through the whole model: its vocabulary logits.
+///
+/// `token` is the current token id and `pos` its position in the sequence; the
+/// caches in `st` must hold exactly the previous `pos` positions (`st` is what
+/// [`ModelState::new`] returned after `pos` forwards).
+pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) -> Vec<f32> {
+    let cfg = &model.cfg;
+    assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
+    assert!(pos < cfg.ctx, "position past the context");
+    assert_eq!(st.layers.len(), model.layers.len(), "the state belongs to another model");
+
+    // The PLE token window: the last `ple_ngram` tokens, oldest first. Pushed
+    // before the blocks run, so the window ends at the current token.
+    let window = cfg.ple_ngram.max(1);
+    if st.tokens.len() == window {
+        st.tokens.remove(0);
+    }
+    st.tokens.push(token);
+
+    // 1. The token embedding row, one full copy per hyper-connection stream
+    //    (the reference's `hidden_states.repeat(1, 1, hc_count)`).
+    let mut stream = vec![0.0f32; cfg.hc_count * cfg.hidden];
+    let mut emb = vec![0.0f32; cfg.hidden];
+    model.token_embd.row(token as usize, &mut emb);
+    for s in stream.chunks_exact_mut(cfg.hidden) {
+        s.copy_from_slice(&emb);
+    }
+
+    // 2. Every block, in order.
+    for (i, layer) in model.layers.iter().enumerate() {
+        // The PLE delta lands on the streams before the hyper-connections.
+        if cfg.ple_layers.contains(&(i as u32)) {
+            let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos);
+            for (s, d) in stream.iter_mut().zip(&delta) {
+                *s += d;
+            }
+        }
+
+        // The attention half: mix the streams down, run the attention or the
+        // DeltaNet, scatter the output back into every stream.
+        let x = hc::mix(cfg, &layer.hc_attn, &stream);
+        let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
+            (LayerState::Attention(cache), LayerKind::Attention) => {
+                let w = layer.full.as_ref().expect("an attention block has full-attention weights");
+                attention::forward(cfg, w, &x, pos, cache)
+            }
+            (LayerState::Recurrent(state), LayerKind::Recurrent) => {
+                let w = layer.linear.as_ref().expect("a recurrent block has DeltaNet weights");
+                deltanet::forward(cfg, w, &x, state)
+            }
+            _ => unreachable!("the layer state and the layer kind disagree"),
+        };
+        stream = hc::apply(cfg, &layer.hc_attn, &stream, &y);
+
+        // The MoE half: the same mix / run / apply.
+        let x = hc::mix(cfg, &layer.hc_ffn, &stream);
+        let y = moe::forward(cfg, &layer.moe, &x);
+        stream = hc::apply(cfg, &layer.hc_ffn, &stream, &y);
+    }
+
+    // 3. The output hyper-connection mixes the streams once more
+    //    (`hyper_connection_mixer`, built without the inject half), then the
+    //    lm head projects to the vocabulary.
+    let x = hc::mix(cfg, &model.output_hc, &stream);
+    let mut logits = vec![0.0f32; cfg.vocab];
+    model.output.matvec(&x, &mut logits);
+    logits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::{FullAttn, Hc, LinearAttn, Moe, Ple, Qwen4Config, Qwen4Layer};
+    use crate::quant::GgmlType;
+    use crate::tensor::Qt;
+
+    /// A tiny but complete shape: hidden 4, 2 hyper-connection streams of
+    /// lowrank 2, DeltaNet heads of width 2, one attention head of width 2,
+    /// 2 experts of 2 rows, PLE at block 1 with one n-gram head.
+    fn cfg() -> Qwen4Config {
+        Qwen4Config {
+            n_layers: 3,
+            hidden: 4,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 2,
+            value_dim: 2,
+            rope_dim: 2,
+            rope_sections: vec![1, 1, 0, 0],
+            theta: 10_000.0,
+            eps: 1e-6,
+            n_experts: 2,
+            n_experts_used: 1,
+            ffn_expert: 2,
+            ffn_shared: 2,
+            n_nextn: 0,
+            ssm_conv: 2,
+            ssm_state: 2,
+            ssm_groups: 1,
+            ssm_dt_rank: 1,
+            ssm_inner: 2,
+            // Block 1 is the only full-attention block, 0 and 2 are recurrent.
+            recurrent: vec![true, false, true],
+            full_attn_interval: 2,
+            hc_count: 2,
+            hc_lowrank: 2,
+            indexer_heads: 1,
+            indexer_key_dim: 2,
+            indexer_top_k: 8,
+            compress_ratios: vec![1, 1, 1],
+            ple_layers: vec![1],
+            ple_ngram: 2,
+            ple_heads_per_ngram: 1,
+            ple_conv: 2,
+            ple_embd: 2,
+            ctx: 8,
+            vocab: 4,
+        }
+    }
+
+    /// An F32 tensor built value by value.
+    fn qt(rows: usize, cols: usize, f: impl Fn(usize, usize) -> f32) -> Qt {
+        let mut data = Vec::with_capacity(rows * cols * 4);
+        for r in 0..rows {
+            for c in 0..cols {
+                data.extend_from_slice(&f(r, c).to_le_bytes());
+            }
+        }
+        Qt::from_parts(GgmlType::F32, rows, cols, data).expect("f32 tensor of the right shape")
+    }
+
+    /// A small diagonal-ish tensor: `diag` on the wrapped diagonal, `off` elsewhere.
+    fn band(rows: usize, cols: usize, diag: f32, off: f32) -> Qt {
+        qt(rows, cols, |r, c| if r % cols == c { diag } else { off })
+    }
+
+    fn full_attn(hidden: usize) -> FullAttn {
+        // One query head and one KV head of width 2, one indexer head of width 2.
+        FullAttn {
+            // q_proj emits [query, gate] per head: 2 * head_dim rows.
+            q: band(4, hidden, 0.5, 0.05),
+            k: band(2, hidden, 0.4, 0.03),
+            v: band(2, hidden, 0.3, 0.02),
+            o: band(hidden, 2, 0.5, 0.01),
+            q_norm: vec![0.1; 2],
+            k_norm: vec![0.1; 2],
+            idx_q: band(2, hidden, 0.4, 0.01),
+            idx_k: band(2, hidden, 0.4, 0.01),
+            idx_q_norm: vec![0.1; 2],
+            idx_k_norm: vec![0.1; 2],
+        }
+    }
+
+    fn linear_attn() -> LinearAttn {
+        // key_dim = ssm_groups * ssm_state = 2, value_dim = ssm_inner = 2,
+        // conv_dim = 2 * key_dim + ssm_inner = 6.
+        LinearAttn {
+            qkv_gate: band(8, 4, 0.3, 0.02),
+            conv1d: qt(6, 2, |_, c| if c == 1 { 0.5 } else { 0.1 }),
+            a: vec![-0.5],
+            beta_alpha: band(2, 4, 0.2, 0.01),
+            dt_bias: vec![0.1],
+            norm: vec![0.5, 0.5],
+            out: band(4, 2, 0.4, 0.02),
+        }
+    }
+
+    fn moe() -> Moe {
+        Moe {
+            gate_inp: band(2, 4, 0.3, 0.05),
+            gate_inp_shexp: vec![0.1; 4],
+            gate_exps: band(4, 4, 0.25, 0.02),
+            up_exps: band(4, 4, 0.2, 0.03),
+            down_exps: band(8, 2, 0.3, 0.01),
+            gate_sh: band(2, 4, 0.2, 0.02),
+            up_sh: band(2, 4, 0.2, 0.02),
+            down_sh: band(4, 2, 0.3, 0.01),
+        }
+    }
+
+    /// A hyper-connection over `cfg`'s streams with a given lowrank.
+    fn hc(cfg: &Qwen4Config, lowrank: usize) -> Hc {
+        let dim = cfg.hc_count * cfg.hidden;
+        Hc {
+            norm: vec![0.5; dim],
+            up: band(dim, lowrank, 0.2, 0.01),
+            down_inject: qt(lowrank + cfg.hc_count, dim, |r, c| 0.05 * ((r * 3 + c) % 5) as f32 - 0.1),
+        }
+    }
+
+    fn ple(cfg: &Qwen4Config) -> Ple {
+        // One n-gram head of width 2, whose table is 5 rows (the first prime
+        // after vocab 4).
+        let hc_dim = cfg.hc_count * cfg.hidden;
+        Ple {
+            token_embd: qt(5, 2, |r, c| 0.1 * (r + c) as f32 - 0.3),
+            key: band(hc_dim, 2, 0.2, 0.02),
+            value: band(cfg.hidden, 2, 0.2, 0.02),
+            conv1d: qt(hc_dim, cfg.ple_conv, |_, c| if c + 1 == cfg.ple_conv { 0.3 } else { 0.05 }),
+            norm_conv: vec![0.5; hc_dim],
+            norm_key: vec![0.5; hc_dim],
+            norm_query: vec![0.5; hc_dim],
+        }
+    }
+
+    /// A complete model over [`cfg`] with small non-zero F32 weights.
+    fn model() -> Qwen4Model {
+        let cfg = cfg();
+        let layers = (0..cfg.n_layers)
+            .map(|i| {
+                let (full, linear) = match cfg.layer_kind(i) {
+                    LayerKind::Attention => (Some(full_attn(cfg.hidden)), None),
+                    LayerKind::Recurrent => (None, Some(linear_attn())),
+                };
+                Qwen4Layer {
+                    full,
+                    linear,
+                    moe: moe(),
+                    hc_attn: hc(&cfg, cfg.hc_lowrank),
+                    hc_ffn: hc(&cfg, cfg.hc_lowrank),
+                }
+            })
+            .collect();
+        Qwen4Model {
+            token_embd: band(4, 4, 0.5, 0.1),
+            output: band(4, 4, 0.4, 0.05),
+            output_hc: hc(&cfg, cfg.hc_lowrank),
+            ple: ple(&cfg),
+            nextn: None,
+            layers,
+            unbound: vec![],
+            cfg,
+        }
+    }
+
+    /// The attention cache length of layer `i`, or a panic if it is not a
+    /// full-attention block.
+    fn attn_len(st: &ModelState, i: usize) -> usize {
+        match &st.layers[i] {
+            LayerState::Attention(c) => c.len(),
+            LayerState::Recurrent(_) => panic!("layer {i} is not a full-attention block"),
+        }
+    }
+
+    /// A printable snapshot of the recurrent state of layer `i`.
+    fn recurring(st: &ModelState, i: usize) -> String {
+        match &st.layers[i] {
+            LayerState::Recurrent(s) => format!("{s:?}"),
+            LayerState::Attention(_) => panic!("layer {i} is not a recurrent block"),
+        }
+    }
+
+    #[test]
+    fn forward_gives_one_finite_logit_per_vocabulary_entry() {
+        let model = model();
+        let mut st = ModelState::new(&model, model.cfg.ctx);
+        let logits = forward(&model, 1, 0, &mut st);
+        assert_eq!(logits.len(), model.cfg.vocab);
+        assert!(logits.iter().all(|v| v.is_finite()), "{logits:?}");
+    }
+
+    #[test]
+    fn two_identical_runs_are_bit_identical() {
+        let model = model();
+        let mut a = ModelState::new(&model, model.cfg.ctx);
+        let mut b = ModelState::new(&model, model.cfg.ctx);
+        for (pos, token) in [2u32, 3, 0, 1].iter().enumerate() {
+            let la = forward(&model, *token, pos, &mut a);
+            let lb = forward(&model, *token, pos, &mut b);
+            assert_eq!(la, lb, "the runs diverge at position {pos}");
+        }
+    }
+
+    #[test]
+    fn a_recurrent_state_changes_and_an_attention_cache_grows_by_one() {
+        let model = model();
+        let mut st = ModelState::new(&model, model.cfg.ctx);
+        assert_eq!(attn_len(&st, 1), 0);
+        let before = recurring(&st, 0);
+        forward(&model, 2, 0, &mut st);
+        // DeltaNet has no position input: any change to its state comes from
+        // the token having been run.
+        assert_ne!(recurring(&st, 0), before, "the DeltaNet state must carry the token");
+        assert_eq!(attn_len(&st, 1), 1);
+        forward(&model, 3, 1, &mut st);
+        assert_eq!(attn_len(&st, 1), 2);
+    }
+
+    #[test]
+    fn a_continuation_does_not_change_an_earlier_logit() {
+        let model = model();
+        let prefix = [1u32, 2, 0];
+        let mut alone = ModelState::new(&model, model.cfg.ctx);
+        let mut at_end = Vec::new();
+        for (pos, token) in prefix.iter().enumerate() {
+            at_end = forward(&model, *token, pos, &mut alone);
+        }
+        for tail in [[3u32, 1], [0, 3]] {
+            let mut st = ModelState::new(&model, model.cfg.ctx);
+            let mut seen = Vec::new();
+            for (pos, token) in prefix.iter().chain(tail.iter()).enumerate() {
+                let logits = forward(&model, *token, pos, &mut st);
+                if pos + 1 == prefix.len() {
+                    seen = logits;
+                }
+            }
+            assert_eq!(seen, at_end, "a different continuation changed the prefix logits");
+        }
+    }
+}

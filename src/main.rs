@@ -84,11 +84,28 @@ fn main() -> ExitCode {
             }
         }
         Some("qwen4") => {
-            let Some(path) = args.get(1).map(PathBuf::from) else {
+            let mut path: Option<PathBuf> = None;
+            let mut tokens: Vec<u32> = Vec::new();
+            let mut n_new = 0usize;
+            let mut ctx = 512usize;
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--tokens" => tokens = it.next().map(|s| parse_ids(s)).unwrap_or_default(),
+                    "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()).unwrap_or(512),
+                    other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
+                    other => {
+                        eprintln!("unknown flag {other}\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let Some(path) = path else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match load_qwen4(&path) {
+            match load_qwen4(&path, &tokens, n_new, ctx) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -180,8 +197,13 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Bind every Qwen4 tensor through the mapping and report coverage.
-fn load_qwen4(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Bind every Qwen4 tensor through the mapping, then optionally run a forward.
+fn load_qwen4(
+    path: &Path,
+    tokens: &[u32],
+    n_new: usize,
+    ctx: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let model = spile::qwen4::Qwen4Model::load(&g, Some(file.mapping()))?;
@@ -199,6 +221,32 @@ fn load_qwen4(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         (_, Some(a)) => println!("blk0     attention q {:?}x{:?} v {:?}x{:?}", a.q.rows(), a.q.cols(), a.v.rows(), a.v.cols()),
         _ => println!("blk0     neither linear nor attention"),
     }
+    if tokens.is_empty() {
+        return Ok(());
+    }
+
+    let mut st = spile::qwen4::block::ModelState::new(&model, ctx);
+    let started = std::time::Instant::now();
+    let mut pos = 0usize;
+    let mut next = 0u32;
+    for &t in tokens {
+        next = spile::model::argmax(&spile::qwen4::block::forward(&model, t, pos, &mut st)) as u32;
+        pos += 1;
+    }
+    let mut ids: Vec<u32> = tokens.to_vec();
+    for _ in 0..n_new {
+        ids.push(next);
+        let logits = spile::qwen4::block::forward(&model, next, pos, &mut st);
+        pos += 1;
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let top: Vec<String> = order.iter().take(5).map(|&i| format!("{i}:{:.3}", logits[i])).collect();
+        println!("tok {next:>6}  top5 {}", top.join(" "));
+        next = order[0] as u32;
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!("ids {ids:?}");
+    println!("{pos} positions in {secs:.2} s ({:.2} tok/s)", pos as f64 / secs);
     Ok(())
 }
 

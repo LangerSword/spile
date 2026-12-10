@@ -5,6 +5,7 @@
 use crate::gguf::Gguf;
 
 pub mod attention;
+pub mod block;
 pub mod deltanet;
 pub mod hc;
 pub mod moe;
