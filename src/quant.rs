@@ -17,6 +17,7 @@ pub enum GgmlType {
     Q6_K,
     IQ3_XXS,
     IQ4_NL,
+    IQ4_XS,
 }
 
 impl GgmlType {
@@ -30,6 +31,7 @@ impl GgmlType {
             14 => Self::Q6_K,
             18 => Self::IQ3_XXS,
             20 => Self::IQ4_NL,
+            23 => Self::IQ4_XS,
             30 => Self::BF16,
             _ => return None,
         })
@@ -51,6 +53,7 @@ impl GgmlType {
             Self::Q6_K => 14,
             Self::IQ3_XXS => 18,
             Self::IQ4_NL => 20,
+            Self::IQ4_XS => 23,
             Self::BF16 => 30,
         }
     }
@@ -65,6 +68,7 @@ impl GgmlType {
             Self::Q6_K => "Q6_K",
             Self::IQ3_XXS => "IQ3_XXS",
             Self::IQ4_NL => "IQ4_NL",
+            Self::IQ4_XS => "IQ4_XS",
             Self::BF16 => "BF16",
         }
     }
@@ -81,6 +85,7 @@ impl GgmlType {
             Self::Q6_K => (256, 210),
             Self::IQ3_XXS => (256, 98),
             Self::IQ4_NL => (32, 18),
+            Self::IQ4_XS => (256, 136),
         }
     }
 
@@ -150,6 +155,7 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::Q6_K => dequant_q6_k(src, dst),
         GgmlType::IQ3_XXS => dequant_iq3_xxs(src, dst),
         GgmlType::IQ4_NL => dequant_iq4_nl(src, dst),
+        GgmlType::IQ4_XS => dequant_iq4_xs(src, dst),
     }
     Ok(())
 }
@@ -255,6 +261,15 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             }
             for (j, &q) in src[2..18].iter().enumerate() {
                 sum += (d * KVALUES_IQ4NL[(q >> 4) as usize] as f32) * x[j + 16];
+            }
+            sum
+        }
+        GgmlType::IQ4_XS => {
+            let mut scratch = [0.0f32; 256];
+            dequant_iq4_xs(src, &mut scratch);
+            let mut sum = 0.0;
+            for (w, v) in scratch.iter().zip(x) {
+                sum += w * v;
             }
             sum
         }
@@ -487,6 +502,29 @@ fn dequant_iq4_nl(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+fn dequant_iq4_xs(src: &[u8], dst: &mut [f32]) {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    let (blocks, rem) = src.as_chunks::<136>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let scales_h = u16::from_le_bytes([block[2], block[3]]);
+        let scales_l = &block[4..8];
+        let qs = &block[8..136];
+        let out = &mut dst[b * 256..b * 256 + 256];
+        for ib in 0..8usize {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+            let dl = d * (ls - 32) as f32;
+            let q = &qs[ib * 16..ib * 16 + 16];
+            for j in 0..16 {
+                out[ib * 32 + j] = dl * KVALUES_IQ4NL[(q[j] & 0xF) as usize] as f32;
+                out[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
 fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<18>();
     debug_assert!(rem.is_empty());
@@ -566,6 +604,7 @@ mod tests {
             GgmlType::Q6_K,
             GgmlType::IQ3_XXS,
             GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
         ] {
             let (be, bb) = ty.block();
             let src: Vec<u8> = match ty {
