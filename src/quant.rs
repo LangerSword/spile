@@ -204,6 +204,105 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     }
 }
 
+/// Whole-row dot: uses AVX2 kernels when the CPU has them, else the scalar
+/// block loop. `row` is one row of a tensor of type `ty`; `x` has one value
+/// per column.
+pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        match ty {
+            GgmlType::Q8_0 => return unsafe { dot_q8_0_avx2(row, x) },
+            GgmlType::Q4_0 => return unsafe { dot_q4_0_avx2(row, x) },
+            _ => {}
+        }
+    }
+    let (be, bb) = ty.block();
+    let mut sum = 0.0;
+    for b in 0..x.len() / be {
+        sum += dot(ty, &row[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx2_available() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q8_0_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+    let mut total = 0.0;
+    let (blocks, _) = row.as_chunks::<34>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let xs = &x[b * 32..(b + 1) * 32];
+        let mut acc = _mm256_setzero_ps();
+        for j in (0..32).step_by(8) {
+            let q = _mm_loadl_epi64(block[2 + j..].as_ptr() as *const __m128i);
+            let qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+            let xv = _mm256_loadu_ps(xs[j..].as_ptr());
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(qf, xv));
+        }
+        total += hsum(acc) * d;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q4_0_avx2(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    #[inline]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+    let eight = _mm256_set1_ps(8.0);
+    let mut total = 0.0;
+    let (blocks, _) = row.as_chunks::<18>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let xs = &x[b * 32..(b + 1) * 32];
+        let qs = _mm_loadu_si128(block[2..].as_ptr() as *const __m128i);
+        let lo = _mm_and_si128(qs, _mm_set1_epi8(0x0F));
+        let hi = _mm_and_si128(_mm_srli_epi16(qs, 4), _mm_set1_epi8(0x0F));
+        let mut lo_buf = [0u8; 16];
+        let mut hi_buf = [0u8; 16];
+        _mm_storeu_si128(lo_buf.as_mut_ptr() as *mut __m128i, lo);
+        _mm_storeu_si128(hi_buf.as_mut_ptr() as *mut __m128i, hi);
+        let mut acc = _mm256_setzero_ps();
+        for j in (0..16).step_by(8) {
+            let lq = _mm_loadl_epi64(lo_buf.as_ptr().add(j) as *const __m128i);
+            let lf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lq)), eight);
+            let xv = _mm256_loadu_ps(xs[j..].as_ptr());
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(lf, xv));
+            let hq = _mm_loadl_epi64(hi_buf.as_ptr().add(j) as *const __m128i);
+            let hf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hq)), eight);
+            let xv = _mm256_loadu_ps(xs[16 + j..].as_ptr());
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(hf, xv));
+        }
+        total += hsum(acc) * d;
+    }
+    total
+}
+
 fn dequant_q4_0(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<18>();
     debug_assert!(rem.is_empty());
@@ -296,6 +395,26 @@ mod tests {
             let expect: f32 = dq.iter().zip(&x).map(|(a, b)| a * b).sum();
             let got = dot(ty, &src, &x);
             assert_eq!(expect.to_bits(), got.to_bits(), "{ty:?}: {expect} != {got}");
+        }
+    }
+
+    #[test]
+    fn dot_row_matches_the_scalar_loop() {
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_0] {
+            let (be, bb) = ty.block();
+            let blocks = 3;
+            let mut src: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            // A sane f16 scale (1.0) in every block, so the comparison is not NaN.
+            for b in 0..blocks {
+                src[b * bb] = 0x00;
+                src[b * bb + 1] = 0x3C;
+            }
+            let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let scalar: f32 = (0..blocks)
+                .map(|b| dot(ty, &src[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]))
+                .sum();
+            let fast = dot_row(ty, &src, &x);
+            assert!((fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0), "{ty:?}: {fast} vs {scalar}");
         }
     }
 

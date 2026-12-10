@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::quant::{dequantize, dot, GgmlType};
+use crate::quant::{dequantize, dot_row, GgmlType};
 
 /// Where a tensor's bytes live.
 #[derive(Clone)]
@@ -113,15 +113,7 @@ impl Qt {
         let data = self.data.as_slice();
         for (r, o) in out.iter_mut().enumerate() {
             let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
-            let mut sum = 0.0;
-            for b in 0..blocks_per_row {
-                sum += dot(
-                    self.ty,
-                    &row[b * block_bytes..(b + 1) * block_bytes],
-                    &x[b * block_elems..(b + 1) * block_elems],
-                );
-            }
-            *o = sum;
+            *o = dot_row(self.ty, row, x);
         }
     }
 }

@@ -115,6 +115,10 @@ fn forward(
         Some(text) => tok.encode(text, true),
         None => prompt_ids.to_vec(),
     };
+    let profiling = std::env::var_os("SPILE_PROFILE").is_some();
+    if profiling {
+        spile::model::profile_start();
+    }
     let mut ids = prompt.clone();
     let mut pos = 0;
     let mut next = 0;
@@ -144,6 +148,25 @@ fn forward(
         pos += 1;
     }
     println!();
+    if profiling {
+        if let Some(p) = spile::model::profile_take() {
+            let total = p.embed + p.attn_proj + p.attn_core + p.attn_out + p.ffn_norm
+                + p.ffn_router + p.ffn_experts + p.head;
+            eprintln!("profile over {pos} forwards ({total:.0} ms):");
+            for (name, v) in [
+                ("embed", p.embed),
+                ("attn_proj", p.attn_proj),
+                ("attn_core", p.attn_core),
+                ("attn_out", p.attn_out),
+                ("ffn_norm", p.ffn_norm),
+                ("ffn_router", p.ffn_router),
+                ("ffn_experts", p.ffn_experts),
+                ("head", p.head),
+            ] {
+                eprintln!("  {name:<12} {v:9.1} ms {:5.1}%", 100.0 * v / total);
+            }
+        }
+    }
     eprintln!("ids {ids:?}");
     Ok(())
 }

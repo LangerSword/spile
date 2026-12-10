@@ -1,6 +1,8 @@
 //! Loading a llama-family GGUF into tensors, and running its forward pass.
 
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::Instant;
 
 use memmap2::Mmap;
 
@@ -219,6 +221,45 @@ fn load_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, ModelError> {
     Ok(out)
 }
 
+/// Per-phase time, in milliseconds, accumulated while profiling is on.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Profile {
+    pub embed: f64,
+    pub attn_proj: f64,
+    pub attn_core: f64,
+    pub attn_out: f64,
+    pub ffn_norm: f64,
+    pub ffn_router: f64,
+    pub ffn_experts: f64,
+    pub head: f64,
+}
+
+thread_local! {
+    static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
+}
+
+/// Start accumulating a `Profile` on this thread.
+pub fn profile_start() {
+    PROFILE.with(|p| *p.borrow_mut() = Some(Profile::default()));
+}
+
+/// Take the accumulated profile, ending collection.
+pub fn profile_take() -> Option<Profile> {
+    PROFILE.with(|p| p.borrow_mut().take())
+}
+
+fn profile_add(f: impl FnOnce(&mut Profile)) {
+    PROFILE.with(|p| {
+        if let Some(profile) = p.borrow_mut().as_mut() {
+            f(profile)
+        }
+    });
+}
+
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1e3
+}
+
 impl Model {
     /// Load every tensor into memory.
     pub fn load(g: &Gguf) -> Result<Self, ModelError> {
@@ -305,7 +346,9 @@ impl Model {
         let c = &self.cfg;
         let mut h = vec![0.0f32; c.hidden];
         // Embedding row = one row of the token matrix.
+        let t = Instant::now();
         self.token_embd.row(token as usize, &mut h);
+        profile_add(|p| p.embed += ms(t));
 
         let rope = Rope { theta: c.theta, n_rot: c.rope_dim };
         let kv_row = cache.row;
@@ -316,6 +359,7 @@ impl Model {
             let mut q = vec![0.0f32; c.hidden];
             let mut k = vec![0.0f32; kv_row];
             let mut v = vec![0.0f32; kv_row];
+            let t = Instant::now();
             layer.wq.matvec(&x, &mut q);
             layer.wk.matvec(&x, &mut k);
             layer.wv.matvec(&x, &mut v);
@@ -325,8 +369,10 @@ impl Model {
 
             cache.k[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&k);
             cache.v[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&v);
+            profile_add(|p| p.attn_proj += ms(t));
 
             let n_pos = pos + 1;
+            let t = Instant::now();
             let kv_group = c.n_heads / c.n_kv_heads;
             let mut attn = vec![0.0f32; c.hidden];
             let mut scores = vec![0.0f32; n_pos];
@@ -347,16 +393,22 @@ impl Model {
                     }
                 }
             }
+            profile_add(|p| p.attn_core += ms(t));
 
+            let t = Instant::now();
             let mut attn_out = vec![0.0f32; c.hidden];
             layer.wo.matvec(&attn, &mut attn_out);
             for (h_i, a) in h.iter_mut().zip(&attn_out) {
                 *h_i += a;
             }
+            profile_add(|p| p.attn_out += ms(t));
 
+            let t = Instant::now();
             rmsnorm(&h, &layer.ffn_norm, c.eps, &mut x);
+            profile_add(|p| p.ffn_norm += ms(t));
             let ffn_out = match &layer.mlp {
                 Mlp::Dense { w_gate, w_up, w_down } => {
+                    let t = Instant::now();
                     let mut gate = vec![0.0f32; c.ffn];
                     let mut up = vec![0.0f32; c.ffn];
                     w_gate.matvec(&x, &mut gate);
@@ -366,10 +418,12 @@ impl Model {
                     }
                     let mut out = vec![0.0f32; c.hidden];
                     w_down.matvec(&gate, &mut out);
+                    profile_add(|p| p.ffn_experts += ms(t));
                     out
                 }
                 Mlp::Moe(m) => {
                     let MoeLayer { router, w_gate_exps, w_up_exps, w_down_exps, n_expert, n_used, ffn_expert, shared } = &**m;
+                    let t = Instant::now();
                     let mut probs = vec![0.0f32; *n_expert];
                     router.matvec(&x, &mut probs);
                     softmax(&mut probs);
@@ -378,6 +432,8 @@ impl Model {
                     let picked = &order[..*n_used];
                     // llama.cpp renormalizes the top-k weights by default.
                     let total: f32 = picked.iter().map(|&e| probs[e]).sum();
+                    profile_add(|p| p.ffn_router += ms(t));
+                    let t = Instant::now();
                     let mut out = vec![0.0f32; c.hidden];
                     let mut gate = vec![0.0f32; *ffn_expert];
                     let mut up = vec![0.0f32; *ffn_expert];
@@ -408,6 +464,7 @@ impl Model {
                             *o += s;
                         }
                     }
+                    profile_add(|p| p.ffn_experts += ms(t));
                     out
                 }
             };
@@ -417,10 +474,12 @@ impl Model {
         }
         cache.len += 1;
 
+        let t = Instant::now();
         let mut normed = vec![0.0f32; c.hidden];
         rmsnorm(&h, &self.output_norm, c.eps, &mut normed);
         let mut logits = vec![0.0f32; c.vocab];
         self.output.matvec(&normed, &mut logits);
+        profile_add(|p| p.head += ms(t));
         logits
     }
 }
