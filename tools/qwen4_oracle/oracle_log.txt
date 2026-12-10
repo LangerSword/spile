@@ -1,0 +1,143 @@
+================ full -> data
+[full] wrote 78 tensors, 87864 values, 186 activation lines to data
+logits at pos 0: [-0.7021877765655518, -0.987610936164856, -0.5879287719726562, 0.9538925290107727]
+wrote 156 activation lines to data/rust_acts.txt
+stage                  pos    n   max|ref|    max_abs    rel@max    max_rel  verdict
+------------------------------------------------------------------------------------
+emb                      0   32     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.pre_attn            0   64     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.mix_attn            4   32      2.085    2.7e-07  1.295e-07  2.493e-07  ok
+blk0.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.attn                0   32    0.04407   1.68e-08  3.812e-07  1.072e-05  ok
+blk0.post_attn           2   64     0.5663    6.2e-08  1.095e-07  6.521e-06  ok
+blk0.mix_ffn             1   32      1.173    2.8e-07  2.388e-07  4.597e-06  ok
+blk0.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.moe                 3   32     0.3233   1.76e-07  5.445e-07  1.581e-05  ok
+blk0.post_ffn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.pre_attn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.mix_attn            3   32      1.162   2.96e-07  2.547e-07   6.47e-06  ok
+blk1.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.attn                1   32     0.7819   4.81e-07  6.152e-07  1.861e-05  ok
+blk1.post_attn           1   64       1.06      6e-07  5.658e-07  5.593e-05  ok
+blk1.mix_ffn             1   32      1.149   6.59e-07  5.733e-07  9.258e-06  ok
+blk1.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.moe                 2   32     0.1437  1.569e-07  1.092e-06  9.957e-06  ok
+blk1.post_ffn            1   64      1.287    8.6e-07  6.683e-07  7.149e-05  ok
+blk2.ple                 4   64      0.864     0.7713     0.8927      7.757  FAIL
+blk2.pre_attn            4   64     0.9722     0.7713     0.7934       7.29  FAIL
+blk2.mix_attn            4   32      0.919     0.5415     0.5893      12.71  FAIL
+blk2.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.attn                5   32    0.03667    0.03735      1.019       2.92  FAIL
+blk2.post_attn           4   64     0.9539     0.7807     0.8184      4.786  FAIL
+blk2.mix_ffn             4   32      1.031     0.2476     0.2402      60.25  FAIL
+blk2.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.moe                 5   32     0.2722    0.08435     0.3099      48.62  FAIL
+blk2.post_ffn            4   64      1.004     0.7858     0.7825      9.483  FAIL
+final.mix                4   32      1.166     0.4831     0.4141      8.199  FAIL
+logits                   4   64      1.282     0.3377     0.2635      15.95  FAIL
+
+not compared (reference-only stages): blk0.inj_attn, blk0.inj_ffn, blk1.inj_attn, blk1.inj_ffn, blk2.inj_attn, blk2.inj_ffn
+
+FIRST DIVERGENCE: stage blk2.ple at pos 3: max abs 0.30127 at index 40 (ref 0.371142, got 0.0698724), rel@max 0.741424 (tolerance 0.0001), raw max rel 129.323
+30 of 150 stage/position tensors diverge
+worst: stage blk2.attn at pos 5: rel@max 1.01861
+staged vs block::forward, pos 0: max abs 0 (rel@max 0)
+staged vs block::forward, pos 1: max abs 0 (rel@max 0)
+staged vs block::forward, pos 2: max abs 0 (rel@max 0)
+staged vs block::forward, pos 3: max abs 0 (rel@max 0)
+staged vs block::forward, pos 4: max abs 0 (rel@max 0)
+staged vs block::forward, pos 5: max abs 0 (rel@max 0)
+================ last-tap -> data_last_tap
+[last-tap] wrote 78 tensors, 87864 values, 186 activation lines to data_last_tap
+logits at pos 0: [-0.7021877765655518, -0.987610936164856, -0.5879287719726562, 0.9538925290107727]
+wrote 156 activation lines to data_last_tap/rust_acts.txt
+stage                  pos    n   max|ref|    max_abs    rel@max    max_rel  verdict
+------------------------------------------------------------------------------------
+emb                      0   32     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.pre_attn            0   64     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.mix_attn            4   32      2.085    2.7e-07  1.295e-07  2.493e-07  ok
+blk0.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.attn                0   32    0.04407   1.68e-08  3.812e-07  1.072e-05  ok
+blk0.post_attn           2   64     0.5663    6.2e-08  1.095e-07  6.521e-06  ok
+blk0.mix_ffn             1   32      1.173    2.8e-07  2.388e-07  4.597e-06  ok
+blk0.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.moe                 3   32     0.3233   1.76e-07  5.445e-07  1.581e-05  ok
+blk0.post_ffn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.pre_attn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.mix_attn            3   32      1.162   2.96e-07  2.547e-07   6.47e-06  ok
+blk1.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.attn                1   32     0.7819   4.81e-07  6.152e-07  1.861e-05  ok
+blk1.post_attn           1   64       1.06      6e-07  5.658e-07  5.593e-05  ok
+blk1.mix_ffn             1   32      1.149   6.59e-07  5.733e-07  9.258e-06  ok
+blk1.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.moe                 2   32     0.1437  1.569e-07  1.092e-06  9.957e-06  ok
+blk1.post_ffn            1   64      1.287    8.6e-07  6.683e-07  7.149e-05  ok
+blk2.ple                 4   64     0.3615  3.591e-07  9.934e-07   2.13e-05  ok
+blk2.pre_attn            4   64     0.7599  5.212e-07  6.859e-07  1.829e-05  ok
+blk2.mix_attn            4   32     0.9896   4.94e-07  4.992e-07  5.403e-05  ok
+blk2.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.attn                3   32    0.04072   9.84e-08  2.416e-06  2.502e-05  ok
+blk2.post_attn           4   64     0.7991   5.42e-07  6.782e-07  0.0001251  ok
+blk2.mix_ffn             1   32     0.9807   6.26e-07  6.383e-07  5.292e-05  ok
+blk2.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.moe                 0   32     0.1426   1.64e-07   1.15e-06  1.002e-05  ok
+blk2.post_ffn            4   64     0.7991   5.93e-07  7.421e-07  1.767e-05  ok
+final.mix                4   32       1.21   6.57e-07  5.431e-07  3.532e-05  ok
+logits                   4   64      1.345    9.5e-07  7.064e-07  6.869e-06  ok
+
+not compared (reference-only stages): blk0.inj_attn, blk0.inj_ffn, blk1.inj_attn, blk1.inj_ffn, blk2.inj_attn, blk2.inj_ffn
+
+all 150 stage/position tensors agree within 0.0001 relative
+staged vs block::forward, pos 0: max abs 0 (rel@max 0)
+staged vs block::forward, pos 1: max abs 0 (rel@max 0)
+staged vs block::forward, pos 2: max abs 0 (rel@max 0)
+staged vs block::forward, pos 3: max abs 0 (rel@max 0)
+staged vs block::forward, pos 4: max abs 0 (rel@max 0)
+staged vs block::forward, pos 5: max abs 0 (rel@max 0)
+================ no-conv -> data_no_conv
+[no-conv] wrote 78 tensors, 87864 values, 186 activation lines to data_no_conv
+logits at pos 0: [-0.677687406539917, -0.988581657409668, -0.5832065343856812, 0.8699390888214111]
+wrote 156 activation lines to data_no_conv/rust_acts.txt
+stage                  pos    n   max|ref|    max_abs    rel@max    max_rel  verdict
+------------------------------------------------------------------------------------
+emb                      0   32     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.pre_attn            0   64     0.3729    1.3e-08  3.486e-08  4.745e-08  ok
+blk0.mix_attn            4   32      2.085    2.7e-07  1.295e-07  2.493e-07  ok
+blk0.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.attn                0   32    0.04407   1.68e-08  3.812e-07  1.072e-05  ok
+blk0.post_attn           2   64     0.5663    6.2e-08  1.095e-07  6.521e-06  ok
+blk0.mix_ffn             1   32      1.173    2.8e-07  2.388e-07  4.597e-06  ok
+blk0.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk0.moe                 3   32     0.3233   1.76e-07  5.445e-07  1.581e-05  ok
+blk0.post_ffn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.pre_attn            3   64     0.5835   2.93e-07  5.022e-07  1.392e-05  ok
+blk1.mix_attn            3   32      1.162   2.96e-07  2.547e-07   6.47e-06  ok
+blk1.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.attn                1   32     0.7819   4.81e-07  6.152e-07  1.861e-05  ok
+blk1.post_attn           1   64       1.06      6e-07  5.658e-07  5.593e-05  ok
+blk1.mix_ffn             1   32      1.149   6.59e-07  5.733e-07  9.258e-06  ok
+blk1.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk1.moe                 2   32     0.1437  1.569e-07  1.092e-06  9.957e-06  ok
+blk1.post_ffn            1   64      1.287    8.6e-07  6.683e-07  7.149e-05  ok
+blk2.ple                 4   64     0.2517   3.16e-07  1.256e-06  2.146e-05  ok
+blk2.pre_attn            4   64     0.8203   4.47e-07  5.449e-07  0.0001119  ok
+blk2.mix_attn            4   32     0.9802   4.67e-07  4.764e-07  1.551e-05  ok
+blk2.inj_attn            -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.attn                3   32    0.04886   9.07e-08  1.856e-06  1.992e-05  ok
+blk2.post_attn           4   64     0.8488    4.9e-07  5.773e-07  0.0001293  ok
+blk2.mix_ffn             1   32     0.9636   5.35e-07  5.552e-07  1.397e-05  ok
+blk2.inj_ffn             -    -          -          -          -          -  SKIP (not recorded by the Rust oracle)
+blk2.moe                 2   32     0.2154   2.47e-07  1.147e-06  7.172e-05  ok
+blk2.post_ffn            4   64     0.8996    4.8e-07  5.336e-07  1.384e-05  ok
+final.mix                1   32      1.241   6.28e-07   5.06e-07  7.693e-06  ok
+logits                   1   64       1.37   6.08e-07  4.437e-07  5.115e-05  ok
+
+not compared (reference-only stages): blk0.inj_attn, blk0.inj_ffn, blk1.inj_attn, blk1.inj_ffn, blk2.inj_attn, blk2.inj_ffn
+
+all 150 stage/position tensors agree within 0.0001 relative
+staged vs block::forward, pos 0: max abs 0 (rel@max 0)
+staged vs block::forward, pos 1: max abs 0 (rel@max 0)
+staged vs block::forward, pos 2: max abs 0 (rel@max 0)
+staged vs block::forward, pos 3: max abs 0 (rel@max 0)
+staged vs block::forward, pos 4: max abs 0 (rel@max 0)
+staged vs block::forward, pos 5: max abs 0 (rel@max 0)

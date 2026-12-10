@@ -39,6 +39,8 @@ pub struct ModelState {
     tokens: Vec<u32>,
     /// Hot experts kept in RAM; a miss pages them in from the model mapping.
     expert_cache: ExpertCache,
+    /// The PLE short-convolution history.
+    ple_conv: ple::PleConvState,
 }
 
 /// One block's carry-over: exactly one of the two, matching the layer kind.
@@ -70,6 +72,7 @@ impl ModelState {
             layers,
             tokens: Vec::with_capacity(cfg.ple_ngram.max(1)),
             expert_cache: ExpertCache::new(expert_cache_bytes),
+            ple_conv: ple::PleConvState::new(cfg),
         }
     }
 
@@ -111,7 +114,7 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
     for (i, layer) in model.layers.iter().enumerate() {
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
-            let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos);
+            let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos, &mut st.ple_conv);
             for (s, d) in stream.iter_mut().zip(&delta) {
                 *s += d;
             }

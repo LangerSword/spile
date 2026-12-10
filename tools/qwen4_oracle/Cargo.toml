@@ -1,0 +1,12 @@
+[package]
+name = "qwen4_oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Numerical oracle: spile's Qwen4 forward against a tiny transformers reference"
+
+# The parent spile package is not a workspace, so declare this crate standalone.
+[workspace]
+
+[dependencies]
+spile = { path = "../.." }

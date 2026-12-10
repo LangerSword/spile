@@ -181,11 +181,32 @@ fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, eps: f32) -> Vec<f3
 /// reference's PLE output (gated value plus the short convolution) - the block
 /// adds it to `x`, it is not the summed residual.
 ///
-/// The convolution is dilated by the n-gram size and causal, but this call is
-/// stateless: taps that reach positions before `pos` have no conv state to read,
-/// so they read zero, exactly as the reference zero-pads when it runs without a
-/// cache.
-pub fn forward(cfg: &Qwen4Config, w: &Ple, token_ids: &[u32], x: &[f32], pos: usize) -> Vec<f32> {
+/// The PLE short-convolution history: the last `(kernel - 1) * dilation`
+/// normalized inputs per channel, oldest first.
+pub struct PleConvState {
+    hist: Vec<f32>,
+}
+
+impl PleConvState {
+    pub fn new(cfg: &Qwen4Config) -> Self {
+        Self { hist: vec![0.0; cfg.hc_count * cfg.hidden * Self::taps(cfg)] }
+    }
+
+    fn taps(cfg: &Qwen4Config) -> usize {
+        cfg.ple_conv.saturating_sub(1) * cfg.ple_ngram.max(1)
+    }
+}
+
+/// The convolution is dilated by the n-gram size and causal; `conv` carries its
+/// history so every tap reads a real earlier position (zeros before the start).
+pub fn forward(
+    cfg: &Qwen4Config,
+    w: &Ple,
+    token_ids: &[u32],
+    x: &[f32],
+    pos: usize,
+    conv: &mut PleConvState,
+) -> Vec<f32> {
     let hc = cfg.hc_count;
     let hidden = cfg.hidden;
     let hc_dim = hc * hidden;
@@ -263,20 +284,36 @@ pub fn forward(cfg: &Qwen4Config, w: &Ple, token_ids: &[u32], x: &[f32], pos: us
     // 6. norm_conv, then the depthwise convolution, then SiLU.
     let conv_in = grouped_rmsnorm(&gated, &w.norm_conv, hc, cfg.eps);
     let kernel = cfg.ple_conv;
+    let dilation = cfg.ple_ngram.max(1);
+    let taps_n = PleConvState::taps(cfg);
+    assert_eq!(conv.hist.len(), hc_dim * taps_n, "the conv state belongs to another config");
     let mut conv_w = vec![0.0; hc_dim * kernel];
     for (channel, taps) in conv_w.chunks_mut(kernel).enumerate() {
         w.conv1d.row(channel, taps);
     }
-    // out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k) * ngram_size]: only the last
-    // tap lands on the current position, the others need earlier positions'
-    // conv inputs (see the note on history above).
-    let last = kernel - 1;
 
     // 7. The block adds this to its hidden state.
     let mut out = gated;
-    for ((o, &normalized), taps) in out.iter_mut().zip(&conv_in).zip(conv_w.chunks(kernel)) {
-        *o += silu(taps[last] * normalized);
+    for (channel, (o, &normalized)) in out.iter_mut().zip(&conv_in).enumerate() {
+        let base = channel * taps_n;
+        let taps = &conv_w[channel * kernel..(channel + 1) * kernel];
+        // Record this position, then read every tap: out[c] = sum_k w[k] * h[t - (K-1-k)*d].
+        conv.hist.copy_within(base + 1..base + taps_n, base);
+        if taps_n > 0 {
+            conv.hist[base + taps_n - 1] = normalized;
+        }
+        let mut acc = 0.0;
+        for (k, &weight) in taps.iter().enumerate() {
+            let lag = (kernel - 1 - k) * dilation;
+            if lag == 0 {
+                acc += weight * normalized;
+            } else if lag < taps_n {
+                acc += weight * conv.hist[base + taps_n - 1 - lag];
+            }
+        }
+        *o += silu(acc);
     }
+    let _ = pos;
     out
 }
 
@@ -434,7 +471,7 @@ mod tests {
     fn forward_returns_one_value_per_hyper_connection_stream() {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
-        let out = forward(&c, &p, &[1, 2, 3], &hidden_state(&c), 2);
+        let out = forward(&c, &p, &[1, 2, 3], &hidden_state(&c), 2, &mut PleConvState::new(&c));
         assert_eq!(out.len(), c.hc_count * c.hidden);
         assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
     }
@@ -444,14 +481,14 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_eq!(forward(&c, &p, &[3, 5, 7, 9], &x, 3), forward(&c, &p, &[3, 5, 7, 9], &x, 3));
+        assert_eq!(forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c)), forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c)));
     }
 
     #[test]
     fn an_all_zero_table_yields_zeros() {
         let c = cfg();
         let p = ple(&c, |_, _| 0.0);
-        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3);
+        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3, &mut PleConvState::new(&c));
         assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
     }
 
@@ -460,7 +497,7 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_ne!(forward(&c, &p, &[1, 2, 3, 4, 5], &x, 4), forward(&c, &p, &[1, 2, 3, 4, 7], &x, 4));
+        assert_ne!(forward(&c, &p, &[1, 2, 3, 4, 5], &x, 4, &mut PleConvState::new(&c)), forward(&c, &p, &[1, 2, 3, 4, 7], &x, 4, &mut PleConvState::new(&c)));
     }
 
     #[test]
@@ -468,7 +505,7 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_eq!(forward(&c, &p, &[9, 2, 3, 4], &x, 3), forward(&c, &p, &[1, 2, 3, 4], &x, 3));
+        assert_eq!(forward(&c, &p, &[9, 2, 3, 4], &x, 3, &mut PleConvState::new(&c)), forward(&c, &p, &[1, 2, 3, 4], &x, 3, &mut PleConvState::new(&c)));
     }
 
     #[test]
@@ -478,7 +515,7 @@ mod tests {
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
         let scaled: Vec<f32> = x.iter().map(|v| v * 5.0).collect();
-        let (a, b) = (forward(&c, &p, &[2, 4, 6], &x, 2), forward(&c, &p, &[2, 4, 6], &scaled, 2));
+        let (a, b) = (forward(&c, &p, &[2, 4, 6], &x, 2, &mut PleConvState::new(&c)), forward(&c, &p, &[2, 4, 6], &scaled, 2, &mut PleConvState::new(&c)));
         for (u, v) in a.iter().zip(&b) {
             assert!((u - v).abs() < 1e-5, "{u} != {v}");
         }
@@ -489,7 +526,7 @@ mod tests {
         let c = wide_cfg();
         assert_eq!(n_heads(&c), 16);
         let p = ple(&c, |r, col| ((r * 13 + col) % 17) as f32 * 0.05 - 0.4);
-        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3);
+        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3, &mut PleConvState::new(&c));
         assert_eq!(out.len(), c.hc_count * c.hidden);
         assert!(out.iter().any(|v| *v != 0.0));
     }
