@@ -145,6 +145,81 @@ pub struct Model {
     layers: Vec<Layer>,
 }
 
+/// Reusable work buffers for the forward pass, so that after the first token a
+/// forward costs no heap allocation. Sized from a `ModelConfig` and only ever
+/// grown: a scratch kept across calls, or even across models, stays valid.
+pub struct Scratch {
+    /// The residual stream.
+    h: Vec<f32>,
+    /// Norm output feeding a matvec.
+    x: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    attn_out: Vec<f32>,
+    scores: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    down: Vec<f32>,
+    ffn_out: Vec<f32>,
+    probs: Vec<f32>,
+    order: Vec<usize>,
+    normed: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+/// Grow `v` to at least `n` elements; never shrinks it.
+fn grow(v: &mut Vec<f32>, n: usize) {
+    if v.len() < n {
+        v.resize(n, 0.0);
+    }
+}
+
+impl Scratch {
+    pub fn new(cfg: &ModelConfig) -> Self {
+        let kv_row = cfg.n_kv_heads * cfg.head_dim;
+        let ffn = cfg.ffn.max(cfg.ffn_expert);
+        Self {
+            h: vec![0.0; cfg.hidden],
+            x: vec![0.0; cfg.hidden],
+            q: vec![0.0; cfg.hidden],
+            k: vec![0.0; kv_row],
+            v: vec![0.0; kv_row],
+            attn: vec![0.0; cfg.hidden],
+            attn_out: vec![0.0; cfg.hidden],
+            scores: vec![0.0; cfg.ctx],
+            gate: vec![0.0; ffn],
+            up: vec![0.0; ffn],
+            down: vec![0.0; cfg.hidden],
+            ffn_out: vec![0.0; cfg.hidden],
+            probs: vec![0.0; cfg.n_experts],
+            order: (0..cfg.n_experts).collect(),
+            normed: vec![0.0; cfg.hidden],
+            logits: vec![0.0; cfg.vocab],
+        }
+    }
+
+    /// Fit the buffers to `cfg`, growing any that are too small. Buffers are
+    /// never shrunk, so a scratch can be reused for a smaller model too.
+    pub fn resize(&mut self, cfg: &ModelConfig) {
+        let kv_row = cfg.n_kv_heads * cfg.head_dim;
+        let ffn = cfg.ffn.max(cfg.ffn_expert);
+        for v in [&mut self.h, &mut self.x, &mut self.q, &mut self.attn, &mut self.attn_out, &mut self.down, &mut self.ffn_out, &mut self.normed] {
+            grow(v, cfg.hidden);
+        }
+        grow(&mut self.k, kv_row);
+        grow(&mut self.v, kv_row);
+        grow(&mut self.gate, ffn);
+        grow(&mut self.up, ffn);
+        grow(&mut self.probs, cfg.n_experts);
+        grow(&mut self.logits, cfg.vocab);
+        if self.order.len() < cfg.n_experts {
+            self.order.resize(cfg.n_experts, 0);
+        }
+    }
+}
+
 /// Per-layer key/value history for one sequence.
 pub struct KvCache {
     k: Vec<Vec<f32>>,
@@ -340,51 +415,78 @@ impl Model {
     }
 
     /// One token through the whole network; returns the vocab logits.
+    ///
+    /// A thin wrapper over [`Self::forward_with_scratch`] that allocates a
+    /// fresh `Scratch`: callers that run more than one token should keep a
+    /// `Scratch` and call `forward_with_scratch` directly.
     pub fn forward(&self, token: u32, pos: usize, cache: &mut KvCache) -> Vec<f32> {
+        let mut scratch = Scratch::new(&self.cfg);
+        self.forward_with_scratch(token, pos, cache, &mut scratch)
+    }
+
+    /// One token through the whole network into a caller-owned `Scratch`,
+    /// returning the vocab logits (a copy of the scratch's logits buffer).
+    ///
+    /// The arithmetic is exactly that of `forward`: same operations in the
+    /// same order, only the buffers are reused instead of reallocated.
+    pub fn forward_with_scratch(
+        &self,
+        token: u32,
+        pos: usize,
+        cache: &mut KvCache,
+        scratch: &mut Scratch,
+    ) -> Vec<f32> {
         assert!(pos < cache.capacity(), "position past the cache");
         assert_eq!(pos, cache.len, "the cache must hold exactly the previous positions");
         let c = &self.cfg;
-        let mut h = vec![0.0f32; c.hidden];
+        scratch.resize(c);
+        // The scores buffer holds one entry per cached position, and the cache
+        // may be larger than the model's declared context (`--ctx`).
+        grow(&mut scratch.scores, cache.capacity());
+        let Scratch { h, x, q, k, v, attn, attn_out, scores, gate, up, down, ffn_out, probs, order, normed, logits } = scratch;
+        // Buffers are only ever grown, so cut each one down to what this model
+        // uses: the kernels assert exact lengths.
+        let kv_row = cache.row;
+        let (h, x, q, attn, attn_out) = (&mut h[..c.hidden], &mut x[..c.hidden], &mut q[..c.hidden], &mut attn[..c.hidden], &mut attn_out[..c.hidden]);
+        let (k, v) = (&mut k[..kv_row], &mut v[..kv_row]);
+        let (down, ffn_out, normed, logits) = (&mut down[..c.hidden], &mut ffn_out[..c.hidden], &mut normed[..c.hidden], &mut logits[..c.vocab]);
         // Embedding row = one row of the token matrix.
         let t = Instant::now();
-        self.token_embd.row(token as usize, &mut h);
+        self.token_embd.row(token as usize, h);
         profile_add(|p| p.embed += ms(t));
 
         let rope = Rope { theta: c.theta, n_rot: c.rope_dim };
-        let kv_row = cache.row;
-        let mut x = vec![0.0f32; c.hidden];
         for (li, layer) in self.layers.iter().enumerate() {
-            rmsnorm(&h, &layer.attn_norm, c.eps, &mut x);
+            rmsnorm(h, &layer.attn_norm, c.eps, x);
 
-            let mut q = vec![0.0f32; c.hidden];
-            let mut k = vec![0.0f32; kv_row];
-            let mut v = vec![0.0f32; kv_row];
             let t = Instant::now();
-            layer.wq.matvec(&x, &mut q);
-            layer.wk.matvec(&x, &mut k);
-            layer.wv.matvec(&x, &mut v);
+            layer.wq.matvec(x, q);
+            layer.wk.matvec(x, k);
+            layer.wv.matvec(x, v);
 
-            rope.apply(&mut q, c.n_heads, c.head_dim, pos);
-            rope.apply(&mut k, c.n_kv_heads, c.head_dim, pos);
+            rope.apply(q, c.n_heads, c.head_dim, pos);
+            rope.apply(k, c.n_kv_heads, c.head_dim, pos);
 
-            cache.k[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&k);
-            cache.v[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&v);
+            cache.k[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(k);
+            cache.v[li][pos * kv_row..(pos + 1) * kv_row].copy_from_slice(v);
             profile_add(|p| p.attn_proj += ms(t));
 
             let n_pos = pos + 1;
             let t = Instant::now();
             let kv_group = c.n_heads / c.n_kv_heads;
-            let mut attn = vec![0.0f32; c.hidden];
-            let mut scores = vec![0.0f32; n_pos];
+            // Each layer starts its attention output from zeros, as when it
+            // was a fresh allocation per layer.
+            attn.fill(0.0);
             for h_i in 0..c.n_heads {
                 let kv_h = h_i / kv_group;
                 let qh = &q[h_i * c.head_dim..(h_i + 1) * c.head_dim];
+                let scores = &mut scores[..n_pos];
                 for (t, s) in scores.iter_mut().enumerate() {
                     let kb = &cache.k[li][t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
                     *s = qh.iter().zip(kb).map(|(a, b)| a * b).sum::<f32>()
                         / (c.head_dim as f32).sqrt();
                 }
-                softmax(&mut scores);
+                softmax(scores);
                 let out = &mut attn[h_i * c.head_dim..(h_i + 1) * c.head_dim];
                 for (t, &s) in scores.iter().enumerate() {
                     let vb = &cache.v[li][t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
@@ -396,91 +498,83 @@ impl Model {
             profile_add(|p| p.attn_core += ms(t));
 
             let t = Instant::now();
-            let mut attn_out = vec![0.0f32; c.hidden];
-            layer.wo.matvec(&attn, &mut attn_out);
-            for (h_i, a) in h.iter_mut().zip(&attn_out) {
+            layer.wo.matvec(attn, attn_out);
+            for (h_i, a) in h.iter_mut().zip(attn_out.iter()) {
                 *h_i += a;
             }
             profile_add(|p| p.attn_out += ms(t));
 
             let t = Instant::now();
-            rmsnorm(&h, &layer.ffn_norm, c.eps, &mut x);
+            rmsnorm(h, &layer.ffn_norm, c.eps, x);
             profile_add(|p| p.ffn_norm += ms(t));
-            let ffn_out = match &layer.mlp {
+            match &layer.mlp {
                 Mlp::Dense { w_gate, w_up, w_down } => {
                     let t = Instant::now();
-                    let mut gate = vec![0.0f32; c.ffn];
-                    let mut up = vec![0.0f32; c.ffn];
-                    w_gate.matvec(&x, &mut gate);
-                    w_up.matvec(&x, &mut up);
-                    for (g, u) in gate.iter_mut().zip(&up) {
+                    let (gate, up) = (&mut gate[..c.ffn], &mut up[..c.ffn]);
+                    w_gate.matvec(x, gate);
+                    w_up.matvec(x, up);
+                    for (g, u) in gate.iter_mut().zip(up.iter()) {
                         *g = silu(*g) * u;
                     }
-                    let mut out = vec![0.0f32; c.hidden];
-                    w_down.matvec(&gate, &mut out);
+                    w_down.matvec(gate, ffn_out);
                     profile_add(|p| p.ffn_experts += ms(t));
-                    out
                 }
                 Mlp::Moe(m) => {
                     let MoeLayer { router, w_gate_exps, w_up_exps, w_down_exps, n_expert, n_used, ffn_expert, shared } = &**m;
                     let t = Instant::now();
-                    let mut probs = vec![0.0f32; *n_expert];
-                    router.matvec(&x, &mut probs);
-                    softmax(&mut probs);
-                    let mut order: Vec<usize> = (0..*n_expert).collect();
+                    let probs = &mut probs[..*n_expert];
+                    router.matvec(x, probs);
+                    softmax(probs);
+                    let order = &mut order[..*n_expert];
+                    for (i, o) in order.iter_mut().enumerate() {
+                        *o = i;
+                    }
                     order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
                     let picked = &order[..*n_used];
                     // llama.cpp renormalizes the top-k weights by default.
                     let total: f32 = picked.iter().map(|&e| probs[e]).sum();
                     profile_add(|p| p.ffn_router += ms(t));
                     let t = Instant::now();
-                    let mut out = vec![0.0f32; c.hidden];
-                    let mut gate = vec![0.0f32; *ffn_expert];
-                    let mut up = vec![0.0f32; *ffn_expert];
-                    let mut down = vec![0.0f32; c.hidden];
+                    let (gate, up) = (&mut gate[..*ffn_expert], &mut up[..*ffn_expert]);
+                    ffn_out.fill(0.0);
                     for &e in picked {
                         let w = probs[e] / total;
-                        w_gate_exps.matvec_rows(e * ffn_expert, &x, &mut gate);
-                        w_up_exps.matvec_rows(e * ffn_expert, &x, &mut up);
-                        for (g, u) in gate.iter_mut().zip(&up) {
+                        w_gate_exps.matvec_rows(e * ffn_expert, x, gate);
+                        w_up_exps.matvec_rows(e * ffn_expert, x, up);
+                        for (g, u) in gate.iter_mut().zip(up.iter()) {
                             *g = silu(*g) * u;
                         }
-                        w_down_exps.matvec_rows(e * c.hidden, &gate, &mut down);
-                        for (o, d) in out.iter_mut().zip(&down) {
+                        w_down_exps.matvec_rows(e * c.hidden, gate, down);
+                        for (o, d) in ffn_out.iter_mut().zip(down.iter()) {
                             *o += w * d;
                         }
                     }
                     if let Some((sg, su, sd)) = shared {
-                        let mut gate = vec![0.0f32; c.ffn];
-                        let mut up = vec![0.0f32; c.ffn];
-                        sg.matvec(&x, &mut gate);
-                        su.matvec(&x, &mut up);
-                        for (g, u) in gate.iter_mut().zip(&up) {
+                        let (gate, up) = (&mut gate[..c.ffn], &mut up[..c.ffn]);
+                        sg.matvec(x, gate);
+                        su.matvec(x, up);
+                        for (g, u) in gate.iter_mut().zip(up.iter()) {
                             *g = silu(*g) * u;
                         }
-                        let mut out_sh = vec![0.0f32; c.hidden];
-                        sd.matvec(&gate, &mut out_sh);
-                        for (o, s) in out.iter_mut().zip(&out_sh) {
+                        sd.matvec(gate, down);
+                        for (o, s) in ffn_out.iter_mut().zip(down.iter()) {
                             *o += s;
                         }
                     }
                     profile_add(|p| p.ffn_experts += ms(t));
-                    out
                 }
-            };
-            for (h_i, f) in h.iter_mut().zip(&ffn_out) {
+            }
+            for (h_i, f) in h.iter_mut().zip(ffn_out.iter()) {
                 *h_i += f;
             }
         }
         cache.len += 1;
 
         let t = Instant::now();
-        let mut normed = vec![0.0f32; c.hidden];
-        rmsnorm(&h, &self.output_norm, c.eps, &mut normed);
-        let mut logits = vec![0.0f32; c.vocab];
-        self.output.matvec(&normed, &mut logits);
+        rmsnorm(h, &self.output_norm, c.eps, normed);
+        self.output.matvec(normed, logits);
         profile_add(|p| p.head += ms(t));
-        logits
+        logits.to_vec()
     }
 }
 
