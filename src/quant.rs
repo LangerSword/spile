@@ -14,6 +14,7 @@ pub enum GgmlType {
     Q4_0,
     Q8_0,
     Q4_K,
+    Q5_K,
     Q6_K,
     IQ3_XXS,
     IQ4_NL,
@@ -28,6 +29,7 @@ impl GgmlType {
             2 => Self::Q4_0,
             8 => Self::Q8_0,
             12 => Self::Q4_K,
+            13 => Self::Q5_K,
             14 => Self::Q6_K,
             18 => Self::IQ3_XXS,
             20 => Self::IQ4_NL,
@@ -50,6 +52,7 @@ impl GgmlType {
             Self::Q4_0 => 2,
             Self::Q8_0 => 8,
             Self::Q4_K => 12,
+            Self::Q5_K => 13,
             Self::Q6_K => 14,
             Self::IQ3_XXS => 18,
             Self::IQ4_NL => 20,
@@ -65,6 +68,7 @@ impl GgmlType {
             Self::Q4_0 => "Q4_0",
             Self::Q8_0 => "Q8_0",
             Self::Q4_K => "Q4_K",
+            Self::Q5_K => "Q5_K",
             Self::Q6_K => "Q6_K",
             Self::IQ3_XXS => "IQ3_XXS",
             Self::IQ4_NL => "IQ4_NL",
@@ -82,6 +86,7 @@ impl GgmlType {
             Self::Q4_0 => (32, 18),
             Self::Q8_0 => (32, 34),
             Self::Q4_K => (256, 144),
+            Self::Q5_K => (256, 176),
             Self::Q6_K => (256, 210),
             Self::IQ3_XXS => (256, 98),
             Self::IQ4_NL => (32, 18),
@@ -152,6 +157,7 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::Q4_0 => dequant_q4_0(src, dst),
         GgmlType::Q8_0 => dequant_q8_0(src, dst),
         GgmlType::Q4_K => dequant_q4_k(src, dst),
+        GgmlType::Q5_K => dequant_q5_k(src, dst),
         GgmlType::Q6_K => dequant_q6_k(src, dst),
         GgmlType::IQ3_XXS => dequant_iq3_xxs(src, dst),
         GgmlType::IQ4_NL => dequant_iq4_nl(src, dst),
@@ -230,6 +236,15 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                     sum += (d2 * (q[l] >> 4) as f32 - n2) * x[j + 32 + l];
                 }
                 is += 2;
+            }
+            sum
+        }
+        GgmlType::Q5_K => {
+            let mut scratch = [0.0f32; 256];
+            dequant_q5_k(src, &mut scratch);
+            let mut sum = 0.0;
+            for (w, v) in scratch.iter().zip(x) {
+                sum += w * v;
             }
             sum
         }
@@ -427,6 +442,41 @@ unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
     total
 }
 
+fn dequant_q5_k(src: &[u8], dst: &mut [f32]) {
+    let (blocks, rem) = src.as_chunks::<176>();
+    debug_assert!(rem.is_empty());
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+        let scales = &block[4..16];
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+        let out = &mut dst[b * 256..b * 256 + 256];
+        let mut is = 0usize;
+        let (mut u1, mut u2) = (1u8, 2u8);
+        for (g, j) in (0..256).step_by(64).enumerate() {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * sc0 as f32;
+            let n1 = dmin * m0 as f32;
+            let d2 = d * sc1 as f32;
+            let n2 = dmin * m1 as f32;
+            let ql = &qs[g * 32..g * 32 + 32];
+            for l in 0..32 {
+                let hi = if qh[l] & u1 != 0 { 16 } else { 0 };
+                out[j + l] = d1 * ((ql[l] & 0xF) + hi) as f32 - n1;
+            }
+            for l in 0..32 {
+                let hi = if qh[l] & u2 != 0 { 16 } else { 0 };
+                out[j + 32 + l] = d2 * ((ql[l] >> 4) + hi) as f32 - n2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
 fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<210>();
     debug_assert!(rem.is_empty());
@@ -601,6 +651,7 @@ mod tests {
             GgmlType::Q4_0,
             GgmlType::Q8_0,
             GgmlType::Q4_K,
+            GgmlType::Q5_K,
             GgmlType::Q6_K,
             GgmlType::IQ3_XXS,
             GgmlType::IQ4_NL,
