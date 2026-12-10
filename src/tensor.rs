@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use memmap2::Mmap;
+use rayon::prelude::*;
 
 use crate::quant::{dequantize, dot_row, GgmlType};
 
@@ -105,15 +106,22 @@ impl Qt {
     /// `out[r] = dot(row start + r, x)`: one matvec over a window of rows, for
     /// tensors that stack several matrices (experts) along the row axis.
     pub fn matvec_rows(&self, start: usize, x: &[f32], out: &mut [f32]) {
+        /// Below this row count the thread hand-off costs more than it saves.
+        const PAR_MIN_ROWS: usize = 1024;
         assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
         assert!(start + out.len() <= self.rows, "matvec row window out of range");
         let (block_elems, block_bytes) = self.ty.block();
         let blocks_per_row = self.cols / block_elems;
         let row_bytes = blocks_per_row * block_bytes;
         let data = self.data.as_slice();
-        for (r, o) in out.iter_mut().enumerate() {
-            let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
-            *o = dot_row(self.ty, row, x);
+        let ty = self.ty;
+        let dot = |r: usize| dot_row(ty, &data[(start + r) * row_bytes..(start + r + 1) * row_bytes], x);
+        if out.len() >= PAR_MIN_ROWS {
+            out.par_iter_mut().enumerate().for_each(|(r, o)| *o = dot(r));
+        } else {
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = dot(r);
+            }
         }
     }
 }

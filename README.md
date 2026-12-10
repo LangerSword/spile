@@ -1,0 +1,73 @@
+# spile
+
+A Rust inference engine for GGUF models, built to run MoE models on machines
+where the weights do not fit in memory.
+
+Named for the spile - the tap driven into a cask to draw out only what is
+needed. The engine is being built around that idea: read the experts a token
+touches, not the whole model.
+
+## What works today
+
+- GGUF v2/v3 reader: metadata (all value types), tensor table, alignment, mmap
+- Quant types: F32, F16, BF16, Q4_0, Q8_0, Q4_K
+- llama-family forward pass: RMSNorm, RoPE, GQA attention with a KV cache,
+  SwiGLU MLP
+- MoE blocks: softmax router, top-k with llama.cpp renormalization, stacked
+  3D expert tensors, optional shared expert
+- SPM tokenizer read from GGUF metadata
+- mmap-backed tensors: run from a mapping instead of RAM
+- AVX2 dot kernels (runtime-detected, scalar fallback), rayon row parallelism
+
+## Parity
+
+Every numeric path is checked against llama.cpp on a real model
+(`stories15M-q4_0`), comparing raw output bytes, not text:
+
+- greedy generation: byte-identical (32 tokens, and 148/200 at a longer run,
+  diverging only at the tightest logit margin in the run: 0.0011)
+- tokenizer: identical ids for all test prompts
+- MoE: byte-identical on a synthetic 2-layer 4-expert GGUF, including
+  byte-token output
+
+## Speed
+
+Phase timing: `SPILE_PROFILE=1 spile forward model.gguf -p TEXT -n N`
+
+```
+profile over 135 forwards (195 ms):
+  embed              0.1 ms   0.1%
+  attn_proj         36.8 ms  18.8%
+  attn_core         19.5 ms  10.0%
+  attn_out          10.6 ms   5.4%
+  ffn_norm           0.2 ms   0.1%
+  ffn_router         0.0 ms   0.0%
+  ffn_experts       84.1 ms  43.1%
+  head              44.0 ms  22.5%
+```
+
+Measured on stories15M over the session: 1556 ms -> 195 ms (8x) from fused
+dequant dots, AVX2 kernels and rayon. Numbers are for this machine; nothing is
+claimed without a run.
+
+## Usage
+
+```sh
+cargo build --release
+
+spile inspect model.gguf --metadata --tensors
+spile forward model.gguf -p "Once upon a time" -n 32
+spile forward model.gguf --tokens 1,9038,2501 -n 32 --ctx 512 --mmap
+```
+
+## Roadmap
+
+Expert-aware streaming (hot experts in RAM, the rest paged from disk), more
+quant types (Q6_K, IQ families), a serving mode with tool calls, and
+GPU kernels.
+
+## Status
+
+Early. The forward pass is correct for llama-family dense and MoE models;
+Qwen4-specific layers (linear attention, n-gram embedding) are not
+implemented yet.

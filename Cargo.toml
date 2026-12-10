@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 memmap2 = "0.9"
 half = "2"
+rayon = "1"
 
 [profile.release]
 opt-level = 3

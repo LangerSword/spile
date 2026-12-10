@@ -283,19 +283,21 @@ unsafe fn dot_q4_0_avx2(row: &[u8], x: &[f32]) -> f32 {
         let qs = _mm_loadu_si128(block[2..].as_ptr() as *const __m128i);
         let lo = _mm_and_si128(qs, _mm_set1_epi8(0x0F));
         let hi = _mm_and_si128(_mm_srli_epi16(qs, 4), _mm_set1_epi8(0x0F));
-        let mut lo_buf = [0u8; 16];
-        let mut hi_buf = [0u8; 16];
-        _mm_storeu_si128(lo_buf.as_mut_ptr() as *mut __m128i, lo);
-        _mm_storeu_si128(hi_buf.as_mut_ptr() as *mut __m128i, hi);
+        // Two 8-value halves per nibble plane, kept in registers: converting
+        // them straight from the 128-bit value avoids a store-forward stall.
         let mut acc = _mm256_setzero_ps();
-        for j in (0..16).step_by(8) {
-            let lq = _mm_loadl_epi64(lo_buf.as_ptr().add(j) as *const __m128i);
-            let lf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lq)), eight);
-            let xv = _mm256_loadu_ps(xs[j..].as_ptr());
+        for (j, (lv, hv)) in [
+            (lo, hi),
+            (_mm_srli_si128(lo, 8), _mm_srli_si128(hi, 8)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lv)), eight);
+            let xv = _mm256_loadu_ps(xs[j * 8..].as_ptr());
             acc = _mm256_add_ps(acc, _mm256_mul_ps(lf, xv));
-            let hq = _mm_loadl_epi64(hi_buf.as_ptr().add(j) as *const __m128i);
-            let hf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hq)), eight);
-            let xv = _mm256_loadu_ps(xs[16 + j..].as_ptr());
+            let hf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hv)), eight);
+            let xv = _mm256_loadu_ps(xs[16 + j * 8..].as_ptr());
             acc = _mm256_add_ps(acc, _mm256_mul_ps(hf, xv));
         }
         total += hsum(acc) * d;
