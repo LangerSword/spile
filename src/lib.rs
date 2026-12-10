@@ -7,6 +7,7 @@ pub mod ops;
 pub mod prefetch;
 pub mod quant;
 pub mod quant_avx512;
+pub mod qwen4;
 pub mod spec;
 pub mod tensor;
 pub mod tokenizer;

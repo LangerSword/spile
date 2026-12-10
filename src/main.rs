@@ -282,6 +282,16 @@ fn inspect(path: &Path, show_tensors: bool, show_metadata: bool) -> Result<(), B
     if let Some(v) = g.get("general.name").and_then(|v| v.as_str()) {
         println!("name     {v}");
     }
+    if g.get("general.architecture").and_then(|v| v.as_str()) == Some("qwen4exp") {
+        match spile::qwen4::Qwen4Config::from_gguf(&g) {
+            Ok(q) => println!(
+                "qwen4    hidden {} layers {} ({}+{} MTP) heads {}/{} head_dim {} experts {}x{} ssm {}x{} ctx {}",
+                q.hidden, q.n_layers, q.n_layers - q.n_nextn, q.n_nextn, q.n_heads, q.n_kv_heads,
+                q.head_dim, q.n_experts, q.n_experts_used, q.ssm_inner, q.ssm_state, q.ctx
+            ),
+            Err(e) => println!("qwen4    {e}"),
+        }
+    }
     if show_metadata {
         println!();
         for (k, v) in g.metadata() {
