@@ -41,9 +41,14 @@ fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
     let dim = hc_dim(cfg);
     assert_eq!(hc.up.rows(), dim, "hc up must produce one value per stream element");
     assert_eq!(hc.down_inject.cols(), dim, "hc down_inject must read the whole stream");
-    assert!(hc.down_inject.rows() >= hc_count, "hc down_inject must hold the down and inject rows");
-    let lowrank = hc.down_inject.rows() - hc_count;
-    assert_eq!(hc.up.cols(), lowrank, "hc up must consume the down rows of down_inject");
+    let lowrank = hc.up.cols();
+    let rows = hc.down_inject.rows();
+    // A block's tensor carries the down rows followed by the inject rows; the
+    // output mixer has no inject (the reference's use_combine = false).
+    assert!(
+        rows == lowrank || rows == lowrank + hc_count,
+        "hc down_inject rows must be lowrank or lowrank + hc_count, got {rows} for lowrank {lowrank}"
+    );
     lowrank
 }
 
@@ -111,6 +116,11 @@ fn inject_weights(cfg: &Qwen4Config, hc: &Hc, xn: &[f32]) -> Vec<f32> {
     let hc_count = cfg.hc_count;
     let inv = 1.0 / hc_count as f32;
     let lowrank = lowrank(cfg, hc);
+    assert_eq!(
+        hc.down_inject.rows(),
+        lowrank + hc_count,
+        "this hyper-connection has no inject rows to weight the sublayer output with"
+    );
     let mut logits = vec![0.0; hc_count];
     hc.down_inject.matvec_rows(lowrank, xn, &mut logits);
     logits.iter().map(|v| 2.0 * sigmoid(*v * inv)).collect()
@@ -389,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "hc up must consume the down rows")]
+    #[should_panic(expected = "hc down_inject rows must be lowrank or lowrank + hc_count")]
     fn rejects_an_up_projection_that_does_not_match_the_merged_rows() {
         let c = cfg(2, 2);
         let h = Hc {
