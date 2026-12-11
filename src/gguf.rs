@@ -128,7 +128,10 @@ impl fmt::Display for GgufError {
             Self::UnknownValueType(t) => write!(f, "unknown GGUF metadata value type {t}"),
             Self::UnknownTensorType(t) => write!(f, "unsupported GGML tensor type {t}"),
             Self::InvalidTensorShape { name } => {
-                write!(f, "tensor {name} has a byte size that is not a whole number of blocks")
+                write!(
+                    f,
+                    "tensor {name} has a byte size that is not a whole number of blocks"
+                )
             }
             Self::Io(e) => write!(f, "io error: {e}"),
         }
@@ -207,7 +210,12 @@ impl<'a> Gguf<'a> {
             let ty_id = r.u32()?;
             let ty = GgmlType::from_id(ty_id).ok_or(GgufError::UnknownTensorType(ty_id))?;
             let offset = r.u64()?;
-            tensors.push(TensorInfo { name, dims, ty, offset });
+            tensors.push(TensorInfo {
+                name,
+                dims,
+                ty,
+                offset,
+            });
         }
 
         let alignment = metadata
@@ -220,7 +228,9 @@ impl<'a> Gguf<'a> {
             })
             .unwrap_or(32);
         if alignment == 0 {
-            return Err(GgufError::InvalidTensorShape { name: "general.alignment".into() });
+            return Err(GgufError::InvalidTensorShape {
+                name: "general.alignment".into(),
+            });
         }
 
         let data_start = r.pos.next_multiple_of(alignment);
@@ -229,7 +239,9 @@ impl<'a> Gguf<'a> {
         }
         let data = &buf[data_start..];
         for t in &tensors {
-            let n = t.n_bytes().ok_or_else(|| GgufError::InvalidTensorShape { name: t.name.clone() })?;
+            let n = t.n_bytes().ok_or_else(|| GgufError::InvalidTensorShape {
+                name: t.name.clone(),
+            })?;
             let end = (t.offset as usize)
                 .checked_add(n)
                 .filter(|&e| e <= data.len())
@@ -237,7 +249,14 @@ impl<'a> Gguf<'a> {
             let _ = end;
         }
 
-        Ok(Self { version, metadata, tensors, data, data_start, alignment })
+        Ok(Self {
+            version,
+            metadata,
+            tensors,
+            data,
+            data_start,
+            alignment,
+        })
     }
 
     pub fn alignment(&self) -> usize {
@@ -296,7 +315,9 @@ impl GgufFile {
         // this handle. Concurrent truncation by another process is the usual
         // mmap hazard; the engine treats a changed file as a fatal error.
         let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self { mmap: Arc::new(mmap) })
+        Ok(Self {
+            mmap: Arc::new(mmap),
+        })
     }
 
     pub fn parse(&self) -> Result<Gguf<'_>, GgufError> {

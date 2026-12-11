@@ -103,18 +103,36 @@ pub fn forward(cfg: &Qwen4Config, w: &LinearAttn, x: &[f32], st: &mut DeltaState
     // from another block, not a numerical surprise.
     assert_eq!(x.len(), d.hidden, "DeltaNet input has the wrong length");
     assert!(d.conv_k >= 1, "ssm conv kernel must be at least 1");
-    assert!(d.n_k_heads > 0 && d.n_v_heads > 0 && d.head_dim > 0, "DeltaNet dimensions must be non-zero");
-    assert_eq!(cfg.ssm_inner, d.n_v_heads * d.head_dim, "ssm inner size is not value heads * head dim");
+    assert!(
+        d.n_k_heads > 0 && d.n_v_heads > 0 && d.head_dim > 0,
+        "DeltaNet dimensions must be non-zero"
+    );
+    assert_eq!(
+        cfg.ssm_inner,
+        d.n_v_heads * d.head_dim,
+        "ssm inner size is not value heads * head dim"
+    );
     assert_eq!(w.qkv_gate.cols(), d.hidden);
     assert_eq!(w.qkv_gate.rows(), 2 * d.key_dim + 2 * d.value_dim);
     assert_eq!((w.conv1d.rows(), w.conv1d.cols()), (d.conv_dim, d.conv_k));
     assert_eq!(w.a.len(), d.n_v_heads);
-    assert_eq!((w.beta_alpha.rows(), w.beta_alpha.cols()), (2 * d.n_v_heads, d.hidden));
+    assert_eq!(
+        (w.beta_alpha.rows(), w.beta_alpha.cols()),
+        (2 * d.n_v_heads, d.hidden)
+    );
     assert_eq!(w.dt_bias.len(), d.n_v_heads);
     assert_eq!(w.norm.len(), d.head_dim);
     assert_eq!((w.out.rows(), w.out.cols()), (d.hidden, d.value_dim));
-    assert_eq!(st.conv.len(), d.conv_dim * (d.conv_k - 1), "conv state belongs to another block");
-    assert_eq!(st.s.len(), d.n_v_heads * d.head_dim * d.head_dim, "recurrent state belongs to another block");
+    assert_eq!(
+        st.conv.len(),
+        d.conv_dim * (d.conv_k - 1),
+        "conv state belongs to another block"
+    );
+    assert_eq!(
+        st.s.len(),
+        d.n_v_heads * d.head_dim * d.head_dim,
+        "recurrent state belongs to another block"
+    );
 
     // 1. Project: [q | k | v | gate] from one matmul.
     let mut qkvz = vec![0.0f32; 2 * d.key_dim + 2 * d.value_dim];
@@ -195,13 +213,15 @@ pub fn forward(cfg: &Qwen4Config, w: &LinearAttn, x: &[f32], st: &mut DeltaState
     }
 
     // 6. Gated RMS norm per value head, then back to the hidden size.
+    //    The gate is a sigmoid, not a silu: Qwen4 is the one place the reference
+    //    deviates from Qwen3.5's GDN here, and llama.cpp is the parity authority.
     for h in 0..d.n_v_heads {
         let o = &mut out[h * d.head_dim..(h + 1) * d.head_dim];
         let z_h = &z[h * d.head_dim..(h + 1) * d.head_dim];
         let mean_sq = o.iter().map(|val| val * val).sum::<f32>() / d.head_dim as f32;
         let inv = (mean_sq + cfg.eps).sqrt().recip();
         for ((val, zn), n) in o.iter_mut().zip(z_h).zip(w.norm.iter()) {
-            *val = (*val * inv) * n * silu(*zn);
+            *val = (*val * inv) * n * sigmoid(*zn);
         }
     }
     let mut y = vec![0.0f32; d.hidden];
@@ -290,6 +310,7 @@ mod tests {
             ple_ngram: 1,
             ple_heads_per_ngram: 1,
             ple_conv: 1,
+            ple_eos: 0,
             ple_embd: 2,
             ctx: 16,
             vocab: 4,
@@ -314,10 +335,18 @@ mod tests {
             }
         }
         LinearAttn {
-            qkv_gate: qt(2 * d.key_dim + 2 * d.value_dim, d.hidden, &stacked_identity(2 * d.key_dim + 2 * d.value_dim, d.hidden)),
+            qkv_gate: qt(
+                2 * d.key_dim + 2 * d.value_dim,
+                d.hidden,
+                &stacked_identity(2 * d.key_dim + 2 * d.value_dim, d.hidden),
+            ),
             conv1d: qt(d.conv_dim, d.conv_k, &conv),
             a: vec![-0.5, -0.25, -1.0, -2.0],
-            beta_alpha: qt(2 * d.n_v_heads, d.hidden, &stacked_identity(2 * d.n_v_heads, d.hidden)),
+            beta_alpha: qt(
+                2 * d.n_v_heads,
+                d.hidden,
+                &stacked_identity(2 * d.n_v_heads, d.hidden),
+            ),
             dt_bias: vec![0.5, -0.5, 1.0, -1.0],
             norm: vec![1.0, 0.5],
             out: qt(d.hidden, d.value_dim, &out),
@@ -375,7 +404,11 @@ mod tests {
             qkv_gate: qt(2 * d.key_dim + 2 * d.value_dim, d.hidden, &qkv),
             conv1d: qt(d.conv_dim, d.conv_k, &conv),
             a: vec![0.0; d.n_v_heads], // unit decay
-            beta_alpha: qt(2 * d.n_v_heads, d.hidden, &vec![0.0; 2 * d.n_v_heads * d.hidden]),
+            beta_alpha: qt(
+                2 * d.n_v_heads,
+                d.hidden,
+                &vec![0.0; 2 * d.n_v_heads * d.hidden],
+            ),
             dt_bias: vec![0.0; d.n_v_heads],
             norm: vec![1.0; d.head_dim],
             out: qt(d.hidden, d.value_dim, &vec![0.0; d.hidden * d.value_dim]),
@@ -392,7 +425,10 @@ mod tests {
         // The two value heads of one key head see the identical key.
         assert_eq!(head(0), head(2));
         for h in [1usize, 3] {
-            assert!(head(h).iter().all(|v| *v == 0.0), "value head {h} must not see key head 0");
+            assert!(
+                head(h).iter().all(|v| *v == 0.0),
+                "value head {h} must not see key head 0"
+            );
         }
     }
 
@@ -456,12 +492,20 @@ mod tests {
         let x1 = [0.5f32, -0.25];
         forward(&cfg, &w, &x1, &mut st);
         for c in 0..16 {
-            assert_eq!(&st.conv[c * 3..c * 3 + 3], &[0.0, 0.0, x1[c % 2]], "channel {c}");
+            assert_eq!(
+                &st.conv[c * 3..c * 3 + 3],
+                &[0.0, 0.0, x1[c % 2]],
+                "channel {c}"
+            );
         }
         let x2 = [0.75f32, 1.5];
         forward(&cfg, &w, &x2, &mut st);
         for c in 0..16 {
-            assert_eq!(&st.conv[c * 3..c * 3 + 3], &[0.0, x1[c % 2], x2[c % 2]], "channel {c}");
+            assert_eq!(
+                &st.conv[c * 3..c * 3 + 3],
+                &[0.0, x1[c % 2], x2[c % 2]],
+                "channel {c}"
+            );
         }
     }
 
@@ -473,7 +517,10 @@ mod tests {
         forward(&cfg, &w, &[0.4, -0.6], &mut used);
         let mut fresh = DeltaState::new(&cfg, 0);
         let x = [0.2f32, 0.3];
-        assert_ne!(forward(&cfg, &w, &x, &mut used), forward(&cfg, &w, &x, &mut fresh));
+        assert_ne!(
+            forward(&cfg, &w, &x, &mut used),
+            forward(&cfg, &w, &x, &mut fresh)
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -482,7 +529,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn tiny_cfg() -> Qwen4Config {
-        Qwen4Config { ssm_conv: 2, ssm_groups: 1, ssm_dt_rank: 1, ssm_inner: 2, ..cfg() }
+        Qwen4Config {
+            ssm_conv: 2,
+            ssm_groups: 1,
+            ssm_dt_rank: 1,
+            ssm_inner: 2,
+            ..cfg()
+        }
     }
 
     /// q, k, v and the gate all read the input; the conv passes the current
@@ -496,19 +549,33 @@ mod tests {
         }
         let zero_ba = vec![0.0; 2 * d.n_v_heads * d.hidden];
         LinearAttn {
-            qkv_gate: qt(2 * d.key_dim + 2 * d.value_dim, d.hidden, &stacked_identity(2 * d.key_dim + 2 * d.value_dim, d.hidden)),
+            qkv_gate: qt(
+                2 * d.key_dim + 2 * d.value_dim,
+                d.hidden,
+                &stacked_identity(2 * d.key_dim + 2 * d.value_dim, d.hidden),
+            ),
             conv1d: qt(d.conv_dim, d.conv_k, &conv),
             a: vec![-1.0],
             beta_alpha: qt(2 * d.n_v_heads, d.hidden, &zero_ba),
             dt_bias: vec![0.0],
             norm: vec![1.0, 1.0],
-            out: qt(d.hidden, d.value_dim, &stacked_identity(d.value_dim, d.hidden)),
+            out: qt(
+                d.hidden,
+                d.value_dim,
+                &stacked_identity(d.value_dim, d.hidden),
+            ),
         }
     }
 
     /// silu, written out rather than reused from `ops`.
     fn silu_ref(x: f32) -> f32 {
         x / (1.0 + (-x).exp())
+    }
+
+    /// The output gate of the gated norm is a sigmoid (Qwen4 differs from
+    /// Qwen3.5's GDN here).
+    fn sigmoid_ref(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
     }
 
     #[test]
@@ -530,15 +597,20 @@ mod tests {
         // S = k (x) delta, so S[i][j] = u[i] * delta[j] ...
         for j in 0..2 {
             for i in 0..2 {
-                assert!((st.s[j * 2 + i] - u[i] * delta[j]).abs() < 1e-6, "S[{i}][{j}]");
+                assert!(
+                    (st.s[j * 2 + i] - u[i] * delta[j]).abs() < 1e-6,
+                    "S[{i}][{j}]"
+                );
             }
         }
         // ... and out[j] = sum_i S[i][j] q[i].
-        let out: Vec<f32> = (0..2).map(|j| (0..2).map(|i| u[i] * delta[j] * q[i]).sum::<f32>()).collect();
-        // Gated RMS norm (weight 1, gate silu(z) with z = x), identity ssm_out.
+        let out: Vec<f32> = (0..2)
+            .map(|j| (0..2).map(|i| u[i] * delta[j] * q[i]).sum::<f32>())
+            .collect();
+        // Gated RMS norm (weight 1, gate sigmoid(z) with z = x), identity ssm_out.
         let ms = (out[0] * out[0] + out[1] * out[1]) / 2.0;
         let inv = 1.0 / (ms + cfg.eps).sqrt();
-        let expect: Vec<f32> = (0..2).map(|j| out[j] * inv * silu_ref(x[j])).collect();
+        let expect: Vec<f32> = (0..2).map(|j| out[j] * inv * sigmoid_ref(x[j])).collect();
         for (g, e) in y.iter().zip(&expect) {
             assert!((g - e).abs() < 1e-5, "{g} != {e}");
         }
@@ -574,8 +646,12 @@ mod tests {
         let ms = (out2[0] * out2[0] + out2[1] * out2[1]) / 2.0;
         let inv = 1.0 / (ms + cfg.eps).sqrt();
         for j in 0..2 {
-            let expect = out2[j] * inv * silu_ref(x[j]);
-            assert!((y2[j] - expect).abs() < 1e-5, "y[{j}]: {} != {expect}", y2[j]);
+            let expect = out2[j] * inv * sigmoid_ref(x[j]);
+            assert!(
+                (y2[j] - expect).abs() < 1e-5,
+                "y[{j}]: {} != {expect}",
+                y2[j]
+            );
         }
     }
 }

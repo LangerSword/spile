@@ -199,8 +199,17 @@ fn select_tokens(cfg: &Qwen4Config, w: &FullAttn, cache: &AttnCache, q_idx: &[f3
 ///
 /// Returns the block output, `hidden` values wide, to be added to the residual
 /// stream by the caller.
-pub fn forward(cfg: &Qwen4Config, w: &FullAttn, x: &[f32], pos: usize, cache: &mut AttnCache) -> Vec<f32> {
-    assert_eq!(pos, cache.len, "the cache must hold exactly the previous positions");
+pub fn forward(
+    cfg: &Qwen4Config,
+    w: &FullAttn,
+    x: &[f32],
+    pos: usize,
+    cache: &mut AttnCache,
+) -> Vec<f32> {
+    assert_eq!(
+        pos, cache.len,
+        "the cache must hold exactly the previous positions"
+    );
     assert!(pos < cache.ctx, "position past the cache");
     assert!(
         cfg.n_kv_heads > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv_heads),
@@ -218,7 +227,8 @@ pub fn forward(cfg: &Qwen4Config, w: &FullAttn, x: &[f32], pos: usize, cache: &m
         let mut both = vec![0.0f32; 2 * q_row];
         w.q.matvec(x, &mut both);
         let mut gate = vec![0.0f32; q_row];
-        for ((qs, gs), src) in q.chunks_exact_mut(hd)
+        for ((qs, gs), src) in q
+            .chunks_exact_mut(hd)
             .zip(gate.chunks_exact_mut(hd))
             .zip(both.chunks_exact(2 * hd))
         {
@@ -339,6 +349,7 @@ mod tests {
             ple_ngram: 0,
             ple_heads_per_ngram: 0,
             ple_conv: 0,
+            ple_eos: 0,
             ple_embd: 0,
             ctx: 8,
             vocab: 2,
@@ -357,7 +368,13 @@ mod tests {
     // k0 = [2, 0], k1 = [0, 3]; v0 = [0, 3], v1 = [0, 1] for e0 and e1.
     fn weights() -> FullAttn {
         FullAttn {
-            q: qt(4, 4, &[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]),
+            q: qt(
+                4,
+                4,
+                &[
+                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+                ],
+            ),
             k: qt(2, 4, &[2., 0., 0., 0., 0., 3., 1., 0.]),
             v: qt(2, 4, &[0., 0., 1., 0., 3., 1., 0., 1.]),
             o: qt(4, 2, &[1., 0., 0., 1., 0., 0., 0., 0.]),
@@ -423,8 +440,16 @@ mod tests {
                 .map(|(pos, x)| forward(&cfg, &w, x, pos, &mut cache))
                 .collect()
         };
-        let a = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-        let b = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let a = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let b = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         let (ya, yb) = (run(&a), run(&b));
         // Same past, different future: position 1 is bit-identical...
         assert_eq!(ya[1], yb[1]);
@@ -456,8 +481,20 @@ mod tests {
         // Two query heads with identical projections, one KV head, and an
         // o_proj that is the identity so each head's output stays readable.
         let w = FullAttn {
-            q: qt(4, 4, &[1., 0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0.]),
-            o: qt(4, 4, &[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]),
+            q: qt(
+                4,
+                4,
+                &[
+                    1., 0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0.,
+                ],
+            ),
+            o: qt(
+                4,
+                4,
+                &[
+                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                ],
+            ),
             ..weights()
         };
         let mut cache = AttnCache::new(&cfg, 4);
@@ -476,9 +513,13 @@ mod tests {
         let mut cfg = cfg();
         let w = weights();
         let mut cache = AttnCache::new(&cfg, 4);
-        for (pos, x) in [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
-            .iter()
-            .enumerate()
+        for (pos, x) in [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]
+        .iter()
+        .enumerate()
         {
             forward(&cfg, &w, x, pos, &mut cache);
         }

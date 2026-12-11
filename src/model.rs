@@ -63,7 +63,9 @@ impl ModelConfig {
     /// Read the `llama.*` keys of an architecture "llama" GGUF.
     pub fn from_gguf(g: &Gguf) -> Result<Self, ModelError> {
         let u32_key = |key: &'static str| -> Result<u32, ModelError> {
-            g.get(key).and_then(|v| v.as_u32()).ok_or(ModelError::Missing(key))
+            g.get(key)
+                .and_then(|v| v.as_u32())
+                .ok_or(ModelError::Missing(key))
         };
         let opt_u32 = |key: &str| g.get(key).and_then(|v| v.as_u32());
         let f32_key = |key: &str| g.get(key).and_then(|v| v.as_f32());
@@ -77,26 +79,40 @@ impl ModelConfig {
             .map(|a| a.len())
             .ok_or(ModelError::Missing("tokenizer.ggml.tokens"))?;
         if n_heads == 0 || !hidden.is_multiple_of(n_heads) {
-            return Err(ModelError::BadShape { name: "attention head count".into() });
+            return Err(ModelError::BadShape {
+                name: "attention head count".into(),
+            });
         }
         let head_dim = hidden / n_heads;
         let ffn = u32_key("llama.feed_forward_length")? as usize;
-        let n_experts = opt_u32("llama.expert_count").map(|v| v as usize).unwrap_or(0);
+        let n_experts = opt_u32("llama.expert_count")
+            .map(|v| v as usize)
+            .unwrap_or(0);
         Ok(Self {
             n_layers,
             hidden,
             n_heads,
-            n_kv_heads: opt_u32("llama.attention.head_count_kv").map(|v| v as usize).unwrap_or(n_heads),
+            n_kv_heads: opt_u32("llama.attention.head_count_kv")
+                .map(|v| v as usize)
+                .unwrap_or(n_heads),
             head_dim,
-            rope_dim: opt_u32("llama.rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim),
+            rope_dim: opt_u32("llama.rope.dimension_count")
+                .map(|v| v as usize)
+                .unwrap_or(head_dim),
             ffn,
             n_experts,
-            n_experts_used: opt_u32("llama.expert_used_count").map(|v| v as usize).unwrap_or(0),
-            ffn_expert: opt_u32("llama.expert_feed_forward_length").map(|v| v as usize).unwrap_or(ffn),
+            n_experts_used: opt_u32("llama.expert_used_count")
+                .map(|v| v as usize)
+                .unwrap_or(0),
+            ffn_expert: opt_u32("llama.expert_feed_forward_length")
+                .map(|v| v as usize)
+                .unwrap_or(ffn),
             eps: f32_key("llama.attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
             theta: f32_key("llama.rope.freq_base").unwrap_or(10_000.0),
             vocab,
-            ctx: opt_u32("llama.context_length").map(|v| v as usize).unwrap_or(4096),
+            ctx: opt_u32("llama.context_length")
+                .map(|v| v as usize)
+                .unwrap_or(4096),
         })
     }
 }
@@ -117,11 +133,7 @@ struct MoeLayer {
 
 /// The feed-forward half of a block: one dense MLP or a routed MoE.
 enum Mlp {
-    Dense {
-        w_gate: Qt,
-        w_up: Qt,
-        w_down: Qt,
-    },
+    Dense { w_gate: Qt, w_up: Qt, w_down: Qt },
     Moe(Box<MoeLayer>),
 }
 
@@ -205,7 +217,16 @@ impl Scratch {
     pub fn resize(&mut self, cfg: &ModelConfig) {
         let kv_row = cfg.n_kv_heads * cfg.head_dim;
         let ffn = cfg.ffn.max(cfg.ffn_expert);
-        for v in [&mut self.h, &mut self.x, &mut self.q, &mut self.attn, &mut self.attn_out, &mut self.down, &mut self.ffn_out, &mut self.normed] {
+        for v in [
+            &mut self.h,
+            &mut self.x,
+            &mut self.q,
+            &mut self.attn,
+            &mut self.attn_out,
+            &mut self.down,
+            &mut self.ffn_out,
+            &mut self.normed,
+        ] {
             grow(v, cfg.hidden);
         }
         grow(&mut self.k, kv_row);
@@ -266,33 +287,51 @@ pub(crate) enum Source {
 }
 
 pub(crate) fn load_qt(src: &Source, g: &Gguf, name: &str) -> Result<Qt, ModelError> {
-    let info = g.tensor(name).ok_or(ModelError::Missing("a model tensor"))?;
+    let info = g
+        .tensor(name)
+        .ok_or(ModelError::Missing("a model tensor"))?;
     // 2D is a plain matrix; 3D stacks one matrix per expert along the row axis.
     let (rows, cols) = match info.dims.as_slice() {
         [cols, rows] => (*rows as usize, *cols as usize),
         [cols, rows, extra] => ((*rows * *extra) as usize, *cols as usize),
-        _ => return Err(ModelError::BadShape { name: name.to_string() }),
+        _ => {
+            return Err(ModelError::BadShape {
+                name: name.to_string(),
+            })
+        }
     };
     let qt = match src {
         Source::Copy => {
-            let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
+            let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape {
+                name: name.to_string(),
+            })?;
             Qt::from_parts(info.ty, rows, cols, data.to_vec())
         }
         Source::Mapped(map) => {
-            let (start, _) = g.tensor_location(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
+            let (start, _) = g
+                .tensor_location(name)
+                .ok_or_else(|| ModelError::BadShape {
+                    name: name.to_string(),
+                })?;
             Qt::from_mapped(info.ty, rows, cols, map.clone(), start)
         }
     };
-    qt.ok_or_else(|| ModelError::BadShape { name: name.to_string() })
+    qt.ok_or_else(|| ModelError::BadShape {
+        name: name.to_string(),
+    })
 }
 
 /// A 1D tensor (a norm weight) as f32.
 pub(crate) fn load_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, ModelError> {
     let info = g.tensor(name).ok_or(ModelError::Missing("a norm tensor"))?;
     let n = info.n_elements();
-    let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape { name: name.to_string() })?;
+    let data = g.tensor_data(name).ok_or_else(|| ModelError::BadShape {
+        name: name.to_string(),
+    })?;
     let mut out = vec![0.0; n];
-    crate::quant::dequantize(info.ty, data, &mut out).map_err(|_| ModelError::BadShape { name: name.to_string() })?;
+    crate::quant::dequantize(info.ty, data, &mut out).map_err(|_| ModelError::BadShape {
+        name: name.to_string(),
+    })?;
     Ok(out)
 }
 
@@ -355,19 +394,25 @@ impl Model {
             load_qt(src, g, "output.weight")?
         } else {
             // Tied embeddings: the lm head is the embedding matrix transposed.
-            let d = g.tensor_data("token_embd.weight").ok_or(ModelError::Missing("token_embd.weight"))?;
+            let d = g
+                .tensor_data("token_embd.weight")
+                .ok_or(ModelError::Missing("token_embd.weight"))?;
             let info = g.tensor("token_embd.weight").unwrap();
             let mut rows = Vec::with_capacity(cfg.hidden * cfg.vocab * 4);
             let mut deq = vec![0.0f32; cfg.vocab * cfg.hidden];
-            crate::quant::dequantize(info.ty, d, &mut deq)
-                .map_err(|_| ModelError::BadShape { name: "token_embd.weight".into() })?;
+            crate::quant::dequantize(info.ty, d, &mut deq).map_err(|_| ModelError::BadShape {
+                name: "token_embd.weight".into(),
+            })?;
             for c in 0..cfg.hidden {
                 for r in 0..cfg.vocab {
                     rows.extend_from_slice(&deq[r * cfg.hidden + c].to_le_bytes());
                 }
             }
-            Qt::from_parts(GgmlType::F32, cfg.hidden, cfg.vocab, rows)
-                .ok_or(ModelError::BadShape { name: "token_embd.weight".into() })?
+            Qt::from_parts(GgmlType::F32, cfg.hidden, cfg.vocab, rows).ok_or(
+                ModelError::BadShape {
+                    name: "token_embd.weight".into(),
+                },
+            )?
         };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -411,7 +456,13 @@ impl Model {
             });
         }
 
-        Ok(Self { cfg, token_embd, output_norm, output, layers })
+        Ok(Self {
+            cfg,
+            token_embd,
+            output_norm,
+            output,
+            layers,
+        })
     }
 
     /// One token through the whole network; returns the vocab logits.
@@ -437,25 +488,59 @@ impl Model {
         scratch: &mut Scratch,
     ) -> Vec<f32> {
         assert!(pos < cache.capacity(), "position past the cache");
-        assert_eq!(pos, cache.len, "the cache must hold exactly the previous positions");
+        assert_eq!(
+            pos, cache.len,
+            "the cache must hold exactly the previous positions"
+        );
         let c = &self.cfg;
         scratch.resize(c);
         // The scores buffer holds one entry per cached position, and the cache
         // may be larger than the model's declared context (`--ctx`).
         grow(&mut scratch.scores, cache.capacity());
-        let Scratch { h, x, q, k, v, attn, attn_out, scores, gate, up, down, ffn_out, probs, order, normed, logits } = scratch;
+        let Scratch {
+            h,
+            x,
+            q,
+            k,
+            v,
+            attn,
+            attn_out,
+            scores,
+            gate,
+            up,
+            down,
+            ffn_out,
+            probs,
+            order,
+            normed,
+            logits,
+        } = scratch;
         // Buffers are only ever grown, so cut each one down to what this model
         // uses: the kernels assert exact lengths.
         let kv_row = cache.row;
-        let (h, x, q, attn, attn_out) = (&mut h[..c.hidden], &mut x[..c.hidden], &mut q[..c.hidden], &mut attn[..c.hidden], &mut attn_out[..c.hidden]);
+        let (h, x, q, attn, attn_out) = (
+            &mut h[..c.hidden],
+            &mut x[..c.hidden],
+            &mut q[..c.hidden],
+            &mut attn[..c.hidden],
+            &mut attn_out[..c.hidden],
+        );
         let (k, v) = (&mut k[..kv_row], &mut v[..kv_row]);
-        let (down, ffn_out, normed, logits) = (&mut down[..c.hidden], &mut ffn_out[..c.hidden], &mut normed[..c.hidden], &mut logits[..c.vocab]);
+        let (down, ffn_out, normed, logits) = (
+            &mut down[..c.hidden],
+            &mut ffn_out[..c.hidden],
+            &mut normed[..c.hidden],
+            &mut logits[..c.vocab],
+        );
         // Embedding row = one row of the token matrix.
         let t = Instant::now();
         self.token_embd.row(token as usize, h);
         profile_add(|p| p.embed += ms(t));
 
-        let rope = Rope { theta: c.theta, n_rot: c.rope_dim };
+        let rope = Rope {
+            theta: c.theta,
+            n_rot: c.rope_dim,
+        };
         for (li, layer) in self.layers.iter().enumerate() {
             rmsnorm(h, &layer.attn_norm, c.eps, x);
 
@@ -482,14 +567,16 @@ impl Model {
                 let qh = &q[h_i * c.head_dim..(h_i + 1) * c.head_dim];
                 let scores = &mut scores[..n_pos];
                 for (t, s) in scores.iter_mut().enumerate() {
-                    let kb = &cache.k[li][t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
+                    let kb = &cache.k[li]
+                        [t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
                     *s = qh.iter().zip(kb).map(|(a, b)| a * b).sum::<f32>()
                         / (c.head_dim as f32).sqrt();
                 }
                 softmax(scores);
                 let out = &mut attn[h_i * c.head_dim..(h_i + 1) * c.head_dim];
                 for (t, &s) in scores.iter().enumerate() {
-                    let vb = &cache.v[li][t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
+                    let vb = &cache.v[li]
+                        [t * kv_row + kv_h * c.head_dim..t * kv_row + (kv_h + 1) * c.head_dim];
                     for (o, b) in out.iter_mut().zip(vb) {
                         *o += s * b;
                     }
@@ -508,7 +595,11 @@ impl Model {
             rmsnorm(h, &layer.ffn_norm, c.eps, x);
             profile_add(|p| p.ffn_norm += ms(t));
             match &layer.mlp {
-                Mlp::Dense { w_gate, w_up, w_down } => {
+                Mlp::Dense {
+                    w_gate,
+                    w_up,
+                    w_down,
+                } => {
                     let t = Instant::now();
                     let (gate, up) = (&mut gate[..c.ffn], &mut up[..c.ffn]);
                     w_gate.matvec(x, gate);
@@ -520,7 +611,16 @@ impl Model {
                     profile_add(|p| p.ffn_experts += ms(t));
                 }
                 Mlp::Moe(m) => {
-                    let MoeLayer { router, w_gate_exps, w_up_exps, w_down_exps, n_expert, n_used, ffn_expert, shared } = &**m;
+                    let MoeLayer {
+                        router,
+                        w_gate_exps,
+                        w_up_exps,
+                        w_down_exps,
+                        n_expert,
+                        n_used,
+                        ffn_expert,
+                        shared,
+                    } = &**m;
                     let t = Instant::now();
                     let probs = &mut probs[..*n_expert];
                     router.matvec(x, probs);

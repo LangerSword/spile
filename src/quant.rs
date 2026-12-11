@@ -42,7 +42,9 @@ impl GgmlType {
     /// Parse a type name such as "Q8_0" or "iq3_xxs".
     pub fn from_name(name: &str) -> Option<Self> {
         let want = name.trim().to_ascii_uppercase();
-        (0..=64).filter_map(Self::from_id).find(|t| t.name().eq_ignore_ascii_case(&want))
+        (0..=64)
+            .filter_map(Self::from_id)
+            .find(|t| t.name().eq_ignore_ascii_case(&want))
     }
 
     pub fn id(self) -> u32 {
@@ -376,12 +378,9 @@ unsafe fn dot_q4_0_avx2(row: &[u8], x: &[f32]) -> f32 {
         // Two 8-value halves per nibble plane, kept in registers: converting
         // them straight from the 128-bit value avoids a store-forward stall.
         let mut acc = _mm256_setzero_ps();
-        for (j, (lv, hv)) in [
-            (lo, hi),
-            (_mm_srli_si128(lo, 8), _mm_srli_si128(hi, 8)),
-        ]
-        .into_iter()
-        .enumerate()
+        for (j, (lv, hv)) in [(lo, hi), (_mm_srli_si128(lo, 8), _mm_srli_si128(hi, 8))]
+            .into_iter()
+            .enumerate()
         {
             let lf = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lv)), eight);
             let xv = _mm256_loadu_ps(xs[j * 8..].as_ptr());
@@ -431,11 +430,20 @@ unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
             for l in (0..32).step_by(8) {
                 let qv = _mm_loadl_epi64(q.as_ptr().add(l) as *const __m128i);
                 let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(qv, low_mask)));
-                let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qv, 4), low_mask)));
+                let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(
+                    _mm_srli_epi16(qv, 4),
+                    low_mask,
+                )));
                 let xl = _mm256_loadu_ps(xs[j + l..].as_ptr());
                 let xh = _mm256_loadu_ps(xs[j + 32 + l..].as_ptr());
-                acc_lo = _mm256_add_ps(acc_lo, _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d1, lo), n1), xl));
-                acc_hi = _mm256_add_ps(acc_hi, _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d2, hi), n2), xh));
+                acc_lo = _mm256_add_ps(
+                    acc_lo,
+                    _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d1, lo), n1), xl),
+                );
+                acc_hi = _mm256_add_ps(
+                    acc_hi,
+                    _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(d2, hi), n2), xh),
+                );
             }
             total += hsum(_mm256_add_ps(acc_lo, acc_hi));
             is += 2;
@@ -454,8 +462,8 @@ unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
     use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    use std::arch::x86_64::*;
     #[inline]
     unsafe fn hsum(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(v, 1);
@@ -479,7 +487,8 @@ unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
         let scales_and_signs = &block[66..98];
         let xs = &x[b * 256..(b + 1) * 256];
         for ib32 in 0..8usize {
-            let aux = u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+            let aux =
+                u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
             let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
             let mut acc = _mm256_setzero_ps();
             for l in 0..4usize {
@@ -513,8 +522,8 @@ unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
     use crate::iq_tables::KVALUES_IQ4NL;
+    use std::arch::x86_64::*;
     #[inline]
     unsafe fn hsum(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(v, 1);
@@ -551,7 +560,10 @@ unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
             hi,
             _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
         );
-        let ls = _mm256_set_m128i(_mm_unpackhi_epi32(evens, odds), _mm_unpacklo_epi32(evens, odds));
+        let ls = _mm256_set_m128i(
+            _mm_unpackhi_epi32(evens, odds),
+            _mm_unpacklo_epi32(evens, odds),
+        );
         let dlv = _mm256_mul_ps(
             _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
             _mm256_set1_ps(d),
@@ -570,13 +582,22 @@ unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
             let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
             let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
             let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)));
-            acc0 =
-                _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))));
-            acc1 =
-                _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))));
-            acc1 =
-                _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))));
+            acc0 = _mm256_add_ps(
+                acc0,
+                _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)),
+            );
+            acc0 = _mm256_add_ps(
+                acc0,
+                _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))),
+            );
+            acc1 = _mm256_add_ps(
+                acc1,
+                _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))),
+            );
+            acc1 = _mm256_add_ps(
+                acc1,
+                _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))),
+            );
         }
         total += hsum(_mm256_add_ps(acc0, acc1));
     }
@@ -661,7 +682,8 @@ fn dequant_iq3_xxs(src: &[u8], dst: &mut [f32]) {
         let scales_and_signs = &block[66..98];
         let out = &mut dst[b * 256..b * 256 + 256];
         for ib32 in 0..8usize {
-            let aux = u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+            let aux =
+                u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
             let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
             for l in 0..4usize {
                 let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
@@ -670,7 +692,11 @@ fn dequant_iq3_xxs(src: &[u8], dst: &mut [f32]) {
                 let base = ib32 * 32 + l * 8;
                 for j in 0..4usize {
                     let s1 = if signs & (1 << j) != 0 { -1.0 } else { 1.0 };
-                    let s2 = if signs & (1 << (j + 4)) != 0 { -1.0 } else { 1.0 };
+                    let s2 = if signs & (1 << (j + 4)) != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
                     out[base + j] = db * grid1[j] as f32 * s1;
                     out[base + 4 + j] = db * grid2[j] as f32 * s2;
                 }
@@ -748,7 +774,10 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
-        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
     }
 }
 
@@ -801,13 +830,17 @@ mod tests {
             let (be, bb) = ty.block();
             let src: Vec<u8> = match ty {
                 // Finite bit patterns for the float types; any bytes for the quants.
-                GgmlType::F32 => (0..be).flat_map(|i| ((i as f32 - 2.5) * 0.5).to_le_bytes()).collect(),
-                GgmlType::F16 | GgmlType::BF16 => {
-                    (0..be).flat_map(|i| ((i as u16 * 977) % 0x7C00).to_le_bytes()).collect()
-                }
+                GgmlType::F32 => (0..be)
+                    .flat_map(|i| ((i as f32 - 2.5) * 0.5).to_le_bytes())
+                    .collect(),
+                GgmlType::F16 | GgmlType::BF16 => (0..be)
+                    .flat_map(|i| ((i as u16 * 977) % 0x7C00).to_le_bytes())
+                    .collect(),
                 _ => (0..bb).map(|i| ((i * 37 + 11) % 251) as u8).collect(),
             };
-            let x: Vec<f32> = (0..be).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let x: Vec<f32> = (0..be)
+                .map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25)
+                .collect();
             let mut dq = vec![0.0; be];
             dequantize(ty, &src, &mut dq).unwrap();
             let expect: f32 = dq.iter().zip(&x).map(|(a, b)| a * b).sum();
@@ -821,7 +854,9 @@ mod tests {
         for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K] {
             let (be, bb) = ty.block();
             let blocks = 3;
-            let mut src: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let mut src: Vec<u8> = (0..bb * blocks)
+                .map(|i| ((i * 37 + 11) % 251) as u8)
+                .collect();
             // A sane f16 scale (1.0) in every block, so the comparison is not NaN;
             // Q4_K also has a min, which must be finite too.
             for b in 0..blocks {
@@ -832,12 +867,17 @@ mod tests {
                     src[b * bb + 3] = 0x38;
                 }
             }
-            let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let x: Vec<f32> = (0..be * blocks)
+                .map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25)
+                .collect();
             let scalar: f32 = (0..blocks)
                 .map(|b| dot(ty, &src[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]))
                 .sum();
             let fast = dot_row(ty, &src, &x);
-            assert!((fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0), "{ty:?}: {fast} vs {scalar}");
+            assert!(
+                (fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0),
+                "{ty:?}: {fast} vs {scalar}"
+            );
         }
     }
 
@@ -849,19 +889,26 @@ mod tests {
         for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
             let (be, bb) = ty.block();
             let blocks = 4;
-            let mut src: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let mut src: Vec<u8> = (0..bb * blocks)
+                .map(|i| ((i * 37 + 11) % 251) as u8)
+                .collect();
             for b in 0..blocks {
                 src[b * bb] = 0x00; // d = 1.0
                 src[b * bb + 1] = 0x3C;
             }
-            let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+            let x: Vec<f32> = (0..be * blocks)
+                .map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25)
+                .collect();
             let scalar: f32 = (0..blocks)
                 .map(|b| dot(ty, &src[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]))
                 .sum();
             let fast = dot_row(ty, &src, &x);
             let rel = (fast - scalar).abs() / scalar.abs().max(1.0);
             println!("{ty:?}: max rel diff {rel:.3e} (avx2 {fast} vs scalar {scalar})");
-            assert!(rel <= 1e-4, "{ty:?}: {fast} vs {scalar} (rel diff {rel:.3e})");
+            assert!(
+                rel <= 1e-4,
+                "{ty:?}: {fast} vs {scalar} (rel diff {rel:.3e})"
+            );
         }
     }
 
@@ -899,7 +946,7 @@ mod tests {
         block[4] = 1; // scale 0
         block[5] = 2; // scale 1
         block[8] = 2; // min 0
-        // qs[0..32]: low nibble 3, high nibble 5
+                      // qs[0..32]: low nibble 3, high nibble 5
         for q in &mut block[16..48] {
             *q = 0x53;
         }
@@ -944,7 +991,10 @@ mod tests {
         let mut out = vec![0.0f32; 32];
         assert_eq!(
             dequantize(GgmlType::Q8_0, &[0u8; 10], &mut out),
-            Err(QuantError::BadLength { expected: 34, got: 10 })
+            Err(QuantError::BadLength {
+                expected: 34,
+                got: 10
+            })
         );
     }
 }

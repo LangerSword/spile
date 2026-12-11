@@ -14,7 +14,11 @@ pub enum Storage {
     Owned(Vec<u8>),
     /// A window of a mapped file: the OS pages it in on demand and can evict it,
     /// which is what makes a model bigger than RAM runnable.
-    Mapped { map: Arc<Mmap>, start: usize, len: usize },
+    Mapped {
+        map: Arc<Mmap>,
+        start: usize,
+        len: usize,
+    },
 }
 
 impl Storage {
@@ -30,7 +34,9 @@ impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Owned(v) => write!(f, "Owned({} bytes)", v.len()),
-            Self::Mapped { start, len, .. } => write!(f, "Mapped({start}..{}, {} bytes)", start + len, len),
+            Self::Mapped { start, len, .. } => {
+                write!(f, "Mapped({start}..{}, {} bytes)", start + len, len)
+            }
         }
     }
 }
@@ -55,17 +61,33 @@ impl Qt {
         if data.len() != row_bytes.checked_mul(rows)? {
             return None;
         }
-        Some(Self { ty, rows, cols, data: Storage::Owned(data) })
+        Some(Self {
+            ty,
+            rows,
+            cols,
+            data: Storage::Owned(data),
+        })
     }
 
     /// Build over a window of a mapped file: no copy, pages read on demand.
-    pub fn from_mapped(ty: GgmlType, rows: usize, cols: usize, map: Arc<Mmap>, start: usize) -> Option<Self> {
+    pub fn from_mapped(
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        map: Arc<Mmap>,
+        start: usize,
+    ) -> Option<Self> {
         let row_bytes = ty.n_bytes_for(cols)?;
         let len = row_bytes.checked_mul(rows)?;
         if start.checked_add(len)? > map.len() {
             return None;
         }
-        Some(Self { ty, rows, cols, data: Storage::Mapped { map, start, len } })
+        Some(Self {
+            ty,
+            rows,
+            cols,
+            data: Storage::Mapped { map, start, len },
+        })
     }
 
     pub fn ty(&self) -> GgmlType {
@@ -93,8 +115,12 @@ impl Qt {
         let data = self.data.as_slice();
         let row = &data[r * blocks * block_bytes..(r + 1) * blocks * block_bytes];
         for b in 0..blocks {
-            dequantize(self.ty, &row[b * block_bytes..(b + 1) * block_bytes], &mut out[b * block_elems..(b + 1) * block_elems])
-                .expect("row data validated at construction");
+            dequantize(
+                self.ty,
+                &row[b * block_bytes..(b + 1) * block_bytes],
+                &mut out[b * block_elems..(b + 1) * block_elems],
+            )
+            .expect("row data validated at construction");
         }
     }
 
@@ -109,15 +135,26 @@ impl Qt {
         /// Below this row count the thread hand-off costs more than it saves.
         const PAR_MIN_ROWS: usize = 1024;
         assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
-        assert!(start + out.len() <= self.rows, "matvec row window out of range");
+        assert!(
+            start + out.len() <= self.rows,
+            "matvec row window out of range"
+        );
         let (block_elems, block_bytes) = self.ty.block();
         let blocks_per_row = self.cols / block_elems;
         let row_bytes = blocks_per_row * block_bytes;
         let data = self.data.as_slice();
         let ty = self.ty;
-        let dot = |r: usize| dot_row(ty, &data[(start + r) * row_bytes..(start + r + 1) * row_bytes], x);
+        let dot = |r: usize| {
+            dot_row(
+                ty,
+                &data[(start + r) * row_bytes..(start + r + 1) * row_bytes],
+                x,
+            )
+        };
         if out.len() >= PAR_MIN_ROWS {
-            out.par_iter_mut().enumerate().for_each(|(r, o)| *o = dot(r));
+            out.par_iter_mut()
+                .enumerate()
+                .for_each(|(r, o)| *o = dot(r));
         } else {
             for (r, o) in out.iter_mut().enumerate() {
                 *o = dot(r);

@@ -11,7 +11,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let v = ((self.0 >> 33) as u32) as f32 / (u32::MAX >> 1) as f32; // [0, 2)
         v - 1.0
     }
@@ -28,7 +31,10 @@ struct Writer {
 
 impl Writer {
     fn new() -> Self {
-        Self { out: Vec::new(), tensors: Vec::new() }
+        Self {
+            out: Vec::new(),
+            tensors: Vec::new(),
+        }
     }
 
     fn str(&mut self, s: &str) {
@@ -85,7 +91,11 @@ impl Writer {
     }
 
     fn tensor_f32(&mut self, name: &str, dims: &[u64], values: &[f32]) {
-        assert_eq!(dims.iter().product::<u64>() as usize, values.len(), "{name}");
+        assert_eq!(
+            dims.iter().product::<u64>() as usize,
+            values.len(),
+            "{name}"
+        );
         let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
         self.tensors.push((name.to_string(), dims.to_vec(), bytes));
     }
@@ -140,19 +150,45 @@ fn build_fixture() -> Vec<u8> {
     };
     kv(&mut |w| w.kv_str("general.architecture", "llama"), &mut w);
     kv(&mut |w| w.kv_str("general.name", "moe-fixture"), &mut w);
-    kv(&mut |w| w.kv_u32("llama.block_count", LAYERS as u32), &mut w);
-    kv(&mut |w| w.kv_u32("llama.context_length", CTX as u32), &mut w);
-    kv(&mut |w| w.kv_u32("llama.embedding_length", HIDDEN as u32), &mut w);
-    kv(&mut |w| w.kv_u32("llama.feed_forward_length", FFN as u32), &mut w);
+    kv(
+        &mut |w| w.kv_u32("llama.block_count", LAYERS as u32),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_u32("llama.context_length", CTX as u32),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_u32("llama.embedding_length", HIDDEN as u32),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_u32("llama.feed_forward_length", FFN as u32),
+        &mut w,
+    );
     kv(&mut |w| w.kv_u32("llama.attention.head_count", 2), &mut w);
     kv(&mut |w| w.kv_u32("llama.rope.dimension_count", 8), &mut w);
-    kv(&mut |w| w.kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5), &mut w);
-    kv(&mut |w| w.kv_u32("llama.expert_count", EXPERTS as u32), &mut w);
+    kv(
+        &mut |w| w.kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_u32("llama.expert_count", EXPERTS as u32),
+        &mut w,
+    );
     kv(&mut |w| w.kv_u32("llama.expert_used_count", 2), &mut w);
-    kv(&mut |w| w.kv_u32("llama.expert_feed_forward_length", FFN_EXPERT as u32), &mut w);
+    kv(
+        &mut |w| w.kv_u32("llama.expert_feed_forward_length", FFN_EXPERT as u32),
+        &mut w,
+    );
 
     // Vocabulary: 3 specials, "▁", all 256 bytes, then single chars.
-    let mut pieces = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string(), "▁".to_string()];
+    let mut pieces = vec![
+        "<unk>".to_string(),
+        "<s>".to_string(),
+        "</s>".to_string(),
+        "▁".to_string(),
+    ];
     pieces.extend((0..=255u16).map(|b| format!("<0x{b:02X}>")));
     let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789 .,!".chars().collect();
     pieces.extend(alphabet.iter().map(|c| c.to_string()));
@@ -161,13 +197,25 @@ fn build_fixture() -> Vec<u8> {
     types.extend(std::iter::repeat_n(6, 256));
     types.extend(std::iter::repeat_n(1, alphabet.len()));
     let scores = vec![0.0f32; VOCAB];
-    kv(&mut |w| w.kv_arr_str("tokenizer.ggml.tokens", &pieces), &mut w);
-    kv(&mut |w| w.kv_arr_f32("tokenizer.ggml.scores", &scores), &mut w);
-    kv(&mut |w| w.kv_arr_i32("tokenizer.ggml.token_type", &types), &mut w);
+    kv(
+        &mut |w| w.kv_arr_str("tokenizer.ggml.tokens", &pieces),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_arr_f32("tokenizer.ggml.scores", &scores),
+        &mut w,
+    );
+    kv(
+        &mut |w| w.kv_arr_i32("tokenizer.ggml.token_type", &types),
+        &mut w,
+    );
     kv(&mut |w| w.kv_str("tokenizer.ggml.model", "llama"), &mut w);
     kv(&mut |w| w.kv_u32("tokenizer.ggml.bos_token_id", 1), &mut w);
     kv(&mut |w| w.kv_u32("tokenizer.ggml.eos_token_id", 2), &mut w);
-    kv(&mut |w| w.kv_u32("tokenizer.ggml.unknown_token_id", 0), &mut w);
+    kv(
+        &mut |w| w.kv_u32("tokenizer.ggml.unknown_token_id", 0),
+        &mut w,
+    );
 
     let mut rng = Lcg(0x5eed);
     let mut mat = |w: &mut Writer, name: &str, dims: &[u64]| {
@@ -186,12 +234,32 @@ fn build_fixture() -> Vec<u8> {
         mat(&mut w, &p("attn_q.weight"), &[HIDDEN as u64, HIDDEN as u64]);
         mat(&mut w, &p("attn_k.weight"), &[HIDDEN as u64, HIDDEN as u64]);
         mat(&mut w, &p("attn_v.weight"), &[HIDDEN as u64, HIDDEN as u64]);
-        mat(&mut w, &p("attn_output.weight"), &[HIDDEN as u64, HIDDEN as u64]);
+        mat(
+            &mut w,
+            &p("attn_output.weight"),
+            &[HIDDEN as u64, HIDDEN as u64],
+        );
         mat(&mut w, &p("ffn_norm.weight"), &[HIDDEN as u64]);
-        mat(&mut w, &p("ffn_gate_inp.weight"), &[HIDDEN as u64, EXPERTS as u64]);
-        mat(&mut w, &p("ffn_gate_exps.weight"), &[HIDDEN as u64, FFN_EXPERT as u64, EXPERTS as u64]);
-        mat(&mut w, &p("ffn_up_exps.weight"), &[HIDDEN as u64, FFN_EXPERT as u64, EXPERTS as u64]);
-        mat(&mut w, &p("ffn_down_exps.weight"), &[FFN_EXPERT as u64, HIDDEN as u64, EXPERTS as u64]);
+        mat(
+            &mut w,
+            &p("ffn_gate_inp.weight"),
+            &[HIDDEN as u64, EXPERTS as u64],
+        );
+        mat(
+            &mut w,
+            &p("ffn_gate_exps.weight"),
+            &[HIDDEN as u64, FFN_EXPERT as u64, EXPERTS as u64],
+        );
+        mat(
+            &mut w,
+            &p("ffn_up_exps.weight"),
+            &[HIDDEN as u64, FFN_EXPERT as u64, EXPERTS as u64],
+        );
+        mat(
+            &mut w,
+            &p("ffn_down_exps.weight"),
+            &[FFN_EXPERT as u64, HIDDEN as u64, EXPERTS as u64],
+        );
     }
     w.finish(n_kv)
 }
@@ -218,7 +286,10 @@ fn runs_a_synthetic_moe_model() {
 
     let file = GgufFile::open(&path).unwrap();
     let g: Gguf = file.parse().unwrap();
-    assert_eq!(g.get("llama.expert_count").and_then(|v| v.as_u32()), Some(EXPERTS as u32));
+    assert_eq!(
+        g.get("llama.expert_count").and_then(|v| v.as_u32()),
+        Some(EXPERTS as u32)
+    );
 
     let model = Model::load(&g).unwrap();
     assert_eq!(model.cfg.n_experts, EXPERTS);

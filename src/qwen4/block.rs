@@ -160,7 +160,11 @@ pub fn forward_with_stages(
     let cfg = &model.cfg;
     assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
     assert!(pos < cfg.ctx, "position past the context");
-    assert_eq!(st.layers.len(), model.layers.len(), "the state belongs to another model");
+    assert_eq!(
+        st.layers.len(),
+        model.layers.len(),
+        "the state belongs to another model"
+    );
 
     // The PLE token window: the last `ple_ngram` tokens, oldest first. Pushed
     // before the blocks run, so the window ends at the current token.
@@ -206,11 +210,17 @@ pub fn forward_with_stages(
         }
         let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
             (LayerState::Attention(cache), LayerKind::Attention) => {
-                let w = layer.full.as_ref().expect("an attention block has full-attention weights");
+                let w = layer
+                    .full
+                    .as_ref()
+                    .expect("an attention block has full-attention weights");
                 attention::forward(cfg, w, &x, pos, cache)
             }
             (LayerState::Recurrent(state), LayerKind::Recurrent) => {
-                let w = layer.linear.as_ref().expect("a recurrent block has DeltaNet weights");
+                let w = layer
+                    .linear
+                    .as_ref()
+                    .expect("a recurrent block has DeltaNet weights");
                 deltanet::forward(cfg, w, &x, state)
             }
             _ => unreachable!("the layer state and the layer kind disagree"),
@@ -256,8 +266,8 @@ pub fn forward_with_stages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qwen4::{FullAttn, Hc, LinearAttn, Moe, Ple, Qwen4Config, Qwen4Layer};
     use crate::quant::GgmlType;
+    use crate::qwen4::{FullAttn, Hc, LinearAttn, Moe, Ple, Qwen4Config, Qwen4Layer};
     use crate::tensor::Qt;
 
     /// A tiny but complete shape: hidden 4, 2 hyper-connection streams of
@@ -298,6 +308,7 @@ mod tests {
             ple_ngram: 2,
             ple_heads_per_ngram: 1,
             ple_conv: 2,
+            ple_eos: 0,
             ple_embd: 2,
             ctx: 8,
             vocab: 4,
@@ -373,7 +384,9 @@ mod tests {
         Hc {
             norm: vec![0.5; dim],
             up: band(dim, lowrank, 0.2, 0.01),
-            down_inject: qt(lowrank + cfg.hc_count, dim, |r, c| 0.05 * ((r * 3 + c) % 5) as f32 - 0.1),
+            down_inject: qt(lowrank + cfg.hc_count, dim, |r, c| {
+                0.05 * ((r * 3 + c) % 5) as f32 - 0.1
+            }),
         }
     }
 
@@ -385,7 +398,13 @@ mod tests {
             token_embd: qt(5, 2, |r, c| 0.1 * (r + c) as f32 - 0.3),
             key: band(hc_dim, 2, 0.2, 0.02),
             value: band(cfg.hidden, 2, 0.2, 0.02),
-            conv1d: qt(hc_dim, cfg.ple_conv, |_, c| if c + 1 == cfg.ple_conv { 0.3 } else { 0.05 }),
+            conv1d: qt(hc_dim, cfg.ple_conv, |_, c| {
+                if c + 1 == cfg.ple_conv {
+                    0.3
+                } else {
+                    0.05
+                }
+            }),
             norm_conv: vec![0.5; hc_dim],
             norm_key: vec![0.5; hc_dim],
             norm_query: vec![0.5; hc_dim],
@@ -469,7 +488,11 @@ mod tests {
         forward(&model, 2, 0, &mut st);
         // DeltaNet has no position input: any change to its state comes from
         // the token having been run.
-        assert_ne!(recurring(&st, 0), before, "the DeltaNet state must carry the token");
+        assert_ne!(
+            recurring(&st, 0),
+            before,
+            "the DeltaNet state must carry the token"
+        );
         assert_eq!(attn_len(&st, 1), 1);
         forward(&model, 3, 1, &mut st);
         assert_eq!(attn_len(&st, 1), 2);
@@ -493,7 +516,10 @@ mod tests {
                     seen = logits;
                 }
             }
-            assert_eq!(seen, at_end, "a different continuation changed the prefix logits");
+            assert_eq!(
+                seen, at_end,
+                "a different continuation changed the prefix logits"
+            );
         }
     }
 
@@ -526,16 +552,21 @@ mod tests {
         want.push((Stage::ResultOutput, 0));
 
         let got: Vec<(Stage, usize)> = seen.iter().map(|&(s, p, _)| (s, p)).collect();
-        assert_eq!(got, want, "the stage sequence does not follow the block flow");
+        assert_eq!(
+            got, want,
+            "the stage sequence does not follow the block flow"
+        );
 
         // The stream stages carry hc_count copies of the hidden width; the
         // sublayer stages (mix and output) carry one hidden vector.
         let hc_dim = model.cfg.hc_count * model.cfg.hidden;
         for &(stage, _, len) in &seen {
             let want_len = match stage {
-                Stage::AttnMix | Stage::AttnOut | Stage::FfnMix | Stage::FfnOut | Stage::ResultNorm => {
-                    model.cfg.hidden
-                }
+                Stage::AttnMix
+                | Stage::AttnOut
+                | Stage::FfnMix
+                | Stage::FfnOut
+                | Stage::ResultNorm => model.cfg.hidden,
                 Stage::ResultOutput => model.cfg.vocab,
                 _ => hc_dim,
             };

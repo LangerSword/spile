@@ -97,7 +97,9 @@ fn main() -> ExitCode {
                     "-p" => prompt_text = Some(it.next().cloned().unwrap_or_default()),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()).unwrap_or(512),
-                    "--expert-cache-mb" => cache_mb = it.next().and_then(|s| s.parse().ok()).unwrap_or(1024),
+                    "--expert-cache-mb" => {
+                        cache_mb = it.next().and_then(|s| s.parse().ok()).unwrap_or(1024)
+                    }
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
                     other => {
                         eprintln!("unknown flag {other}\n{USAGE}");
@@ -136,9 +138,15 @@ fn main() -> ExitCode {
                     "-p" => prompt_text = it.next().cloned(),
                     "-n" => n_new = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--ctx" => ctx = it.next().and_then(|s| s.parse().ok()),
-                    "--temp" => sampler.temp = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0),
-                    "--top-k" => sampler.top_k = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-                    "--top-p" => sampler.top_p = it.next().and_then(|s| s.parse().ok()).unwrap_or(1.0),
+                    "--temp" => {
+                        sampler.temp = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+                    }
+                    "--top-k" => {
+                        sampler.top_k = it.next().and_then(|s| s.parse().ok()).unwrap_or(0)
+                    }
+                    "--top-p" => {
+                        sampler.top_p = it.next().and_then(|s| s.parse().ok()).unwrap_or(1.0)
+                    }
                     "--seed" => seed = it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
                     "--mmap" => use_mmap = true,
                     other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
@@ -156,7 +164,18 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             }
-            match forward(&path, prompt_text.as_deref(), &tokens, &GenOptions { n_new, ctx, use_mmap, sampler, seed }) {
+            match forward(
+                &path,
+                prompt_text.as_deref(),
+                &tokens,
+                &GenOptions {
+                    n_new,
+                    ctx,
+                    use_mmap,
+                    sampler,
+                    seed,
+                },
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -180,7 +199,9 @@ fn dump_tensor(path: &Path, name: &str) -> Result<(), Box<dyn std::error::Error>
     use std::io::Write;
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
-    let data = g.tensor_data(name).ok_or(format!("no tensor named {name}"))?;
+    let data = g
+        .tensor_data(name)
+        .ok_or(format!("no tensor named {name}"))?;
     std::io::stdout().write_all(data)?;
     Ok(())
 }
@@ -190,7 +211,11 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     let src = std::fs::read(path)?;
     let (be, bb) = ty.block();
     if src.len() % bb != 0 {
-        return Err(format!("{} bytes is not a whole number of {bb}-byte blocks", src.len()).into());
+        return Err(format!(
+            "{} bytes is not a whole number of {bb}-byte blocks",
+            src.len()
+        )
+        .into());
     }
     let n = src.len() / bb * be;
     let mut out = vec![0.0f32; n];
@@ -215,7 +240,12 @@ fn load_qwen4(
     let model = spile::qwen4::Qwen4Model::load(&g, Some(file.mapping()))?;
     let total = g.tensor_count();
     let unbound = &model.unbound;
-    println!("qwen4    {} layers, {} tensors bound, {} unbound", model.cfg.n_layers, total - unbound.len(), unbound.len());
+    println!(
+        "qwen4    {} layers, {} tensors bound, {} unbound",
+        model.cfg.n_layers,
+        total - unbound.len(),
+        unbound.len()
+    );
     if !unbound.is_empty() {
         for name in unbound.iter().take(20) {
             println!("  unbound: {name}");
@@ -223,8 +253,20 @@ fn load_qwen4(
     }
     let l0 = &model.layers[0];
     match (&l0.linear, &l0.full) {
-        (Some(s), _) => println!("blk0     linear qkv_gate {:?}x{:?} out {:?}x{:?}", s.qkv_gate.rows(), s.qkv_gate.cols(), s.out.rows(), s.out.cols()),
-        (_, Some(a)) => println!("blk0     attention q {:?}x{:?} v {:?}x{:?}", a.q.rows(), a.q.cols(), a.v.rows(), a.v.cols()),
+        (Some(s), _) => println!(
+            "blk0     linear qkv_gate {:?}x{:?} out {:?}x{:?}",
+            s.qkv_gate.rows(),
+            s.qkv_gate.cols(),
+            s.out.rows(),
+            s.out.cols()
+        ),
+        (_, Some(a)) => println!(
+            "blk0     attention q {:?}x{:?} v {:?}x{:?}",
+            a.q.rows(),
+            a.q.cols(),
+            a.v.rows(),
+            a.v.cols()
+        ),
         _ => println!("blk0     neither linear nor attention"),
     }
     if prompt_text.is_none() && prompt_ids.is_empty() {
@@ -253,22 +295,45 @@ fn load_qwen4(
         }
     };
 
-    let mut st = spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
+    let mut st =
+        spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
     for &t in &tokens {
-        next = spile::model::argmax(&run_forward(&model, t, pos, &mut st, dump_stages, &mut stage_sink)) as u32;
+        next = spile::model::argmax(&run_forward(
+            &model,
+            t,
+            pos,
+            &mut st,
+            dump_stages,
+            &mut stage_sink,
+        )) as u32;
         pos += 1;
     }
     let mut ids: Vec<u32> = tokens.clone();
     print!("{}", tok.decode(&tokens, false));
+    let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
     for _ in 0..n_new {
         ids.push(next);
         use std::io::Write;
-        std::io::stdout().write_all(&tok.decode_bytes(&[next], false)).ok();
+        std::io::stdout()
+            .write_all(&tok.decode_bytes(&[next], false))
+            .ok();
         std::io::stdout().flush().ok();
         let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
+        if debug_margin {
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            eprintln!(
+                "step {pos} best {} ({:.6}) second {} ({:.6}) margin {:.6}",
+                order[0],
+                logits[order[0]],
+                order[1],
+                logits[order[1]],
+                logits[order[0]] - logits[order[1]]
+            );
+        }
         pos += 1;
         next = spile::model::argmax(&logits) as u32;
     }
@@ -313,7 +378,13 @@ fn forward(
     prompt_ids: &[u32],
     opts: &GenOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let GenOptions { n_new, ctx, use_mmap, sampler, seed } = *opts;
+    let GenOptions {
+        n_new,
+        ctx,
+        use_mmap,
+        sampler,
+        seed,
+    } = *opts;
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let model = if use_mmap {
@@ -369,7 +440,10 @@ fn forward(
             order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
             eprintln!(
                 "step {pos} best {} ({:.6}) second {} ({:.6}) margin {:.6}",
-                order[0], logits[order[0]], order[1], logits[order[1]],
+                order[0],
+                logits[order[0]],
+                order[1],
+                logits[order[1]],
                 logits[order[0]] - logits[order[1]]
             );
         }
@@ -379,8 +453,14 @@ fn forward(
     println!();
     if profiling {
         if let Some(p) = spile::model::profile_take() {
-            let total = p.embed + p.attn_proj + p.attn_core + p.attn_out + p.ffn_norm
-                + p.ffn_router + p.ffn_experts + p.head;
+            let total = p.embed
+                + p.attn_proj
+                + p.attn_core
+                + p.attn_out
+                + p.ffn_norm
+                + p.ffn_router
+                + p.ffn_experts
+                + p.head;
             eprintln!("profile over {pos} forwards ({total:.0} ms):");
             for (name, v) in [
                 ("embed", p.embed),
@@ -400,7 +480,11 @@ fn forward(
     Ok(())
 }
 
-fn inspect(path: &Path, show_tensors: bool, show_metadata: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn inspect(
+    path: &Path,
+    show_tensors: bool,
+    show_metadata: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     println!("file     {}", path.display());
@@ -438,7 +522,10 @@ fn inspect(path: &Path, show_tensors: bool, show_metadata: bool) -> Result<(), B
     }
     if show_tensors {
         println!();
-        println!("{:<48} {:>20} {:>7} {:>12}", "tensor", "shape", "type", "MiB");
+        println!(
+            "{:<48} {:>20} {:>7} {:>12}",
+            "tensor", "shape", "type", "MiB"
+        );
         for t in g.tensors() {
             // dims[0] is innermost; print the conventional outermost-first shape.
             let shape: Vec<String> = t.dims.iter().rev().map(|d| d.to_string()).collect();

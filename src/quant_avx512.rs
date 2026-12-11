@@ -120,19 +120,26 @@ mod tests {
     /// vector that cycles so every lane gets a different weight.
     fn sample(ty: GgmlType, blocks: usize) -> (Vec<u8>, Vec<f32>) {
         let (be, bb) = ty.block();
-        let mut row: Vec<u8> = (0..bb * blocks).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let mut row: Vec<u8> = (0..bb * blocks)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
         for b in 0..blocks {
             let scale = f16::from_f32(0.5 + b as f32);
             row[b * bb..b * bb + 2].copy_from_slice(&scale.to_bits().to_le_bytes());
         }
-        let x: Vec<f32> = (0..be * blocks).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25).collect();
+        let x: Vec<f32> = (0..be * blocks)
+            .map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.25)
+            .collect();
         (row, x)
     }
 
     /// 1e-4 relative tolerance, with an absolute floor for values near zero.
     fn assert_close(got: f32, expect: f32, what: &str) {
         let tol = 1e-4 * expect.abs().max(1.0);
-        assert!((got - expect).abs() <= tol, "{what}: got {got}, expected {expect}");
+        assert!(
+            (got - expect).abs() <= tol,
+            "{what}: got {got}, expected {expect}"
+        );
     }
 
     fn check_type(ty: GgmlType) {
@@ -160,9 +167,13 @@ mod tests {
                     !avx512_available(),
                     "{ty:?} was rejected even though avx512f is available"
                 );
-                let fallback = dot_row_avx512(ty, &row, &x)
-                    .unwrap_or_else(|| dot_row_scalar(ty, &row, &x));
-                assert_eq!(fallback.to_bits(), scalar_total.to_bits(), "{ty:?} scalar fallback");
+                let fallback =
+                    dot_row_avx512(ty, &row, &x).unwrap_or_else(|| dot_row_scalar(ty, &row, &x));
+                assert_eq!(
+                    fallback.to_bits(),
+                    scalar_total.to_bits(),
+                    "{ty:?} scalar fallback"
+                );
             }
         }
     }
@@ -181,7 +192,10 @@ mod tests {
     fn unsupported_types_return_none() {
         let (row, x) = sample(GgmlType::Q8_0, 1);
         assert_eq!(dot_row_avx512(GgmlType::F32, &row[..4], &x[..1]), None);
-        assert_eq!(dot_row_avx512(GgmlType::Q4_K, &[0u8; 144], &[0.0; 256]), None);
+        assert_eq!(
+            dot_row_avx512(GgmlType::Q4_K, &[0u8; 144], &[0.0; 256]),
+            None
+        );
     }
 
     #[test]

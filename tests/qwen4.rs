@@ -114,7 +114,9 @@ fn fixture() -> Vec<u8> {
     w.u32("qwen4exp.ssm.time_step_rank", 32);
     w.u32("qwen4exp.ssm.inner_size", 4096);
     // Every fourth block (3, 7, ... 39) and the MTP block are full attention.
-    let recurrent: Vec<bool> = (0..N_LAYERS).map(|i| !(i % 4 == 3 || i == N_LAYERS - 1)).collect();
+    let recurrent: Vec<bool> = (0..N_LAYERS)
+        .map(|i| !(i % 4 == 3 || i == N_LAYERS - 1))
+        .collect();
     w.arr_bool("qwen4exp.attention.recurrent_layers", &recurrent);
     w.u32("qwen4exp.full_attention_interval", 4);
     w.u32("qwen4exp.hyper_connection.count", 4);
@@ -130,8 +132,14 @@ fn fixture() -> Vec<u8> {
     w.u32("qwen4exp.ple.conv_kernel", 4);
     w.u32("qwen4exp.embedding_length_per_layer_input", 128);
     w.arr_u32("qwen4exp.ple.head_offsets", &[0, 10000019, 20000038]);
-    w.arr_u32("qwen4exp.ple.head_vocab_sizes", &[10000019, 10000019, 10000019]);
-    w.arr_u64("qwen4exp.ple.layer_multipliers", &[23703573157769, 20109073645365, 8052911324071]);
+    w.arr_u32(
+        "qwen4exp.ple.head_vocab_sizes",
+        &[10000019, 10000019, 10000019],
+    );
+    w.arr_u64(
+        "qwen4exp.ple.layer_multipliers",
+        &[23703573157769, 20109073645365, 8052911324071],
+    );
     let pieces: Vec<&str> = vec!["<unk>", "<s>", "</s>", "a", "b", "c", "d", "e"];
     w.key("tokenizer.ggml.tokens");
     let mut arr = 9u32.to_le_bytes().to_vec();
@@ -185,7 +193,10 @@ fn parses_every_qwen4exp_key() {
     assert_eq!(c.ple_embd, 128);
     assert_eq!(c.ple_head_offsets, vec![0, 10000019, 20000038]);
     assert_eq!(c.ple_head_vocab_sizes, vec![10000019, 10000019, 10000019]);
-    assert_eq!(c.ple_layer_multipliers, vec![23703573157769, 20109073645365, 8052911324071]);
+    assert_eq!(
+        c.ple_layer_multipliers,
+        vec![23703573157769, 20109073645365, 8052911324071]
+    );
     assert_eq!(c.ctx, 1_048_576);
     assert_eq!(c.vocab, 8);
 }

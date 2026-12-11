@@ -68,10 +68,18 @@ fn n_bytes_for_counts_whole_blocks_only() {
     for ty in ALL_TYPES {
         let (elements, bytes) = ty.block();
         assert_eq!(ty.n_bytes_for(elements), Some(bytes), "{ty:?}: 1 block");
-        assert_eq!(ty.n_bytes_for(3 * elements), Some(3 * bytes), "{ty:?}: 3 blocks");
+        assert_eq!(
+            ty.n_bytes_for(3 * elements),
+            Some(3 * bytes),
+            "{ty:?}: 3 blocks"
+        );
         if elements > 1 {
             assert_eq!(ty.n_bytes_for(elements - 1), None, "{ty:?}: partial block");
-            assert_eq!(ty.n_bytes_for(elements + 1), None, "{ty:?}: one past a block");
+            assert_eq!(
+                ty.n_bytes_for(elements + 1),
+                None,
+                "{ty:?}: one past a block"
+            );
         }
     }
     // Independent anchors for the multi-element layouts.
@@ -226,7 +234,10 @@ fn rejects_bad_lengths() {
     let mut out = [0.0f32; 32];
     assert_eq!(
         dequantize(GgmlType::Q8_0, &[0u8; 33], &mut out),
-        Err(QuantError::BadLength { expected: 34, got: 33 })
+        Err(QuantError::BadLength {
+            expected: 34,
+            got: 33
+        })
     );
 
     // A destination that is not a whole block: Q4_0 blocks are 32 elements.
@@ -247,7 +258,10 @@ fn rejects_bad_lengths() {
     let mut out = [0.0f32; 64];
     assert_eq!(
         dequantize(GgmlType::Q8_0, &[0u8; 34], &mut out),
-        Err(QuantError::BadLength { expected: 68, got: 34 })
+        Err(QuantError::BadLength {
+            expected: 68,
+            got: 34
+        })
     );
 
     // Matching lengths still dequantize.

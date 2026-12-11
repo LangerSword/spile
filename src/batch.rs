@@ -27,7 +27,10 @@ pub fn matvec_multi(qt: &Qt, xs: &[&[f32]], outs: &mut [&mut [f32]]) {
     }
     let ty = qt.ty();
     let (block_elems, block_bytes) = ty.block();
-    debug_assert!(block_elems <= MAX_BLOCK_ELEMS, "scratch buffer too small for {ty:?}");
+    debug_assert!(
+        block_elems <= MAX_BLOCK_ELEMS,
+        "scratch buffer too small for {ty:?}"
+    );
     let row_bytes = qt.cols() / block_elems * block_bytes;
     let data = qt.data();
     let mut scratch = [0.0f32; MAX_BLOCK_ELEMS];
@@ -62,15 +65,15 @@ mod tests {
                 .flat_map(|i| (((i * 7 % 19) as f32 - 9.0) * 0.25).to_le_bytes())
                 .collect(),
             _ => {
-                let mut data: Vec<u8> =
-                    (0..nblocks * bb).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+                let mut data: Vec<u8> = (0..nblocks * bb)
+                    .map(|i| ((i * 37 + 11) % 251) as u8)
+                    .collect();
                 for b in 0..nblocks {
                     let d = f16::from_f32(0.25 + (b % 7) as f32 * 0.125);
                     data[b * bb..b * bb + 2].copy_from_slice(&d.to_bits().to_le_bytes());
                     if ty == GgmlType::Q4_K {
                         let dmin = f16::from_f32(0.5 + (b % 3) as f32 * 0.25);
-                        data[b * bb + 2..b * bb + 4]
-                            .copy_from_slice(&dmin.to_bits().to_le_bytes());
+                        data[b * bb + 2..b * bb + 4].copy_from_slice(&dmin.to_bits().to_le_bytes());
                     }
                 }
                 data
@@ -209,7 +212,11 @@ mod tests {
                     let want: f32 = (0..blocks)
                         .map(|b| dot(ty, &row[b * bb..(b + 1) * bb], &x[b * be..(b + 1) * be]))
                         .sum();
-                    assert_eq!(want.to_bits(), got[t][r].to_bits(), "{ty:?} token {t} row {r}");
+                    assert_eq!(
+                        want.to_bits(),
+                        got[t][r].to_bits(),
+                        "{ty:?} token {t} row {r}"
+                    );
                 }
             }
         }
@@ -227,7 +234,10 @@ mod tests {
             let toks = hostile_tokens(3, be * 2);
             let (entries, exact) = compare(&qt, &toks);
             if may_reassociate(ty) {
-                assert!(exact < entries.len(), "{ty:?}: expected some reassociated entries");
+                assert!(
+                    exact < entries.len(),
+                    "{ty:?}: expected some reassociated entries"
+                );
             } else {
                 assert_eq!(exact, entries.len(), "{ty:?}: expected bit-exact results");
             }

@@ -125,9 +125,21 @@ fn build(alignment: Option<u32>) -> Vec<u8> {
     }
 
     let tensors = vec![
-        TensorSpec { name: "a", dims: vec![4], ty: 0, offset: 0, data: a_data },
+        TensorSpec {
+            name: "a",
+            dims: vec![4],
+            ty: 0,
+            offset: 0,
+            data: a_data,
+        },
         // deliberately not offset-aligned: proves the offset field is honored
-        TensorSpec { name: "b", dims: vec![32, 2], ty: 8, offset: 16, data: b_data },
+        TensorSpec {
+            name: "b",
+            dims: vec![32, 2],
+            ty: 8,
+            offset: 16,
+            data: b_data,
+        },
     ];
 
     let mut out = Vec::new();
@@ -194,7 +206,10 @@ fn parses_header_counts_and_version() {
 fn parses_every_metadata_value_type() {
     let buf = build(None);
     let g = Gguf::parse(&buf).unwrap();
-    assert_eq!(g.get("general.architecture"), Some(&Value::Str("llama".into())));
+    assert_eq!(
+        g.get("general.architecture"),
+        Some(&Value::Str("llama".into()))
+    );
     assert_eq!(g.get("llama.block_count"), Some(&Value::U32(2)));
     assert_eq!(g.get("llama.context_length"), Some(&Value::U64(4096)));
     assert_eq!(g.get("llama.rope.freq_base"), Some(&Value::F32(10_000.0)));
@@ -209,11 +224,19 @@ fn parses_every_metadata_value_type() {
     );
     assert_eq!(
         g.get("tokenizer.ggml.scores"),
-        Some(&Value::Array(vec![Value::F32(0.0), Value::F32(-1.5), Value::F32(2.0)]))
+        Some(&Value::Array(vec![
+            Value::F32(0.0),
+            Value::F32(-1.5),
+            Value::F32(2.0)
+        ]))
     );
     assert_eq!(
         g.get("fixture.i32.array"),
-        Some(&Value::Array(vec![Value::I32(1), Value::I32(-2), Value::I32(3)]))
+        Some(&Value::Array(vec![
+            Value::I32(1),
+            Value::I32(-2),
+            Value::I32(3)
+        ]))
     );
     assert_eq!(g.get("does.not.exist"), None);
 }
@@ -288,7 +311,11 @@ fn inspect_cli_prints_the_header() {
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("version  3"), "{text}");
     assert!(text.contains("arch     llama"), "{text}");

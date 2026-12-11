@@ -71,14 +71,21 @@ pub struct Sampler {
 
 impl Default for Sampler {
     fn default() -> Self {
-        Self { temp: 0.0, top_k: 0, top_p: 1.0 }
+        Self {
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+        }
     }
 }
 
 /// Pick a token from `logits` (values are left untouched).
 pub fn sample(logits: &[f32], s: &Sampler, rng: &mut Rng) -> usize {
     if s.temp <= 0.0 {
-        return logits.iter().enumerate().fold(0, |best, (i, &v)| if v > logits[best] { i } else { best });
+        return logits
+            .iter()
+            .enumerate()
+            .fold(0, |best, (i, &v)| if v > logits[best] { i } else { best });
     }
     let mut scaled: Vec<f32> = logits.iter().map(|v| v / s.temp).collect();
     if s.top_k > 0 && s.top_k < scaled.len() {
@@ -203,7 +210,11 @@ mod tests {
     #[test]
     fn rope_rotates_adjacent_pairs_by_position() {
         let mut x = [1.0, 0.0, 1.0, 0.0];
-        Rope { theta: 10_000.0, n_rot: 4 }.apply(&mut x, 1, 4, 1);
+        Rope {
+            theta: 10_000.0,
+            n_rot: 4,
+        }
+        .apply(&mut x, 1, 4, 1);
         close(x[0], 1.0f32.cos());
         close(x[1], 1.0f32.sin());
         // second pair: angle = pos * theta^(-2/4) = 0.01
@@ -215,7 +226,11 @@ mod tests {
     fn rope_at_position_zero_is_identity() {
         let mut x = [0.7, -0.3, 0.2, 0.9];
         let orig = x;
-        Rope { theta: 10_000.0, n_rot: 4 }.apply(&mut x, 1, 4, 0);
+        Rope {
+            theta: 10_000.0,
+            n_rot: 4,
+        }
+        .apply(&mut x, 1, 4, 0);
         for i in 0..4 {
             close(x[i], orig[i]);
         }
@@ -224,7 +239,11 @@ mod tests {
     #[test]
     fn rope_leaves_unrotated_tail_alone() {
         let mut x = [1.0, 0.0, 5.0, 6.0];
-        Rope { theta: 10_000.0, n_rot: 2 }.apply(&mut x, 1, 4, 1);
+        Rope {
+            theta: 10_000.0,
+            n_rot: 2,
+        }
+        .apply(&mut x, 1, 4, 1);
         assert_eq!(x[2], 5.0);
         assert_eq!(x[3], 6.0);
     }
@@ -242,7 +261,11 @@ mod tests {
     fn top_k_one_is_argmax_even_with_temperature() {
         let logits = [0.1, 0.9, 0.3];
         let mut rng = Rng::new(7);
-        let s = Sampler { temp: 1.0, top_k: 1, top_p: 1.0 };
+        let s = Sampler {
+            temp: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+        };
         for _ in 0..10 {
             assert_eq!(sample(&logits, &s, &mut rng), 1);
         }
@@ -251,10 +274,16 @@ mod tests {
     #[test]
     fn sampling_is_deterministic_for_a_seed() {
         let logits = [0.2, 0.5, 0.25, 0.05];
-        let s = Sampler { temp: 0.8, top_k: 0, top_p: 1.0 };
+        let s = Sampler {
+            temp: 0.8,
+            top_k: 0,
+            top_p: 1.0,
+        };
         let run = |seed| {
             let mut rng = Rng::new(seed);
-            (0..20).map(|_| sample(&logits, &s, &mut rng)).collect::<Vec<_>>()
+            (0..20)
+                .map(|_| sample(&logits, &s, &mut rng))
+                .collect::<Vec<_>>()
         };
         assert_eq!(run(42), run(42));
         assert_ne!(run(42), run(43));
@@ -264,7 +293,11 @@ mod tests {
     fn top_p_keeps_only_the_likely_mass() {
         // 0.9 dominates: with top_p 0.5 only it can be drawn.
         let logits = [10.0, 0.0, 0.0];
-        let s = Sampler { temp: 1.0, top_k: 0, top_p: 0.5 };
+        let s = Sampler {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 0.5,
+        };
         let mut rng = Rng::new(3);
         for _ in 0..20 {
             assert_eq!(sample(&logits, &s, &mut rng), 0);

@@ -49,7 +49,10 @@ fn mini() -> Tokenizer {
 /// GPT-2's bytes_to_unicode, written independently of the implementation:
 /// printable Latin-1 maps to itself, every other byte to U+0100 + n.
 fn gpt2_bytes() -> Vec<char> {
-    let mut bs: Vec<u32> = (0x21..=0x7E).chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
+    let mut bs: Vec<u32> = (0x21..=0x7E)
+        .chain(0xA1..=0xAC)
+        .chain(0xAE..=0xFF)
+        .collect();
     let mut cs: Vec<u32> = bs.clone();
     let mut n = 0;
     for b in 0..256u32 {

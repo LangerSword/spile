@@ -76,18 +76,32 @@ impl ExpertCache {
             self.used -= old.bytes.len();
         }
         while self.used + bytes.len() > self.budget {
-            let Some((_, victim)) = self.lru.pop_first() else { break };
-            let removed = self.entries.remove(&victim).expect("lru index mirrors entries");
+            let Some((_, victim)) = self.lru.pop_first() else {
+                break;
+            };
+            let removed = self
+                .entries
+                .remove(&victim)
+                .expect("lru index mirrors entries");
             self.used -= removed.bytes.len();
             self.stats.evictions += 1;
         }
         self.used += bytes.len();
         self.lru.insert(stamp, key);
-        self.entries.insert(key, Entry { bytes, last_used: stamp });
+        self.entries.insert(
+            key,
+            Entry {
+                bytes,
+                last_used: stamp,
+            },
+        );
     }
 
     pub fn stats(&self) -> CacheStats {
-        CacheStats { bytes_used: self.used, ..self.stats }
+        CacheStats {
+            bytes_used: self.used,
+            ..self.stats
+        }
     }
 }
 
@@ -154,7 +168,15 @@ mod tests {
     #[test]
     fn stats_count_hits_misses_evictions_and_bytes() {
         let mut cache = ExpertCache::new(8);
-        assert_eq!(cache.stats(), CacheStats { hits: 0, misses: 0, evictions: 0, bytes_used: 0 });
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                bytes_used: 0
+            }
+        );
         cache.insert(0, 0, vec![0; 4]);
         cache.insert(0, 1, vec![1; 4]);
         assert_eq!(cache.stats().bytes_used, 8);

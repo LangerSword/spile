@@ -96,11 +96,20 @@ fn bench(ty: GgmlType, rows: usize, cols: usize) -> (f64, f64) {
 
 fn main() {
     println!("spile matvec micro-benchmark ({WARMUPS} warmups, {REPS} reps, median)");
-    println!("{:>6} {:>12} {:>12} {:>10}", "type", "shape", "median ms", "GFLOP/s");
+    println!(
+        "{:>6} {:>12} {:>12} {:>10}",
+        "type", "shape", "median ms", "GFLOP/s"
+    );
     for &(rows, cols) in &SHAPES {
         for &ty in &TYPES {
             let (ms, gflops) = bench(ty, rows, cols);
-            println!("{:>6} {:>12} {:>12.3} {:>10.2}", ty.name(), format!("{rows}x{cols}"), ms, gflops);
+            println!(
+                "{:>6} {:>12} {:>12.3} {:>10.2}",
+                ty.name(),
+                format!("{rows}x{cols}"),
+                ms,
+                gflops
+            );
         }
     }
 }

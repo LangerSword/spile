@@ -10,12 +10,17 @@ touches, not the whole model.
 ## What works today
 
 - GGUF v2/v3 reader: metadata (all value types), tensor table, alignment, mmap
-- Quant types: F32, F16, BF16, Q4_0, Q8_0, Q4_K
+- Quant types: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL,
+  IQ4_XS
 - llama-family forward pass, dense and MoE: RMSNorm, RoPE, GQA attention
   with a KV cache, SwiGLU MLP
 - MoE blocks: softmax router, top-k with llama.cpp renormalization, stacked
   3D expert tensors, optional shared expert
-- SPM tokenizer read from GGUF metadata
+- Qwen4 forward pass (`spile qwen4`): hyper-connection residual streams,
+  Gated DeltaNet linear attention on recurrent blocks, gated full attention,
+  hashed n-gram per-layer embeddings (PLE) with their dilated convolution, MoE
+  experts with a byte-budgeted expert cache
+- SPM and BPE tokenizers read from GGUF metadata
 - mmap-backed tensors: run from a mapping instead of RAM
 - AVX2 dot kernels (runtime-detected, scalar fallback), rayon row parallelism
 
@@ -28,6 +33,13 @@ Every numeric path is checked against llama.cpp on a real model
 - tokenizer: identical ids for all test prompts
 - MoE: byte-identical on a synthetic 2-layer 4-expert GGUF, including
   byte-token output
+
+On the real Qwen4 checkpoint greedy output tracks llama.cpp token for token
+for a run, then flips where the top-2 margin is tight: llama.cpp dots against
+8-bit quantized activations (its kernels' `vec_dot_type`), while spile
+dequantizes the weights and multiplies exact f32, so the two engines cannot be
+bit-identical. Per-stage activation dumps against `llama-eval-callback` agree
+to that noise floor.
 
 ## Speed
 
@@ -72,6 +84,7 @@ GPU kernels.
 
 ## Status
 
-Early. The forward pass is correct for llama-family dense and MoE models;
-Qwen4-specific layers (linear attention, n-gram embedding) are not
-implemented yet.
+Early, but the Qwen4 forward pass runs a real 35B-A3B checkpoint end to end
+and produces coherent text that tracks llama.cpp. Exact byte parity with
+llama.cpp is not reachable while spile keeps exact-f32 activations (see
+Parity); performance and further quant kernels are the open work.

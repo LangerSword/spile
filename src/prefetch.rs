@@ -78,7 +78,11 @@ impl Prefetcher {
     /// The factor is clamped to `0.0..=1.0` (a NaN factor forgets everything)
     /// so scores can never be poisoned into NaN or infinity.
     pub fn decay(&mut self, factor: f32) {
-        let factor = if factor.is_nan() { 0.0 } else { factor.clamp(0.0, 1.0) };
+        let factor = if factor.is_nan() {
+            0.0
+        } else {
+            factor.clamp(0.0, 1.0)
+        };
         for s in &mut self.scores {
             *s *= factor;
         }

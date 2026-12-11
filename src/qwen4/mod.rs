@@ -79,6 +79,9 @@ pub struct Qwen4Config {
     pub ple_heads_per_ngram: usize,
     pub ple_conv: usize,
     pub ple_embd: usize,
+    /// The token id the n-gram hash substitutes for a missing or cut-off
+    /// predecessor (the reference's EOS stand-in).
+    pub ple_eos: u32,
     /// Per-head hash-table offsets and slice sizes (from the checkpoint).
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -126,6 +129,7 @@ impl Qwen4Config {
                 "ple.ngram_size" => "qwen4exp.ple.ngram_size",
                 "ple.heads_per_ngram" => "qwen4exp.ple.heads_per_ngram",
                 "ple.conv_kernel" => "qwen4exp.ple.conv_kernel",
+                "ple.eos_token_id" => "qwen4exp.ple.eos_token_id",
                 "embedding_length_per_layer_input" => "qwen4exp.embedding_length_per_layer_input",
                 "ple.head_offsets" => "qwen4exp.ple.head_offsets",
                 "ple.head_vocab_sizes" => "qwen4exp.ple.head_vocab_sizes",
@@ -134,11 +138,16 @@ impl Qwen4Config {
             })
         };
         let u32_of = |name: &'static str| -> Result<u32, Qwen4Error> {
-            g.get(key(name)?).and_then(|v| v.as_u32()).ok_or(Qwen4Error::Missing(key(name)?.into()))
+            g.get(key(name)?)
+                .and_then(|v| v.as_u32())
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
-        let usize_of = |name: &'static str| -> Result<usize, Qwen4Error> { Ok(u32_of(name)? as usize) };
+        let usize_of =
+            |name: &'static str| -> Result<usize, Qwen4Error> { Ok(u32_of(name)? as usize) };
         let f32_of = |name: &'static str| -> Result<f32, Qwen4Error> {
-            g.get(key(name)?).and_then(|v| v.as_f32()).ok_or(Qwen4Error::Missing(key(name)?.into()))
+            g.get(key(name)?)
+                .and_then(|v| v.as_f32())
+                .ok_or(Qwen4Error::Missing(key(name)?.into()))
         };
         let u32_arr = |name: &'static str| -> Result<Vec<u32>, Qwen4Error> {
             let arr = g
@@ -147,7 +156,11 @@ impl Qwen4Config {
                 .ok_or(Qwen4Error::Missing(key(name)?.into()))?;
             // GGUFs store these as either u32 or u64 depending on the writer.
             arr.iter()
-                .map(|v| v.as_u64().map(|x| x as u32).ok_or(Qwen4Error::Missing(key(name)?.into())))
+                .map(|v| {
+                    v.as_u64()
+                        .map(|x| x as u32)
+                        .ok_or(Qwen4Error::Missing(key(name)?.into()))
+                })
                 .collect()
         };
         let i64_arr = |name: &'static str| -> Result<Vec<i64>, Qwen4Error> {
@@ -174,9 +187,13 @@ impl Qwen4Config {
                     .map(|v| matches!(v, crate::gguf::Value::Bool(true)))
                     .collect()
             })
-            .ok_or(Qwen4Error::Missing(key("attention.recurrent_layers")?.into()))?;
+            .ok_or(Qwen4Error::Missing(
+                key("attention.recurrent_layers")?.into(),
+            ))?;
         if recurrent.len() != n_layers {
-            return Err(Qwen4Error::Missing("one recurrent_layers flag per block".into()));
+            return Err(Qwen4Error::Missing(
+                "one recurrent_layers flag per block".into(),
+            ));
         }
         let vocab = g
             .get("tokenizer.ggml.tokens")
@@ -218,6 +235,12 @@ impl Qwen4Config {
             ple_heads_per_ngram: usize_of("ple.heads_per_ngram")?,
             ple_conv: usize_of("ple.conv_kernel")?,
             ple_embd: usize_of("embedding_length_per_layer_input")?,
+            // Optional: absent means no EOS stand-in (0), which is only right
+            // for a file with no PLE at all.
+            ple_eos: g
+                .get(key("ple.eos_token_id")?)
+                .and_then(|v| v.as_u32())
+                .unwrap_or(0),
             ple_head_offsets: u32_arr("ple.head_offsets")?,
             ple_head_vocab_sizes: u32_arr("ple.head_vocab_sizes")?,
             ple_layer_multipliers: i64_arr("ple.layer_multipliers")?,
@@ -345,12 +368,15 @@ impl Qwen4Model {
             None => Source::Copy,
         };
         let mut bound: std::collections::HashSet<String> = Default::default();
-        let qt = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Qt, Qwen4Error> {
-            let t = load_qt(&src, g, name).map_err(|_| Qwen4Error::Missing(name.into()))?;
-            bound.insert(name.to_string());
-            Ok(t)
-        };
-        let vec_w = |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Vec<f32>, Qwen4Error> {
+        let qt =
+            |name: &str, bound: &mut std::collections::HashSet<String>| -> Result<Qt, Qwen4Error> {
+                let t = load_qt(&src, g, name).map_err(|_| Qwen4Error::Missing(name.into()))?;
+                bound.insert(name.to_string());
+                Ok(t)
+            };
+        let vec_w = |name: &str,
+                     bound: &mut std::collections::HashSet<String>|
+         -> Result<Vec<f32>, Qwen4Error> {
             let t = load_vec(g, name).map_err(|_| Qwen4Error::Missing(name.into()))?;
             bound.insert(name.to_string());
             Ok(t)
@@ -363,7 +389,10 @@ impl Qwen4Model {
             up: qt("output_hc_up.weight", &mut bound)?,
             down_inject: qt("output_hc_down.weight", &mut bound)?,
         };
-        let ple_layer = *cfg.ple_layers.first().ok_or(Qwen4Error::Missing("qwen4exp.ple.layers".into()))? as usize;
+        let ple_layer =
+            *cfg.ple_layers
+                .first()
+                .ok_or(Qwen4Error::Missing("qwen4exp.ple.layers".into()))? as usize;
         let pp = |s: &str| format!("blk.{ple_layer}.{s}");
         let ple = Ple {
             token_embd: qt("per_layer_token_embd.weight", &mut bound)?,
@@ -453,6 +482,15 @@ impl Qwen4Model {
             .map(|t| t.name.clone())
             .filter(|n| !bound.contains(n))
             .collect();
-        Ok(Self { cfg, token_embd, output, output_hc, ple, nextn, layers, unbound })
+        Ok(Self {
+            cfg,
+            token_embd,
+            output,
+            output_hc,
+            ple,
+            nextn,
+            layers,
+            unbound,
+        })
     }
 }

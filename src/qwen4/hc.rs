@@ -39,8 +39,16 @@ fn sigmoid(x: f32) -> f32 {
 fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
     let hc_count = cfg.hc_count;
     let dim = hc_dim(cfg);
-    assert_eq!(hc.up.rows(), dim, "hc up must produce one value per stream element");
-    assert_eq!(hc.down_inject.cols(), dim, "hc down_inject must read the whole stream");
+    assert_eq!(
+        hc.up.rows(),
+        dim,
+        "hc up must produce one value per stream element"
+    );
+    assert_eq!(
+        hc.down_inject.cols(),
+        dim,
+        "hc down_inject must read the whole stream"
+    );
     let lowrank = hc.up.cols();
     let rows = hc.down_inject.rows();
     // A block's tensor carries the down rows followed by the inject rows; the
@@ -60,14 +68,22 @@ fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
 fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
     let hidden = cfg.hidden;
     let dim = hc_dim(cfg);
-    assert_eq!(stream.len(), dim, "hyper-connection stream has the wrong length");
+    assert_eq!(
+        stream.len(),
+        dim,
+        "hyper-connection stream has the wrong length"
+    );
     assert!(
         hc.norm.len() == dim || hc.norm.len() == hidden,
         "hc norm gamma must be {hidden} or {dim} long, got {}",
         hc.norm.len()
     );
     let mut out = vec![0.0; dim];
-    for (s, (o, x)) in out.chunks_exact_mut(hidden).zip(stream.chunks_exact(hidden)).enumerate() {
+    for (s, (o, x)) in out
+        .chunks_exact_mut(hidden)
+        .zip(stream.chunks_exact(hidden))
+        .enumerate()
+    {
         let gamma = if hc.norm.len() == hidden {
             &hc.norm[..]
         } else {
@@ -134,7 +150,11 @@ fn inject_weights(cfg: &Qwen4Config, hc: &Hc, xn: &[f32]) -> Vec<f32> {
 /// untouched, as the reference's plain residual add implies.
 pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -> Vec<f32> {
     let hidden = cfg.hidden;
-    assert_eq!(sublayer_out.len(), hidden, "sublayer output has the wrong length");
+    assert_eq!(
+        sublayer_out.len(),
+        hidden,
+        "sublayer output has the wrong length"
+    );
     let xn = norm_streams(cfg, hc, stream);
     let weights = inject_weights(cfg, hc, &xn);
     let mut out = stream.to_vec();
@@ -153,7 +173,11 @@ pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -
 /// hidden row per token, e.g. an exported layer input.
 pub fn reduce(cfg: &Qwen4Config, stream: &[f32]) -> Vec<f32> {
     let hidden = cfg.hidden;
-    assert_eq!(stream.len(), hc_dim(cfg), "hyper-connection stream has the wrong length");
+    assert_eq!(
+        stream.len(),
+        hc_dim(cfg),
+        "hyper-connection stream has the wrong length"
+    );
     let mut out = vec![0.0; hidden];
     for x in stream.chunks_exact(hidden) {
         for (o, v) in out.iter_mut().zip(x) {
@@ -209,6 +233,7 @@ mod tests {
             ple_ngram: 0,
             ple_heads_per_ngram: 0,
             ple_conv: 0,
+            ple_eos: 0,
             ple_embd: 0,
             ctx: 1,
             vocab: 1,
@@ -231,7 +256,11 @@ mod tests {
         Hc {
             norm: vec![1.0; dim],
             up: qt(dim, lowrank, &vec![0.1; dim * lowrank]),
-            down_inject: qt(lowrank + cfg.hc_count, dim, &vec![0.1; (lowrank + cfg.hc_count) * dim]),
+            down_inject: qt(
+                lowrank + cfg.hc_count,
+                dim,
+                &vec![0.1; (lowrank + cfg.hc_count) * dim],
+            ),
         }
     }
 
@@ -282,7 +311,11 @@ mod tests {
             norm: vec![1.0; 4],
             up: qt(4, 1, &[0.0; 4]),
             // down row: all nines (never read); inject rows: [2,0,0,0] and [0,3,0,0].
-            down_inject: qt(3, 4, &[9.0, 9.0, 9.0, 9.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0]),
+            down_inject: qt(
+                3,
+                4,
+                &[9.0, 9.0, 9.0, 9.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0],
+            ),
         };
         // Every stream normalizes to itself (rms 1).
         let stream = [1.0, 1.0, 1.0, 1.0];
@@ -305,7 +338,11 @@ mod tests {
             norm: vec![1.0; 4],
             up: qt(4, 1, &[1.0, 2.0, 0.0, 0.0]),
             // down row: [2, 0, 0, 0]; inject rows are never read by the mix.
-            down_inject: qt(3, 4, &[2.0, 0.0, 0.0, 0.0, 7.0, 7.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0]),
+            down_inject: qt(
+                3,
+                4,
+                &[2.0, 0.0, 0.0, 0.0, 7.0, 7.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0],
+            ),
         };
         let stream = [1.0, 1.0, 1.0, 1.0];
         let mixed = mix(&c, &h, &stream);

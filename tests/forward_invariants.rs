@@ -43,7 +43,10 @@ fn token(model: &Model, i: usize) -> u32 {
 #[test]
 fn kv_cache_capacity_does_not_change_logits() {
     let Some(model) = shared_model() else {
-        eprintln!("skipping: tiny llama model not found at {}", model_path().display());
+        eprintln!(
+            "skipping: tiny llama model not found at {}",
+            model_path().display()
+        );
         return;
     };
 
@@ -56,7 +59,10 @@ fn kv_cache_capacity_does_not_change_logits() {
     for (pos, &tok) in prompt.iter().enumerate() {
         let a = model.forward(tok, pos, &mut small);
         let b = model.forward(tok, pos, &mut large);
-        assert_eq!(a, b, "logits differ at position {pos} between a 128 and a 512 token cache");
+        assert_eq!(
+            a, b,
+            "logits differ at position {pos} between a 128 and a 512 token cache"
+        );
     }
     assert_eq!(small.len(), prompt.len());
     assert_eq!(large.len(), prompt.len());
@@ -67,13 +73,22 @@ fn kv_cache_capacity_does_not_change_logits() {
 #[test]
 fn later_tokens_do_not_change_an_earlier_prediction() {
     let Some(model) = shared_model() else {
-        eprintln!("skipping: tiny llama model not found at {}", model_path().display());
+        eprintln!(
+            "skipping: tiny llama model not found at {}",
+            model_path().display()
+        );
         return;
     };
 
-    let prefix: Vec<u32> = [11usize, 22, 33, 44, 55].iter().map(|&i| token(model, i)).collect();
+    let prefix: Vec<u32> = [11usize, 22, 33, 44, 55]
+        .iter()
+        .map(|&i| token(model, i))
+        .collect();
     let cont_a: Vec<u32> = [66usize, 77, 88].iter().map(|&i| token(model, i)).collect();
-    let cont_b: Vec<u32> = [99usize, 111, 123].iter().map(|&i| token(model, i)).collect();
+    let cont_b: Vec<u32> = [99usize, 111, 123]
+        .iter()
+        .map(|&i| token(model, i))
+        .collect();
     assert_ne!(cont_a, cont_b);
 
     // The prefix alone: the prediction after its last token.
@@ -94,8 +109,15 @@ fn later_tokens_do_not_change_an_earlier_prediction() {
                 at_prefix_end = logits;
             }
         }
-        assert_eq!(argmax(&at_prefix_end), argmax(&prefix_logits), "continuation {cont:?} changed the argmax of the prefix");
-        assert_eq!(at_prefix_end, prefix_logits, "continuation {cont:?} changed the prefix logits");
+        assert_eq!(
+            argmax(&at_prefix_end),
+            argmax(&prefix_logits),
+            "continuation {cont:?} changed the argmax of the prefix"
+        );
+        assert_eq!(
+            at_prefix_end, prefix_logits,
+            "continuation {cont:?} changed the prefix logits"
+        );
     }
 }
 
@@ -103,7 +125,10 @@ fn later_tokens_do_not_change_an_earlier_prediction() {
 #[test]
 fn logits_are_finite_over_a_64_token_run() {
     let Some(model) = shared_model() else {
-        eprintln!("skipping: tiny llama model not found at {}", model_path().display());
+        eprintln!(
+            "skipping: tiny llama model not found at {}",
+            model_path().display()
+        );
         return;
     };
 
@@ -112,7 +137,10 @@ fn logits_are_finite_over_a_64_token_run() {
         let tok = token(model, pos * 131 + 7);
         let logits = model.forward(tok, pos, &mut cache);
         assert_eq!(logits.len(), model.cfg.vocab);
-        assert!(logits.iter().all(|v| v.is_finite()), "non-finite logit at position {pos}");
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "non-finite logit at position {pos}"
+        );
     }
     assert_eq!(cache.len(), 64);
 }

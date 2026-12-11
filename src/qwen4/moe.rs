@@ -2,8 +2,8 @@
 
 use crate::cache::ExpertCache;
 use crate::ops::{silu, softmax};
-use crate::qwen4::{Moe, Qwen4Config};
 use crate::quant::{dequantize, GgmlType};
+use crate::qwen4::{Moe, Qwen4Config};
 use crate::tensor::Qt;
 
 /// `1 / (1 + e^-x)`.
@@ -56,7 +56,12 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
         *g = silu(*g) * u;
     }
     w.down_sh.matvec(&gate, &mut down);
-    let gate_val: f32 = w.gate_inp_shexp.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    let gate_val: f32 = w
+        .gate_inp_shexp
+        .iter()
+        .zip(x.iter())
+        .map(|(a, b)| a * b)
+        .sum();
     let scale = sigmoid(gate_val);
     for (o, d) in out.iter_mut().zip(down.iter()) {
         *o += scale * d;
@@ -65,12 +70,16 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
 }
 
 /// The quantized row windows of one expert, as laid out inside a cached entry:
-/// gate rows, then up rows, then down rows, each whole tensor rows of the
-/// source type.
+/// gate rows, then up rows, then down rows, each whole tensor rows of its own
+/// source type. A real checkpoint mixes types tensor by tensor - even gate and
+/// up of the same block can differ (IQ3_XXS vs IQ4_XS) - so every projection
+/// carries its own type and row size.
 struct ExpertLayout {
     gate_ty: GgmlType,
+    up_ty: GgmlType,
     down_ty: GgmlType,
     gate_row_bytes: usize,
+    up_row_bytes: usize,
     down_row_bytes: usize,
 }
 
@@ -78,24 +87,39 @@ impl ExpertLayout {
     fn of(w: &Moe) -> Self {
         // Each row is a whole number of quant blocks, so a row is exactly
         // `n_bytes_for(cols)` bytes.
-        let row_bytes = |t: &Qt| t.ty().n_bytes_for(t.cols()).expect("a tensor row is whole blocks");
-        debug_assert_eq!(row_bytes(&w.gate_exps), row_bytes(&w.up_exps), "gate and up share a shape");
+        let row_bytes = |t: &Qt| {
+            t.ty()
+                .n_bytes_for(t.cols())
+                .expect("a tensor row is whole blocks")
+        };
         Self {
             gate_ty: w.gate_exps.ty(),
+            up_ty: w.up_exps.ty(),
             down_ty: w.down_exps.ty(),
             gate_row_bytes: row_bytes(&w.gate_exps),
+            up_row_bytes: row_bytes(&w.up_exps),
             down_row_bytes: row_bytes(&w.down_exps),
         }
     }
 }
 
 /// Copy one expert's raw quantized rows out of the stacked tensors into `buf`:
-/// gate `e * ffn_expert ..`, up the same window, down `e * hidden ..`.
-fn copy_expert_rows(cfg: &Qwen4Config, w: &Moe, e: usize, layout: &ExpertLayout, buf: &mut Vec<u8>) {
+/// gate `e * ffn_expert ..`, up the same window, down `e * hidden ..` - each
+/// with its own row size.
+fn copy_expert_rows(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    e: usize,
+    layout: &ExpertLayout,
+    buf: &mut Vec<u8>,
+) {
     buf.clear();
-    for t in [&w.gate_exps, &w.up_exps] {
-        let start = e * cfg.ffn_expert * layout.gate_row_bytes;
-        buf.extend_from_slice(&t.data()[start..start + cfg.ffn_expert * layout.gate_row_bytes]);
+    for (t, row_bytes) in [
+        (&w.gate_exps, layout.gate_row_bytes),
+        (&w.up_exps, layout.up_row_bytes),
+    ] {
+        let start = e * cfg.ffn_expert * row_bytes;
+        buf.extend_from_slice(&t.data()[start..start + cfg.ffn_expert * row_bytes]);
     }
     let start = e * cfg.hidden * layout.down_row_bytes;
     buf.extend_from_slice(&w.down_exps.data()[start..start + cfg.hidden * layout.down_row_bytes]);
@@ -126,11 +150,21 @@ fn matvec_bytes(ty: GgmlType, rows: &[u8], x: &[f32], out: &mut [f32]) {
 
 /// The SwiGLU of one expert from its cached entry: gate and up over `x`, then
 /// down over the activated product.
-fn cached_swiglu(cfg: &Qwen4Config, layout: &ExpertLayout, bytes: &[u8], x: &[f32], gate: &mut [f32], up: &mut [f32], down: &mut [f32]) {
-    let (gate_up, down_bytes) = bytes.split_at(2 * cfg.ffn_expert * layout.gate_row_bytes);
-    let (gate_bytes, up_bytes) = gate_up.split_at(cfg.ffn_expert * layout.gate_row_bytes);
+fn cached_swiglu(
+    cfg: &Qwen4Config,
+    layout: &ExpertLayout,
+    bytes: &[u8],
+    x: &[f32],
+    gate: &mut [f32],
+    up: &mut [f32],
+    down: &mut [f32],
+) {
+    let gate_len = cfg.ffn_expert * layout.gate_row_bytes;
+    let up_len = cfg.ffn_expert * layout.up_row_bytes;
+    let (gate_up, down_bytes) = bytes.split_at(gate_len + up_len);
+    let (gate_bytes, up_bytes) = gate_up.split_at(gate_len);
     matvec_bytes(layout.gate_ty, gate_bytes, x, gate);
-    matvec_bytes(layout.gate_ty, up_bytes, x, up);
+    matvec_bytes(layout.up_ty, up_bytes, x, up);
     for (g, u) in gate.iter_mut().zip(up.iter()) {
         *g = silu(*g) * u;
     }
@@ -155,28 +189,11 @@ impl ExpertSource<'_> {
     fn ffn(&mut self, e: usize, x: &[f32], gate: &mut [f32], up: &mut [f32], down: &mut [f32]) {
         let key = e as u16;
         if let Some(bytes) = self.cache.get(self.block, key) {
-            {
-                let l = &self.layout;
-                let ffn = self.cfg.ffn_expert;
-                let hid = self.cfg.hidden;
-                let expect = |t: &Qt, start: usize, len: usize| -> usize {
-                    let d = t.data();
-                    let win = &d[start..start + len];
-                    bytes.iter().zip(win).filter(|(a, b)| a != b).count()
-                };
-                let g = expect(&self.w.gate_exps, e * ffn * l.gate_row_bytes, ffn * l.gate_row_bytes);
-                let u = expect(&self.w.up_exps, e * ffn * l.gate_row_bytes, ffn * l.gate_row_bytes);
-                let dn = expect(&self.w.down_exps, e * hid * l.down_row_bytes, hid * l.down_row_bytes);
-                eprintln!("PROBE hit e {e}: entry {} bytes, mismatched gate {g} up {u} down {dn}", bytes.len());
-            }
             cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
             return;
         }
         let mut entry = Vec::new();
         copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
-        if self.block == 0 {
-            std::fs::write(format!("/tmp/entry_{e}.bin"), &entry).ok();
-        }
         self.cache.insert(self.block, key, entry);
         if let Some(bytes) = self.cache.get(self.block, key) {
             cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
@@ -184,12 +201,16 @@ impl ExpertSource<'_> {
         }
         // The entry is bigger than the whole budget, so `insert` dropped it:
         // run the uncached kernel instead of panicking.
-        self.w.gate_exps.matvec_rows(e * self.cfg.ffn_expert, x, gate);
+        self.w
+            .gate_exps
+            .matvec_rows(e * self.cfg.ffn_expert, x, gate);
         self.w.up_exps.matvec_rows(e * self.cfg.ffn_expert, x, up);
         for (g, u) in gate.iter_mut().zip(up.iter()) {
             *g = silu(*g) * u;
         }
-        self.w.down_exps.matvec_rows(e * self.cfg.hidden, gate, down);
+        self.w
+            .down_exps
+            .matvec_rows(e * self.cfg.hidden, gate, down);
     }
 }
 
@@ -200,11 +221,23 @@ impl ExpertSource<'_> {
 /// arithmetic, but each picked expert's raw rows are cached and dequantized
 /// from the entry instead of dotted straight from the mapping. An expert whose
 /// entry is bigger than the cache budget falls back to the uncached path.
-pub fn forward_cached(cfg: &Qwen4Config, w: &Moe, x: &[f32], cache: &mut ExpertCache, block: u16) -> Vec<f32> {
+pub fn forward_cached(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    x: &[f32],
+    cache: &mut ExpertCache,
+    block: u16,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
 
-    let mut src = ExpertSource { cfg, w, layout: ExpertLayout::of(w), cache, block };
+    let mut src = ExpertSource {
+        cfg,
+        w,
+        layout: ExpertLayout::of(w),
+        cache,
+        block,
+    };
     let mut gate = vec![0.0f32; cfg.ffn_expert];
     let mut up = vec![0.0f32; cfg.ffn_expert];
     for (e, weight) in route(cfg, w, x) {
@@ -223,7 +256,12 @@ pub fn forward_cached(cfg: &Qwen4Config, w: &Moe, x: &[f32], cache: &mut ExpertC
         *g = silu(*g) * u;
     }
     w.down_sh.matvec(&gate, &mut down);
-    let gate_val: f32 = w.gate_inp_shexp.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    let gate_val: f32 = w
+        .gate_inp_shexp
+        .iter()
+        .zip(x.iter())
+        .map(|(a, b)| a * b)
+        .sum();
     let scale = sigmoid(gate_val);
     for (o, d) in out.iter_mut().zip(down.iter()) {
         *o += scale * d;
@@ -238,7 +276,13 @@ mod tests {
     use crate::tensor::Qt;
 
     /// A full config with only the dimensions the MoE reads set to something.
-    fn cfg(hidden: usize, n_experts: usize, n_used: usize, ffn_expert: usize, ffn_shared: usize) -> Qwen4Config {
+    fn cfg(
+        hidden: usize,
+        n_experts: usize,
+        n_used: usize,
+        ffn_expert: usize,
+        ffn_shared: usize,
+    ) -> Qwen4Config {
         Qwen4Config {
             n_layers: 1,
             hidden,
@@ -272,6 +316,7 @@ mod tests {
             ple_ngram: 0,
             ple_heads_per_ngram: 0,
             ple_conv: 0,
+            ple_eos: 0,
             ple_embd: 0,
             ctx: 8,
             vocab: 8,
@@ -447,15 +492,31 @@ mod tests {
             up_exps: qt(4, 4, &up_exps),
             down_exps: qt(8, 2, &down_exps),
             // Shared gate reads x0..x2, up passes x3 (1.0), down copies the 3.
-            gate_sh: qt(3, 4, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            up_sh: qt(3, 4, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            down_sh: qt(4, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            gate_sh: qt(
+                3,
+                4,
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ),
+            up_sh: qt(
+                3,
+                4,
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            ),
+            down_sh: qt(
+                4,
+                3,
+                &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            ),
         };
         let out = forward(&c, &w, &x);
         // Routed (weight 1) plus 0.5 * shared, added on top.
         let routed = [silu(0.5) * 0.75, silu(-0.25), 0.0, 0.0];
         let shared = [silu(0.5), silu(-0.25), silu(0.75), 0.0];
-        let expect: Vec<f32> = routed.iter().zip(shared).map(|(r, s)| r + 0.5 * s).collect();
+        let expect: Vec<f32> = routed
+            .iter()
+            .zip(shared)
+            .map(|(r, s)| r + 0.5 * s)
+            .collect();
         close(&out, &expect);
     }
 
@@ -463,7 +524,10 @@ mod tests {
     fn qt_typed(ty: GgmlType, rows: usize, cols: usize, data: &[f32]) -> Qt {
         let bytes: Vec<u8> = match ty {
             GgmlType::F32 => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            GgmlType::F16 => data.iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect(),
+            GgmlType::F16 => data
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                .collect(),
             GgmlType::Q8_0 => {
                 // One block per 32 values: an f16 scale of 0.01, then q = round(v / d).
                 let mut out = Vec::new();
@@ -486,9 +550,24 @@ mod tests {
         Moe {
             gate_inp: qt_typed(ty, n_experts, hidden, &ramp(n_experts * hidden, 0.1)),
             gate_inp_shexp: ramp(hidden, 0.25),
-            gate_exps: qt_typed(ty, n_experts * ffn_expert, hidden, &ramp(n_experts * ffn_expert * hidden, 0.05)),
-            up_exps: qt_typed(ty, n_experts * ffn_expert, hidden, &ramp(n_experts * ffn_expert * hidden, 0.07)),
-            down_exps: qt_typed(ty, n_experts * hidden, ffn_expert, &ramp(n_experts * hidden * ffn_expert, 0.03)),
+            gate_exps: qt_typed(
+                ty,
+                n_experts * ffn_expert,
+                hidden,
+                &ramp(n_experts * ffn_expert * hidden, 0.05),
+            ),
+            up_exps: qt_typed(
+                ty,
+                n_experts * ffn_expert,
+                hidden,
+                &ramp(n_experts * ffn_expert * hidden, 0.07),
+            ),
+            down_exps: qt_typed(
+                ty,
+                n_experts * hidden,
+                ffn_expert,
+                &ramp(n_experts * hidden * ffn_expert, 0.03),
+            ),
             gate_sh: qt_typed(ty, ffn_expert, hidden, &ramp(ffn_expert * hidden, 0.11)),
             up_sh: qt_typed(ty, ffn_expert, hidden, &ramp(ffn_expert * hidden, 0.13)),
             down_sh: qt_typed(ty, hidden, ffn_expert, &ramp(hidden * ffn_expert, 0.17)),
@@ -540,13 +619,20 @@ mod tests {
         let x = ramp(32, 0.1);
         forward_cached(&c, &w, &x, &mut cache, 0);
         let first = cache.stats();
-        assert_eq!(first.misses, c.n_experts_used as u64, "a cold call misses every pick");
+        assert_eq!(
+            first.misses, c.n_experts_used as u64,
+            "a cold call misses every pick"
+        );
         forward_cached(&c, &w, &x, &mut cache, 0);
         let second = cache.stats();
         // The second call on the same experts is all hits: no new misses, and
         // exactly one hit per picked expert.
         assert_eq!(second.misses, first.misses, "the second call must not miss");
-        assert_eq!(second.hits - first.hits, c.n_experts_used as u64, "the second call must be all hits");
+        assert_eq!(
+            second.hits - first.hits,
+            c.n_experts_used as u64,
+            "the second call must be all hits"
+        );
         assert_eq!(second.evictions, 0);
     }
 
@@ -574,7 +660,10 @@ mod tests {
         let x = ramp(32, 0.1);
         let plain = forward(&c, &w, &x);
         let cached = forward_cached(&c, &w, &x, &mut cache, 0);
-        assert_eq!(plain, cached, "the uncached fallback must give the same result");
+        assert_eq!(
+            plain, cached,
+            "the uncached fallback must give the same result"
+        );
         assert_eq!(cache.stats().bytes_used, 0);
     }
 

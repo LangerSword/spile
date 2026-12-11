@@ -49,7 +49,11 @@ fn splitmix64(mut value: u64) -> u64 {
 /// and bounded so the products cannot overflow.
 fn layer_multipliers(cfg: &Qwen4Config) -> Vec<u64> {
     if !cfg.ple_layer_multipliers.is_empty() {
-        return cfg.ple_layer_multipliers.iter().map(|&v| v as u64).collect();
+        return cfg
+            .ple_layer_multipliers
+            .iter()
+            .map(|&v| v as u64)
+            .collect();
     }
     let unigram = cfg.vocab.max(1) as u64;
     let multiplier_max = ((1u64 << 63) - 1) / unigram;
@@ -70,7 +74,9 @@ fn is_prime(value: usize) -> bool {
     if value.is_multiple_of(2) {
         return value == 2;
     }
-    (3..=value.isqrt()).step_by(2).all(|d| !value.is_multiple_of(d))
+    (3..=value.isqrt())
+        .step_by(2)
+        .all(|d| !value.is_multiple_of(d))
 }
 
 /// The `count`-th prime strictly after `start`, as in `_find_nth_prime_after`.
@@ -95,7 +101,10 @@ fn nth_prime_after(start: usize, count: usize) -> usize {
 fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
     if !cfg.ple_head_vocab_sizes.is_empty() {
         return (
-            cfg.ple_head_vocab_sizes.iter().map(|&v| v as usize).collect(),
+            cfg.ple_head_vocab_sizes
+                .iter()
+                .map(|&v| v as usize)
+                .collect(),
             cfg.ple_head_offsets.iter().map(|&v| v as usize).collect(),
         );
     }
@@ -116,28 +125,38 @@ fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
 /// One hashed table row per n-gram head, for the token at `end` of `token_ids`.
 ///
 /// Empty when there is no token to hash. Missing predecessors (before the
-/// sequence start) count as token 0: the reference substitutes the EOS token,
-/// which [`Qwen4Config`] does not carry.
+/// sequence start) read as the checkpoint's PLE EOS token, and an EOS in the
+/// window resets every older position to EOS too - both exactly as the
+/// reference's `set_input` does. The current token's own EOS does not cut its
+/// context.
 fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize> {
     let heads = head_count(cfg);
     if token_ids.is_empty() || heads == 0 {
         return Vec::new();
     }
     let end = end.min(token_ids.len() - 1);
-    let token = |back: usize| -> u64 {
-        if back <= end {
-            token_ids[end - back] as u64
+    let eos = cfg.ple_eos as u64;
+    let n_gram = cfg.ple_ngram.max(1);
+    // ctx[0] is the current token; ctx[s] the s-th predecessor, already cut.
+    let mut ctx = vec![0u64; n_gram];
+    ctx[0] = token_ids[end] as u64;
+    let mut cut = false;
+    for s in 1..n_gram {
+        let t = if cut || s > end {
+            None
         } else {
-            0
-        }
-    };
+            Some(token_ids[end - s] as u64)
+        };
+        cut = cut || t.is_none() || t == Some(eos);
+        ctx[s] = if cut { eos } else { t.unwrap_or(eos) };
+    }
     let multipliers = layer_multipliers(cfg);
     let (sizes, offsets) = head_ranges(cfg);
     let mut ids = Vec::with_capacity(heads);
-    for ngram in 2..=cfg.ple_ngram {
-        let mut mixed = token(0).wrapping_mul(multipliers[0]);
+    for ngram in 2..=n_gram {
+        let mut mixed = ctx[0].wrapping_mul(multipliers[0]);
         for (position, &multiplier) in multipliers.iter().enumerate().take(ngram).skip(1) {
-            mixed ^= token(position).wrapping_mul(multiplier);
+            mixed ^= ctx[position].wrapping_mul(multiplier);
         }
         let first = (ngram - 2) * cfg.ple_heads_per_ngram;
         for head in first..first + cfg.ple_heads_per_ngram {
@@ -155,7 +174,10 @@ fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize>
 /// signature does not take; [`forward`] gathers them.
 pub fn ngram_embedding(cfg: &Qwen4Config, token_ids: &[u32]) -> Vec<f32> {
     let end = token_ids.len().saturating_sub(1);
-    ngram_row_ids(cfg, token_ids, end).into_iter().map(|id| id as f32).collect()
+    ngram_row_ids(cfg, token_ids, end)
+        .into_iter()
+        .map(|id| id as f32)
+        .collect()
 }
 
 /// The reference's `Qwen4ExpTextRMSNorm(group_size = hidden_size)`: one RMS norm
@@ -163,10 +185,17 @@ pub fn ngram_embedding(cfg: &Qwen4Config, token_ids: &[u32]) -> Vec<f32> {
 /// weights already one-centred, so there is no `1 +`.
 fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, eps: f32) -> Vec<f32> {
     assert_eq!(x.len(), weight.len(), "a norm weight must match its input");
-    assert!(groups > 0 && x.len().is_multiple_of(groups), "input must split into whole groups");
+    assert!(
+        groups > 0 && x.len().is_multiple_of(groups),
+        "input must split into whole groups"
+    );
     let group = x.len() / groups;
     let mut out = vec![0.0; x.len()];
-    for ((xs, ws), os) in x.chunks(group).zip(weight.chunks(group)).zip(out.chunks_mut(group)) {
+    for ((xs, ws), os) in x
+        .chunks(group)
+        .zip(weight.chunks(group))
+        .zip(out.chunks_mut(group))
+    {
         rmsnorm(xs, ws, eps, os);
     }
     out
@@ -189,7 +218,9 @@ pub struct PleConvState {
 
 impl PleConvState {
     pub fn new(cfg: &Qwen4Config) -> Self {
-        Self { hist: vec![0.0; cfg.hc_count * cfg.hidden * Self::taps(cfg)] }
+        Self {
+            hist: vec![0.0; cfg.hc_count * cfg.hidden * Self::taps(cfg)],
+        }
     }
 
     fn taps(cfg: &Qwen4Config) -> usize {
@@ -214,7 +245,11 @@ pub fn forward(
     let head_dim = w.token_embd.cols();
     let emb_dim = heads * head_dim;
 
-    assert_eq!(x.len(), hc_dim, "the hidden state must be hc_count * hidden wide");
+    assert_eq!(
+        x.len(),
+        hc_dim,
+        "the hidden state must be hc_count * hidden wide"
+    );
     assert_eq!(w.key.rows(), hc_dim);
     assert_eq!(w.key.cols(), emb_dim);
     assert_eq!(w.value.rows(), hidden);
@@ -276,7 +311,10 @@ pub fn forward(
     let mut gated = vec![0.0; hc_dim];
     for (stream, &g) in gate.iter().enumerate() {
         let weight = 1.0 / (1.0 + (-g).exp());
-        for (out, &v) in gated[stream * hidden..(stream + 1) * hidden].iter_mut().zip(&value) {
+        for (out, &v) in gated[stream * hidden..(stream + 1) * hidden]
+            .iter_mut()
+            .zip(&value)
+        {
             *out = weight * v;
         }
     }
@@ -286,7 +324,11 @@ pub fn forward(
     let kernel = cfg.ple_conv;
     let dilation = cfg.ple_ngram.max(1);
     let taps_n = PleConvState::taps(cfg);
-    assert_eq!(conv.hist.len(), hc_dim * taps_n, "the conv state belongs to another config");
+    assert_eq!(
+        conv.hist.len(),
+        hc_dim * taps_n,
+        "the conv state belongs to another config"
+    );
     let mut conv_w = vec![0.0; hc_dim * kernel];
     for (channel, taps) in conv_w.chunks_mut(kernel).enumerate() {
         w.conv1d.row(channel, taps);
@@ -359,6 +401,7 @@ mod tests {
             ple_ngram: 3,
             ple_heads_per_ngram: 2,
             ple_conv: 2,
+            ple_eos: 0,
             ple_embd: 4,
             ctx: 32,
             vocab: 16,
@@ -376,6 +419,7 @@ mod tests {
             ple_heads_per_ngram: 8,
             ple_embd: 128,
             ple_conv: 4,
+            ple_eos: 0,
             vocab: 32,
             ple_head_offsets: Vec::new(),
             ple_head_vocab_sizes: Vec::new(),
@@ -408,9 +452,15 @@ mod tests {
         let hc_dim = cfg.hc_count * cfg.hidden;
         Ple {
             token_embd: qt(rows, cfg.ple_embd, table),
-            key: qt(hc_dim, heads * cfg.ple_embd, |r, c| ((r + c) % 7) as f32 * 0.1 - 0.3),
-            value: qt(cfg.hidden, heads * cfg.ple_embd, |r, c| ((r * 3 + c) % 5) as f32 * 0.2 - 0.4),
-            conv1d: qt(hc_dim, cfg.ple_conv, |r, c| ((r + c) % 3) as f32 * 0.5 - 0.25),
+            key: qt(hc_dim, heads * cfg.ple_embd, |r, c| {
+                ((r + c) % 7) as f32 * 0.1 - 0.3
+            }),
+            value: qt(cfg.hidden, heads * cfg.ple_embd, |r, c| {
+                ((r * 3 + c) % 5) as f32 * 0.2 - 0.4
+            }),
+            conv1d: qt(hc_dim, cfg.ple_conv, |r, c| {
+                ((r + c) % 3) as f32 * 0.5 - 0.25
+            }),
             norm_conv: vec![1.0; hc_dim],
             norm_key: vec![1.0; hc_dim],
             norm_query: vec![1.0; hc_dim],
@@ -418,7 +468,9 @@ mod tests {
     }
 
     fn hidden_state(cfg: &Qwen4Config) -> Vec<f32> {
-        (0..cfg.hc_count * cfg.hidden).map(|i| (i as f32 * 0.37).sin()).collect()
+        (0..cfg.hc_count * cfg.hidden)
+            .map(|i| (i as f32 * 0.37).sin())
+            .collect()
     }
 
     // -- n-gram branch ------------------------------------------------------
@@ -438,13 +490,19 @@ mod tests {
     #[test]
     fn ngram_embedding_is_deterministic() {
         let c = cfg();
-        assert_eq!(ngram_embedding(&c, &[3, 6, 9, 12]), ngram_embedding(&c, &[3, 6, 9, 12]));
+        assert_eq!(
+            ngram_embedding(&c, &[3, 6, 9, 12]),
+            ngram_embedding(&c, &[3, 6, 9, 12])
+        );
     }
 
     #[test]
     fn ngram_embedding_changes_when_the_last_token_changes() {
         let c = cfg();
-        assert_ne!(ngram_embedding(&c, &[1, 2, 3, 4, 5]), ngram_embedding(&c, &[1, 2, 3, 4, 7]));
+        assert_ne!(
+            ngram_embedding(&c, &[1, 2, 3, 4, 5]),
+            ngram_embedding(&c, &[1, 2, 3, 4, 7])
+        );
     }
 
     #[test]
@@ -471,7 +529,14 @@ mod tests {
     fn forward_returns_one_value_per_hyper_connection_stream() {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
-        let out = forward(&c, &p, &[1, 2, 3], &hidden_state(&c), 2, &mut PleConvState::new(&c));
+        let out = forward(
+            &c,
+            &p,
+            &[1, 2, 3],
+            &hidden_state(&c),
+            2,
+            &mut PleConvState::new(&c),
+        );
         assert_eq!(out.len(), c.hc_count * c.hidden);
         assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
     }
@@ -481,14 +546,24 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_eq!(forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c)), forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c)));
+        assert_eq!(
+            forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c)),
+            forward(&c, &p, &[3, 5, 7, 9], &x, 3, &mut PleConvState::new(&c))
+        );
     }
 
     #[test]
     fn an_all_zero_table_yields_zeros() {
         let c = cfg();
         let p = ple(&c, |_, _| 0.0);
-        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3, &mut PleConvState::new(&c));
+        let out = forward(
+            &c,
+            &p,
+            &[1, 2, 3, 4],
+            &hidden_state(&c),
+            3,
+            &mut PleConvState::new(&c),
+        );
         assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
     }
 
@@ -497,7 +572,10 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_ne!(forward(&c, &p, &[1, 2, 3, 4, 5], &x, 4, &mut PleConvState::new(&c)), forward(&c, &p, &[1, 2, 3, 4, 7], &x, 4, &mut PleConvState::new(&c)));
+        assert_ne!(
+            forward(&c, &p, &[1, 2, 3, 4, 5], &x, 4, &mut PleConvState::new(&c)),
+            forward(&c, &p, &[1, 2, 3, 4, 7], &x, 4, &mut PleConvState::new(&c))
+        );
     }
 
     #[test]
@@ -505,7 +583,10 @@ mod tests {
         let c = cfg();
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
-        assert_eq!(forward(&c, &p, &[9, 2, 3, 4], &x, 3, &mut PleConvState::new(&c)), forward(&c, &p, &[1, 2, 3, 4], &x, 3, &mut PleConvState::new(&c)));
+        assert_eq!(
+            forward(&c, &p, &[9, 2, 3, 4], &x, 3, &mut PleConvState::new(&c)),
+            forward(&c, &p, &[1, 2, 3, 4], &x, 3, &mut PleConvState::new(&c))
+        );
     }
 
     #[test]
@@ -515,7 +596,10 @@ mod tests {
         let p = ple(&c, |r, col| ((r * 31 + col) % 11) as f32 * 0.1 - 0.5);
         let x = hidden_state(&c);
         let scaled: Vec<f32> = x.iter().map(|v| v * 5.0).collect();
-        let (a, b) = (forward(&c, &p, &[2, 4, 6], &x, 2, &mut PleConvState::new(&c)), forward(&c, &p, &[2, 4, 6], &scaled, 2, &mut PleConvState::new(&c)));
+        let (a, b) = (
+            forward(&c, &p, &[2, 4, 6], &x, 2, &mut PleConvState::new(&c)),
+            forward(&c, &p, &[2, 4, 6], &scaled, 2, &mut PleConvState::new(&c)),
+        );
         for (u, v) in a.iter().zip(&b) {
             assert!((u - v).abs() < 1e-5, "{u} != {v}");
         }
@@ -526,7 +610,14 @@ mod tests {
         let c = wide_cfg();
         assert_eq!(n_heads(&c), 16);
         let p = ple(&c, |r, col| ((r * 13 + col) % 17) as f32 * 0.05 - 0.4);
-        let out = forward(&c, &p, &[1, 2, 3, 4], &hidden_state(&c), 3, &mut PleConvState::new(&c));
+        let out = forward(
+            &c,
+            &p,
+            &[1, 2, 3, 4],
+            &hidden_state(&c),
+            3,
+            &mut PleConvState::new(&c),
+        );
         assert_eq!(out.len(), c.hc_count * c.hidden);
         assert!(out.iter().any(|v| *v != 0.0));
     }

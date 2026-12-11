@@ -71,7 +71,10 @@ impl Tokenizer {
         let eos = id("tokenizer.ggml.eos_token_id");
         let unk = id("tokenizer.ggml.unknown_token_id");
         // "llama" (or absent) is SPM; "gpt2" is byte-level BPE.
-        let model = g.get("tokenizer.ggml.model").and_then(|v| v.as_str()).unwrap_or("");
+        let model = g
+            .get("tokenizer.ggml.model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if model == "gpt2" {
             let merges: Vec<String> = g
                 .get("tokenizer.ggml.merges")
@@ -100,8 +103,11 @@ impl Tokenizer {
         assert_eq!(pieces.len(), scores.len());
         assert_eq!(pieces.len(), types.len());
         // Later duplicates win, like llama.cpp's token_to_id built in id order.
-        let piece_to_id: HashMap<String, u32> =
-            pieces.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
+        let piece_to_id: HashMap<String, u32> = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i as u32))
+            .collect();
         let mut byte_to_id = [None; 256];
         for (id, piece) in pieces.iter().enumerate() {
             if types[id] == TOKEN_TYPE_BYTE {
@@ -149,14 +155,24 @@ impl Tokenizer {
         // first byte: 0x20 never occurs inside a multi-byte UTF-8 sequence,
         // so the split is always on a char boundary.
         for (rank, merge) in merges.iter().enumerate() {
-            let sep = merge.as_bytes().iter().skip(1).position(|&b| b == b' ').map(|i| i + 1);
+            let sep = merge
+                .as_bytes()
+                .iter()
+                .skip(1)
+                .position(|&b| b == b' ')
+                .map(|i| i + 1);
             if let Some(sep) = sep {
                 let (left, right) = (merge[..sep].to_string(), merge[sep + 1..].to_string());
                 t.bpe_ranks.insert((left, right), rank);
             }
         }
         t.byte_encoder = gpt2_byte_encoder();
-        t.byte_decoder = t.byte_encoder.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        t.byte_decoder = t
+            .byte_encoder
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
         t
     }
 
@@ -211,7 +227,10 @@ impl Tokenizer {
 
     /// Number of cached words (a diagnostic).
     pub fn bpe_cache_entries(&self) -> usize {
-        self.bpe_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.bpe_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Merge one byte-encoded word and map its symbols to ids.
@@ -221,8 +240,15 @@ impl Tokenizer {
             // Symbols are the word's chars, chained as a linked list.
             let chars: Vec<char> = word.chars().collect();
             let mut prev: Vec<Option<usize>> = (0..chars.len()).map(|i| i.checked_sub(1)).collect();
-            let mut next: Vec<Option<usize>> =
-                (0..chars.len()).map(|i| if i + 1 == chars.len() { None } else { Some(i + 1) }).collect();
+            let mut next: Vec<Option<usize>> = (0..chars.len())
+                .map(|i| {
+                    if i + 1 == chars.len() {
+                        None
+                    } else {
+                        Some(i + 1)
+                    }
+                })
+                .collect();
             let mut alive = vec![true; chars.len()];
             let mut text_of: Vec<String> = chars.iter().map(char::to_string).collect();
 
@@ -231,7 +257,9 @@ impl Tokenizer {
             let mut queue: BinaryHeap<Reverse<(usize, usize, usize, usize)>> = BinaryHeap::new();
             // Stale entries are skipped by size; (left, right, size) is the key.
             let rank_of = |left: &str, right: &str| -> Option<usize> {
-                self.bpe_ranks.get(&(left.to_string(), right.to_string())).copied()
+                self.bpe_ranks
+                    .get(&(left.to_string(), right.to_string()))
+                    .copied()
             };
             for i in 1..chars.len() {
                 if let Some(rank) = rank_of(&text_of[i - 1], &text_of[i]) {
@@ -241,7 +269,9 @@ impl Tokenizer {
             }
 
             while let Some(Reverse((_rank, left, right, size))) = queue.pop() {
-                if !alive[left] || !alive[right] || next[left] != Some(right)
+                if !alive[left]
+                    || !alive[right]
+                    || next[left] != Some(right)
                     || text_of[left].len() + text_of[right].len() != size
                 {
                     continue;
@@ -279,7 +309,11 @@ impl Tokenizer {
                 } else {
                     for ch in sym.chars() {
                         let byte = self.byte_decoder.get(&ch).copied();
-                        match byte.and_then(|b| self.piece_to_id.get(&self.byte_encoder[b as usize].to_string()).copied()) {
+                        match byte.and_then(|b| {
+                            self.piece_to_id
+                                .get(&self.byte_encoder[b as usize].to_string())
+                                .copied()
+                        }) {
                             Some(id) => out.push(id),
                             None => {
                                 if let Some(unk) = self.unk {
@@ -296,7 +330,11 @@ impl Tokenizer {
 
     /// Spaces become "▁", and one "▁" is prepended before the first word.
     fn normalize(&self, input: &str) -> String {
-        let space = if self.add_space_prefix { ESCAPED_SPACE } else { " " };
+        let space = if self.add_space_prefix {
+            ESCAPED_SPACE
+        } else {
+            " "
+        };
         let mut normalized = String::with_capacity(input.len() * 2);
         let mut is_space_prepended = false;
         let mut processing_non_ws = false;
@@ -356,7 +394,11 @@ impl Tokenizer {
                 start: offs,
                 n: len,
                 prev: index.checked_sub(1),
-                next: if offs + len == text.len() { None } else { Some(index + 1) },
+                next: if offs + len == text.len() {
+                    None
+                } else {
+                    Some(index + 1)
+                },
             });
             offs += len;
         }
@@ -364,13 +406,25 @@ impl Tokenizer {
         let mut queue: BinaryHeap<Bigram> = BinaryHeap::new();
         let mut rev_merge: HashMap<String, (usize, usize)> = HashMap::new();
 
-        let try_add = |left: Option<usize>, right: Option<usize>,
-                           symbols: &[Sym], queue: &mut BinaryHeap<Bigram>,
-                           rev_merge: &mut HashMap<String, (usize, usize)>| {
-            let (Some(left), Some(right)) = (left, right) else { return };
-            let s = &text[symbols[left].start..symbols[left].start + symbols[left].n + symbols[right].n];
-            let Some(&token) = self.piece_to_id.get(s) else { return };
-            queue.push(Bigram { left, right, score: self.scores[token as usize], size: s.len() });
+        let try_add = |left: Option<usize>,
+                       right: Option<usize>,
+                       symbols: &[Sym],
+                       queue: &mut BinaryHeap<Bigram>,
+                       rev_merge: &mut HashMap<String, (usize, usize)>| {
+            let (Some(left), Some(right)) = (left, right) else {
+                return;
+            };
+            let s = &text
+                [symbols[left].start..symbols[left].start + symbols[left].n + symbols[right].n];
+            let Some(&token) = self.piece_to_id.get(s) else {
+                return;
+            };
+            queue.push(Bigram {
+                left,
+                right,
+                score: self.scores[token as usize],
+                size: s.len(),
+            });
             rev_merge.insert(s.to_string(), (left, right));
         };
 
@@ -379,7 +433,8 @@ impl Tokenizer {
         }
 
         while let Some(b) = queue.pop() {
-            if symbols[b.left].n == 0 || symbols[b.right].n == 0
+            if symbols[b.left].n == 0
+                || symbols[b.right].n == 0
                 || symbols[b.left].n + symbols[b.right].n != b.size
             {
                 continue;
@@ -390,8 +445,20 @@ impl Tokenizer {
             if let Some(nx) = symbols[b.right].next {
                 symbols[nx].prev = Some(b.left);
             }
-            try_add(symbols[b.left].prev, Some(b.left), &symbols, &mut queue, &mut rev_merge);
-            try_add(Some(b.left), symbols[b.left].next, &symbols, &mut queue, &mut rev_merge);
+            try_add(
+                symbols[b.left].prev,
+                Some(b.left),
+                &symbols,
+                &mut queue,
+                &mut rev_merge,
+            );
+            try_add(
+                Some(b.left),
+                symbols[b.left].next,
+                &symbols,
+                &mut queue,
+                &mut rev_merge,
+            );
         }
 
         // Walk the merged chain in order; each symbol splits on its own stack.
@@ -427,7 +494,9 @@ impl Tokenizer {
     pub fn decode_bytes(&self, ids: &[u32], special: bool) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         for &id in ids {
-            let Some(piece) = self.piece(id) else { continue };
+            let Some(piece) = self.piece(id) else {
+                continue;
+            };
             let ty = self.types[id as usize];
             if ty == TOKEN_TYPE_BYTE {
                 if let Some(hex) = piece.strip_prefix("<0x").and_then(|p| p.strip_suffix('>')) {
@@ -445,7 +514,11 @@ impl Tokenizer {
             }
             match self.kind {
                 // The piece text is the byte mapping's output: map it back.
-                Kind::Bpe => out.extend(piece.chars().filter_map(|c| self.byte_decoder.get(&c).copied())),
+                Kind::Bpe => out.extend(
+                    piece
+                        .chars()
+                        .filter_map(|c| self.byte_decoder.get(&c).copied()),
+                ),
                 Kind::Spm => out.extend_from_slice(piece.replace(ESCAPED_SPACE, " ").as_bytes()),
             }
         }
@@ -506,7 +579,10 @@ fn qwen_split(text: &str) -> Vec<&str> {
                 end = pos + 2;
             } else {
                 let n2 = at(pos + 2).map(|x| x.to_ascii_lowercase());
-                if matches!((n1, n2), (Some('r' | 'v'), Some('e')) | (Some('l'), Some('l'))) {
+                if matches!(
+                    (n1, n2),
+                    (Some('r' | 'v'), Some('e')) | (Some('l'), Some('l'))
+                ) {
                     end = pos + 3;
                 } else {
                     end = pos + 1;
@@ -517,7 +593,11 @@ fn qwen_split(text: &str) -> Vec<&str> {
             continue;
         }
         // [^\r\n\p{L}\p{N}]?\p{L}+ : an optional lead char, then a letter run.
-        if ch != '\r' && ch != '\n' && !ch.is_numeric() && (ch.is_alphabetic() || is_letter(at(pos + 1))) {
+        if ch != '\r'
+            && ch != '\n'
+            && !ch.is_numeric()
+            && (ch.is_alphabetic() || is_letter(at(pos + 1)))
+        {
             let mut p = pos + 1;
             while is_letter(at(p)) {
                 p += 1;
@@ -618,7 +698,11 @@ mod tests {
         );
         assert_eq!(t.encode("ab", false), vec![5]);
         // Without "▁ab" the merge stops at "▁" + "ab".
-        let t2 = tok(&["▁", "a", "b", "ab", "▁a"], &[0.0, 0.0, 0.0, -1.0, -2.0], &[1; 5]);
+        let t2 = tok(
+            &["▁", "a", "b", "ab", "▁a"],
+            &[0.0, 0.0, 0.0, -1.0, -2.0],
+            &[1; 5],
+        );
         assert_eq!(t2.encode("ab", false), vec![0, 3]);
     }
 
@@ -661,14 +745,21 @@ mod tests {
         }
         let t = Tokenizer::from_parts(pieces, scores, types, None, None, None);
         // 0xD3 0x81 is only valid UTF-8 as part of a longer sequence: bytes must survive.
-        assert_eq!(t.decode_bytes(&[0, 1, 2, 3], false), b" hi\xd3\x81".to_vec());
+        assert_eq!(
+            t.decode_bytes(&[0, 1, 2, 3], false),
+            b" hi\xd3\x81".to_vec()
+        );
         // A lone 0xD3 is invalid UTF-8, so as text it comes back as a replacement character.
         assert!(t.decode(&[2], false).contains('\u{FFFD}'));
     }
 
     #[test]
     fn decode_joins_bytes_and_drops_control_tokens() {
-        let t = tok(&["▁", "hi", "<s>"], &[0.0, 0.0, 0.0], &[1, 1, TOKEN_TYPE_CONTROL]);
+        let t = tok(
+            &["▁", "hi", "<s>"],
+            &[0.0, 0.0, 0.0],
+            &[1, 1, TOKEN_TYPE_CONTROL],
+        );
         assert_eq!(t.decode(&[2, 0, 1], false), " hi");
         assert_eq!(t.decode(&[2, 0, 1], true), "<s> hi");
     }
