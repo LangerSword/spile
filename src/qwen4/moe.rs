@@ -33,16 +33,38 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
 
     // Each picked expert runs its own SwiGLU over a row window of the stacked
     // tensors: expert e owns rows e * ffn_expert of gate/up, e * hidden of down.
-    let mut gate = vec![0.0f32; cfg.ffn_expert];
-    let mut up = vec![0.0f32; cfg.ffn_expert];
-    for (e, weight) in route(cfg, w, x) {
-        w.gate_exps.matvec_rows(e * cfg.ffn_expert, x, &mut gate);
-        w.up_exps.matvec_rows(e * cfg.ffn_expert, x, &mut up);
-        for (g, u) in gate.iter_mut().zip(up.iter()) {
-            *g = silu(*g) * u;
-        }
-        w.down_exps.matvec_rows(e * cfg.hidden, &gate, &mut down);
-        for (o, d) in out.iter_mut().zip(down.iter()) {
+    let picked = route(cfg, w, x);
+    // Two parallel regions across all experts; preserve route order for reduction.
+    let f = cfg.ffn_expert;
+    let hidden = cfg.hidden;
+    let dot = |t: &Qt, r: usize, input: &[f32]| {
+        let stride = t.ty().n_bytes_for(t.cols()).unwrap();
+        dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
+    };
+    let mut activated = vec![0.; picked.len() * f];
+    activated
+        .par_iter_mut()
+        .with_min_len(32)
+        .enumerate()
+        .for_each(|(i, y)| {
+            let row = picked[i / f].0 * f + i % f;
+            *y = silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x);
+        });
+    let mut outputs = vec![0.; picked.len() * hidden];
+    outputs
+        .par_iter_mut()
+        .with_min_len(64)
+        .enumerate()
+        .for_each(|(i, y)| {
+            let slot = i / hidden;
+            *y = dot(
+                &w.down_exps,
+                picked[slot].0 * hidden + i % hidden,
+                &activated[slot * f..(slot + 1) * f],
+            );
+        });
+    for ((_, weight), values) in picked.into_iter().zip(outputs.chunks_exact(hidden)) {
+        for (o, d) in out.iter_mut().zip(values) {
             *o += weight * d;
         }
     }
@@ -191,7 +213,7 @@ impl ExpertSource<'_> {
         }
         let size = self.cfg.ffn_expert * (self.layout.gate_row_bytes + self.layout.up_row_bytes)
             + self.cfg.hidden * self.layout.down_row_bytes;
-        if self.cache.fits(size) {
+        if self.cache.fits(size) && self.cache.admit(self.block, e) {
             let mut entry = Vec::with_capacity(size);
             copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
             cached_swiglu(self.cfg, &self.layout, &entry, x, gate, up, down);
@@ -226,6 +248,10 @@ pub fn forward_cached(
     cache: &mut ExpertCache,
     block: u16,
 ) -> Vec<f32> {
+    if !cache.fits(1) {
+        cache.streamed(cfg.n_experts_used.min(cfg.n_experts));
+        return forward(cfg, w, x);
+    }
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
 
@@ -238,7 +264,9 @@ pub fn forward_cached(
     };
     let mut gate = vec![0.0f32; cfg.ffn_expert];
     let mut up = vec![0.0f32; cfg.ffn_expert];
-    for (e, weight) in route(cfg, w, x) {
+    let picked = route(cfg, w, x);
+    src.cache.record(block, &picked);
+    for (e, weight) in picked {
         src.ffn(e, x, &mut gate, &mut up, &mut down);
         for (o, d) in out.iter_mut().zip(down.iter()) {
             *o += weight * d;

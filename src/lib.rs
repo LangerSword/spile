@@ -7,6 +7,7 @@ pub mod iq_tables;
 pub mod model;
 pub mod ops;
 pub mod prefetch;
+mod q8;
 pub mod quant;
 pub mod quant_avx512;
 pub mod qwen4;

@@ -175,6 +175,19 @@ impl Qt {
         let row_bytes = blocks_per_row * block_bytes;
         let data = self.data.as_slice();
         let ty = self.ty;
+        static INT8: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SPILE_INT8").as_deref() == Ok("1"));
+        if ty == GgmlType::Q8_0
+            && out.len() >= PAR_MIN_ROWS
+            && *INT8
+            && crate::q8::matvec(
+                &data[start * row_bytes..(start + out.len()) * row_bytes],
+                x,
+                out,
+            )
+        {
+            return;
+        }
         let dot = |r: usize| {
             dot_row(
                 ty,

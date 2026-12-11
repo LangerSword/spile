@@ -22,6 +22,8 @@ struct Entry {
 /// Keys are `(layer, expert)`. `get` refreshes an entry's recency; `insert`
 /// makes room by evicting the least recently used entries.
 pub struct ExpertCache {
+    affinity: Option<crate::prefetch::Prefetcher>,
+    ceiling: usize,
     budget: usize,
     used: usize,
     clock: u64,
@@ -35,6 +37,8 @@ impl ExpertCache {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
             budget: budget_bytes,
+            ceiling: budget_bytes,
+            affinity: None,
             used: 0,
             clock: 0,
             entries: HashMap::new(),
@@ -43,8 +47,42 @@ impl ExpertCache {
         }
     }
 
+    pub(crate) fn adaptive(&mut self, layers: usize, experts: usize) {
+        self.affinity = Some(crate::prefetch::Prefetcher::new(layers, experts));
+    }
+    pub(crate) fn record(&mut self, block: u16, picked: &[(usize, f32)]) {
+        if let Some(a) = self.affinity.as_mut() {
+            a.record(
+                block as usize,
+                &picked.iter().map(|p| p.0).collect::<Vec<_>>(),
+            );
+        }
+    }
+    pub(crate) fn admit(&self, block: u16, e: usize) -> bool {
+        self.affinity
+            .as_ref()
+            .is_none_or(|a| a.score(block as usize, e).unwrap_or(0.) >= 1.8)
+    }
+    /// Leave headroom for the OS. Recover slowly to avoid oscillating near the low watermark.
+    pub(crate) fn pressure(&mut self, available: usize, reserve: usize) {
+        if available < reserve {
+            self.budget = 0;
+        } else if available > reserve.saturating_add(256 << 20) {
+            self.budget = self
+                .ceiling
+                .min(self.budget.saturating_add(64 << 20))
+                .min(self.used.saturating_add((available - reserve) / 2));
+        } else {
+            self.budget = self.budget.min(self.used);
+        }
+        self.make_room(0);
+    }
     pub(crate) fn fits(&self, bytes: usize) -> bool {
         bytes <= self.budget
+    }
+
+    pub(crate) fn streamed(&mut self, n: usize) {
+        self.stats.misses += n as u64;
     }
 
     fn tick(&mut self) -> u64 {
@@ -79,17 +117,7 @@ impl ExpertCache {
             self.lru.remove(&old.last_used);
             self.used -= old.bytes.len();
         }
-        while self.used + bytes.len() > self.budget {
-            let Some((_, victim)) = self.lru.pop_first() else {
-                break;
-            };
-            let removed = self
-                .entries
-                .remove(&victim)
-                .expect("lru index mirrors entries");
-            self.used -= removed.bytes.len();
-            self.stats.evictions += 1;
-        }
+        self.make_room(bytes.len());
         self.used += bytes.len();
         self.lru.insert(stamp, key);
         self.entries.insert(
@@ -101,6 +129,20 @@ impl ExpertCache {
         );
     }
 
+    fn make_room(&mut self, extra: usize) {
+        while self.used > self.budget.saturating_sub(extra) {
+            let Some((_, key)) = self.lru.pop_first() else {
+                break;
+            };
+            self.used -= self
+                .entries
+                .remove(&key)
+                .expect("lru index mirrors entries")
+                .bytes
+                .len();
+            self.stats.evictions += 1;
+        }
+    }
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             bytes_used: self.used,
@@ -113,6 +155,23 @@ impl ExpertCache {
 mod tests {
     use super::*;
 
+    #[test]
+    fn adaptive_admission_and_pressure() {
+        let mut c = ExpertCache::new(1024);
+        c.adaptive(2, 3);
+        c.record(0, &[(1, 1.)]);
+        assert!(!c.admit(0, 1));
+        c.record(0, &[(1, 1.)]);
+        assert!(c.admit(0, 1));
+        assert!(!c.admit(1, 1));
+        c.insert(0, 1, vec![0; 1024]);
+        c.pressure(1, 2);
+        assert_eq!(c.stats().bytes_used, 0);
+        assert!(!c.fits(1));
+        c.pressure(1024 << 20, 2);
+        assert!(c.fits(1024));
+        assert!(!c.fits(1025));
+    }
     #[test]
     fn evicts_the_least_recently_used_entry_first() {
         let mut cache = ExpertCache::new(12);

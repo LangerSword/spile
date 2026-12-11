@@ -52,6 +52,11 @@ pub fn take_times() -> [f64; 3] {
 /// full-attention block, a DeltaNet state for every recurrent block, the
 /// recent token history PLE hashes, and the expert cache the MoE reads through.
 pub struct ModelState {
+    // Speculative first-layer state is private until both verifier and caller agree.
+    prefix: Option<(u32, deltanet::DeltaState, Vec<f32>)>,
+    reused: usize,
+    draft: Option<super::mtp::Draft>,
+    failed: bool,
     capacity: usize,
     layers: Vec<LayerState>,
     /// The last `ple_ngram` tokens, oldest first: what PLE hashes for the
@@ -65,11 +70,76 @@ pub struct ModelState {
 
 /// One block's carry-over: exactly one of the two, matching the layer kind.
 enum LayerState {
+    #[cfg(feature = "gpu")]
+    Vulkan(Box<crate::gpu::Delta>),
     Recurrent(deltanet::DeltaState),
     Attention(attention::AttnCache),
 }
 
 impl ModelState {
+    pub fn reused_prefixes(&self) -> usize {
+        self.reused
+    }
+    pub fn enable_mtp(&mut self, model: &Qwen4Model, half: bool) -> Result<(), &'static str> {
+        if !self.tokens.is_empty() {
+            return Err("MTP must start at position zero");
+        }
+        self.draft = Some(super::mtp::Draft::new(model, self.capacity, half)?);
+        Ok(())
+    }
+    pub fn draft_stats(&self) -> Option<&crate::spec::AcceptStats> {
+        self.draft.as_ref().map(|d| &d.stats)
+    }
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.failed {
+            Err("DeltaNet device state lost; restart sequence on CPU")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Place whole recurrent blocks before the first token. Weights and history share one device.
+    #[cfg(feature = "gpu")]
+    pub fn offload_delta(
+        &mut self,
+        model: &Qwen4Model,
+        mut budget: usize,
+    ) -> Result<usize, String> {
+        if !self.tokens.is_empty() {
+            return Err("cannot migrate a live sequence".into());
+        }
+        let (dev, queue) = crate::gpu::open()?;
+        let mut plans = vec![];
+        for (i, layer) in model.layers.iter().take(self.layers.len()).enumerate() {
+            let Some(w) = &layer.linear else { continue };
+            let Some(bytes) = crate::gpu::Delta::bytes(&model.cfg, w) else {
+                continue;
+            };
+            if bytes > budget {
+                continue;
+            }
+            match crate::gpu::Delta::new(&model.cfg, w, &dev, &queue) {
+                Ok(plan) => {
+                    plans.push((i, plan));
+                    budget -= bytes;
+                }
+                // Keep the blocks placed so far; a low-VRAM box gets partial
+                // residency instead of none.
+                Err(e) => {
+                    eprintln!("DeltaNet placement stopped at layer {i}: {e}");
+                    break;
+                }
+            }
+        }
+        let n = plans.len();
+        if n == 0 {
+            return Err("no recurrent block fits".into());
+        }
+        for (i, plan) in plans {
+            self.layers[i] = LayerState::Vulkan(Box::new(plan));
+        }
+        Ok(n)
+    }
     /// A fresh state for one sequence: `ctx` positions of KV cache per
     /// full-attention block, zeroed DeltaNet states, empty token history and
     /// the default expert cache.
@@ -85,12 +155,23 @@ impl ModelState {
 
     /// Persistent attention payload only, excluding scratch, recurrent state and weights.
     pub fn kv_bytes(cfg: &super::Qwen4Config, ctx: usize, half: bool) -> Option<usize> {
+        Self::kv_bytes_with_mtp(cfg, ctx, half, false)
+    }
+    pub fn kv_bytes_with_mtp(
+        cfg: &super::Qwen4Config,
+        ctx: usize,
+        half: bool,
+        mtp: bool,
+    ) -> Option<usize> {
         let row = cfg
             .n_kv_heads
             .checked_mul(cfg.head_dim)?
             .checked_mul(if half { 4 } else { 8 })?;
         let mut bytes = 0usize;
-        for i in 0..cfg.n_layers.checked_sub(cfg.n_nextn)? {
+        for i in 0..cfg
+            .n_layers
+            .checked_sub(if mtp { 0 } else { cfg.n_nextn })?
+        {
             if cfg.layer_kind(i) == LayerKind::Attention {
                 let ratio = cfg.compress_ratios.get(i).copied().unwrap_or(0) as usize;
                 let pools = ctx.checked_div(ratio).unwrap_or(0).checked_add(1)?;
@@ -113,11 +194,17 @@ impl ModelState {
                 }
             })
             .collect();
+        let mut expert_cache = ExpertCache::new(expert_cache_bytes);
+        expert_cache.adaptive(cfg.n_layers, cfg.n_experts);
         Self {
             capacity: ctx,
+            failed: false,
+            draft: None,
+            prefix: None,
+            reused: 0,
             layers,
             tokens: Vec::with_capacity(cfg.ple_ngram.max(1)),
-            expert_cache: ExpertCache::new(expert_cache_bytes),
+            expert_cache,
             ple_conv: ple::PleConvState::new(cfg),
         }
     }
@@ -125,6 +212,12 @@ impl ModelState {
     /// Hit/miss counters of the expert cache so far.
     pub fn expert_cache_stats(&self) -> crate::cache::CacheStats {
         self.expert_cache.stats()
+    }
+
+    /// Shrink (or slowly regrow) the expert-cache budget for the caller's
+    /// available-memory figure, keeping `reserve` bytes for the OS.
+    pub fn expert_cache_pressure(&mut self, available: usize, reserve: usize) {
+        self.expert_cache.pressure(available, reserve);
     }
 }
 
@@ -220,6 +313,9 @@ fn step(
     project: bool,
 ) -> Vec<f32> {
     let cfg = &model.cfg;
+    if st.failed {
+        return Vec::new();
+    }
     assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
     assert!(pos < st.capacity, "position past the context");
     assert_eq!(
@@ -228,6 +324,10 @@ fn step(
         "the state belongs to another model"
     );
 
+    let proposal = st
+        .draft
+        .as_mut()
+        .and_then(|d| d.propose(model, token, project));
     // The PLE token window: the last `ple_ngram` tokens, oldest first. Pushed
     // before the blocks run, so the window ends at the current token.
     let window = cfg.ple_ngram.max(1);
@@ -244,6 +344,15 @@ fn step(
     for s in stream.chunks_exact_mut(cfg.hidden) {
         s.copy_from_slice(&emb);
     }
+    let mut skip = 0;
+    if let Some((id, recurrent, residual)) = st.prefix.take() {
+        if id == token && sink.is_none() {
+            st.layers[0] = LayerState::Recurrent(recurrent);
+            stream = residual;
+            skip = 1;
+            st.reused += 1;
+        }
+    }
 
     // 2. Every block, in order.
     // The MTP head is a separate block at the end: the lm-head forward runs
@@ -253,7 +362,7 @@ fn step(
     if let Some(sink) = sink.as_mut() {
         sink(Stage::HcInit, 0, &stream);
     }
-    for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
+    for (i, layer) in model.layers.iter().enumerate().take(n_decoder).skip(skip) {
         let t_attn = prof.then(Instant::now);
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
@@ -273,6 +382,14 @@ fn step(
             sink(Stage::AttnMix, i, &x);
         }
         let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
+            #[cfg(feature = "gpu")]
+            (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
+                let Some(y) = plan.run(layer.linear.as_ref().unwrap(), &x) else {
+                    st.failed = true;
+                    return Vec::new();
+                };
+                y
+            }
             (LayerState::Attention(cache), LayerKind::Attention) => {
                 let w = layer
                     .full
@@ -320,6 +437,9 @@ fn step(
     }
 
     if !project {
+        if let Some(d) = &mut st.draft {
+            d.commit(stream);
+        }
         return Vec::new();
     }
     // 3. The output hyper-connection mixes the streams once more
@@ -327,11 +447,54 @@ fn step(
     //    lm head projects to the vocabulary.
     let t_head = prof.then(Instant::now);
     let x = hc::mix(cfg, &model.output_hc, &stream);
+    if let Some(d) = &mut st.draft {
+        d.commit(stream);
+    }
     if let Some(sink) = sink.as_mut() {
         sink(Stage::ResultNorm, pos, &x);
     }
     let mut logits = vec![0.0f32; cfg.vocab];
-    model.output.matvec(&x, &mut logits);
+    // Overlap a predicted token's first block with verification. A cloned
+    // recurrence makes rejection a drop, not a replay of the full context.
+    let speculative = if let (Some(id), Some(LayerState::Recurrent(state))) =
+        (proposal, st.layers.first())
+    {
+        if pos + 1 < st.capacity && sink.is_none() && !cfg.ple_layers.contains(&0) {
+            let (_, prefix) = rayon::join(
+                || model.output.matvec(&x, &mut logits),
+                || {
+                    let mut trial = state.clone();
+                    let layer = &model.layers[0];
+                    let mut e = vec![0.; cfg.hidden];
+                    model.token_embd.row(id as usize, &mut e);
+                    let mut r = e.repeat(cfg.hc_count);
+                    let input = hc::mix(cfg, &layer.hc_attn, &r);
+                    let y =
+                        deltanet::forward(cfg, layer.linear.as_ref().unwrap(), &input, &mut trial);
+                    r = hc::apply(cfg, &layer.hc_attn, &r, &y);
+                    let input = hc::mix(cfg, &layer.hc_ffn, &r);
+                    let y = moe::forward(cfg, &layer.moe, &input);
+                    (id, trial, hc::apply(cfg, &layer.hc_ffn, &r, &y))
+                },
+            );
+            Some(prefix)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if speculative.is_none() {
+        model.output.matvec(&x, &mut logits);
+    }
+    if let (Some(d), Some(candidate)) = (&mut st.draft, proposal) {
+        let target = crate::model::argmax(&logits) as u32;
+        if target == candidate {
+            st.prefix = speculative;
+        }
+        d.stats
+            .record(crate::spec::verify_greedy(&[candidate], &[target]), 1);
+    }
     if let Some(t0) = t_head {
         times().lock().unwrap()[2] += t0.elapsed().as_secs_f64();
     }
@@ -536,7 +699,7 @@ mod tests {
     fn attn_len(st: &ModelState, i: usize) -> usize {
         match &st.layers[i] {
             LayerState::Attention(c) => c.len(),
-            LayerState::Recurrent(_) => panic!("layer {i} is not a full-attention block"),
+            _ => panic!("layer {i} is not a full-attention block"),
         }
     }
 
@@ -544,7 +707,7 @@ mod tests {
     fn recurring(st: &ModelState, i: usize) -> String {
         match &st.layers[i] {
             LayerState::Recurrent(s) => format!("{s:?}"),
-            LayerState::Attention(_) => panic!("layer {i} is not a recurrent block"),
+            _ => panic!("layer {i} is not a CPU recurrent block"),
         }
     }
 

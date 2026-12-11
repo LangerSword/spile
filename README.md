@@ -121,6 +121,35 @@ The harness stops its child below 1024 MiB available or after 600 seconds
 by default. Anonymous RSS excludes file-backed weight pages. A short run
 does not establish long-context stability.
 
+## Five performance paths (all opt-in, CPU remains the default)
+
+1. **Vulkan DeltaNet** (`SPILE_DELTA_MB=1024`, needs `--features gpu`): whole
+   recurrent blocks — projections, conv history and delta state — stay on the
+   GPU across tokens. Token ids matched CPU in hardware tests, but per-layer
+   synchronization made it slower than CPU on both test laptops (clean remote
+   run: 2.51 vs 4.69 tok/s). Placement is partial: blocks placed before an
+   out-of-memory stop stay resident, the rest run on CPU.
+2. **Parallel streamed MoE**: with `--expert-cache-mb 0`, all routed experts
+   run in two rayon regions (gate/up, then down) instead of one expert at a
+   time; reduction stays in route order so results are unchanged.
+3. **Q8 activation packing** (`SPILE_INT8=1`): experimental. It changed
+   generated tokens and was not faster in tests; kept as a research switch,
+   off by default.
+4. **One-step MTP drafting** (`SPILE_MTP=1`): the NextN block drafts one token
+   from an independent KV cache; the full model verifies it by argmax, so
+   output ids are unchanged (14/24 drafts accepted on the test prompt). A
+   speculative first-block prefix is reused when the draft is accepted and
+   discarded on rejection. At draft depth 1, draft+verify still costs more
+   than it saves — measurement mode, not a default speedup.
+5. **Adaptive expert cache**: experts are admitted only after repeated use
+   (EMA affinity per layer/expert), and the cache budget shrinks under memory
+   pressure (keeping a 256 MiB reserve) and regrows slowly. The cache is
+   transparent: hit or miss, results are identical.
+
+The 6.3 tok/s figure in the Speed section is llama.cpp on the same box, not
+a spile baseline; the previous spile baseline is the 4.06 tok/s session
+recorded there.
+
 ## Roadmap
 
 GPU attention and expert kernels, additional quant types and serving with tool calls.

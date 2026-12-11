@@ -359,6 +359,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
+    #[ignore = "requires Vulkan hardware"]
+    fn vulkan_sequence_matches_cpu() {
+        let (dev, queue) = crate::gpu::open().unwrap();
+        for width in [2, 128] {
+            let mut c = cfg();
+            c.ssm_state = width;
+            c.ssm_inner = 4 * width;
+            let mut w = weights(&c);
+            w.norm = vec![0.7; width];
+            let rows = w.conv1d.rows();
+            w.conv1d = qt(rows, 4, &[0.1, -0.2, 0.3, 1.0].repeat(rows));
+            let mut gpu = crate::gpu::Delta::new(&c, &w, &dev, &queue).unwrap();
+            let mut cpu = DeltaState::new(&c, 0);
+            for i in 0..32 {
+                let x = [(i as f32 * 0.7).sin(), 0.6];
+                let a = forward(&c, &w, &x, &mut cpu);
+                let b = gpu.run(&w, &x).unwrap();
+                for (l, r) in a.iter().zip(b) {
+                    assert!(
+                        (l - r).abs() < 0.001 * (1. + l.abs()),
+                        "{width} {i} {l} {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn forward_is_hidden_wide_and_state_has_the_expected_size() {
         let cfg = cfg();
         let w = weights(&cfg);

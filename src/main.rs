@@ -270,6 +270,24 @@ fn context_counts_only_consumed_tokens() {
     assert!(positions(&[1, 2], 3, usize::MAX, 3).is_err());
 }
 
+/// `MemAvailable` from `/proc/meminfo` in bytes, or `None` where unreadable
+/// (the expert-cache pressure shrink then simply does not run).
+fn mem_available() -> Option<usize> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    kb.checked_mul(1024)
+}
+
+/// Bytes kept free for the OS when shrinking the expert cache under pressure.
+const CACHE_RESERVE: usize = 256 << 20;
+
+fn apply_cache_pressure(st: &mut spile::qwen4::block::ModelState) {
+    if let Some(available) = mem_available() {
+        st.expert_cache_pressure(available, CACHE_RESERVE);
+    }
+}
+
 /// Bind every Qwen4 tensor through the mapping, then optionally run a forward.
 fn load_qwen4(
     path: &Path,
@@ -333,7 +351,8 @@ fn load_qwen4(
         .parse::<usize>()?
         .checked_mul(1 << 20)
         .ok_or("KV budget overflow")?;
-    let bytes = spile::qwen4::block::ModelState::kv_bytes(&model.cfg, ctx, half)
+    let mtp = std::env::var("SPILE_MTP").as_deref() == Ok("1");
+    let bytes = spile::qwen4::block::ModelState::kv_bytes_with_mtp(&model.cfg, ctx, half, mtp)
         .ok_or("KV size overflow")?;
     eprintln!(
         "KV + index: {bytes} bytes for {ctx} positions ({})",
@@ -371,24 +390,39 @@ fn load_qwen4(
             .ok_or("expert cache size overflow")?,
         half,
     );
+    if mtp {
+        st.enable_mtp(&model, half)?;
+    }
+    if let Ok(value) = std::env::var("SPILE_DELTA_MB") {
+        let bytes = value
+            .parse::<usize>()?
+            .checked_mul(1 << 20)
+            .ok_or("DeltaNet budget overflow")?;
+        if bytes > 0 {
+            #[cfg(feature = "gpu")]
+            match st.offload_delta(&model, bytes) {
+                Ok(n) => eprintln!("Vulkan DeltaNet: {n} resident layers"),
+                Err(e) => eprintln!("DeltaNet on CPU: {e}"),
+            }
+            #[cfg(not(feature = "gpu"))]
+            eprintln!("DeltaNet on CPU: build with --features gpu");
+        }
+    }
     spile::qwen4::block::take_times();
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
     for &t in &tokens {
+        apply_cache_pressure(&mut st);
         if !dump_stages && pos + 1 < tokens.len() {
             spile::qwen4::block::prefill_token(&model, t, pos, &mut st);
+            st.check()?;
             pos += 1;
             continue;
         }
-        next = spile::model::argmax(&run_forward(
-            &model,
-            t,
-            pos,
-            &mut st,
-            dump_stages,
-            &mut stage_sink,
-        )) as u32;
+        let logits = run_forward(&model, t, pos, &mut st, dump_stages, &mut stage_sink);
+        st.check()?;
+        next = spile::model::argmax(&logits) as u32;
         pos += 1;
     }
     let mut ids: Vec<u32> = tokens.clone();
@@ -396,6 +430,7 @@ fn load_qwen4(
     let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
     let decode = std::time::Instant::now();
     for i in 0..n_new {
+        apply_cache_pressure(&mut st);
         ids.push(next);
         use std::io::Write;
         std::io::stdout()
@@ -406,6 +441,7 @@ fn load_qwen4(
             break;
         }
         let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
+        st.check()?;
         if debug_margin {
             let mut order: Vec<usize> = (0..logits.len()).collect();
             order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -431,6 +467,10 @@ fn load_qwen4(
     }
     println!();
     let s = st.expert_cache_stats();
+    if let Some(a) = st.draft_stats() {
+        eprintln!("Speculative first blocks reused: {}", st.reused_prefixes());
+        eprintln!("MTP verified: {}/{} accepted", a.accepted(), a.drafted());
+    }
     println!(
         "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",
         pos as f64 / secs, s.hits, s.misses, s.evictions, s.bytes_used / (1024 * 1024)

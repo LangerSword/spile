@@ -18,6 +18,19 @@ fn weight(i:u32)->f32 {
         let b=i/32u*34u;
         return half_at(b)*signed_byte(b+2u+i%32u);
     }
+    if KIND==5u {
+        let base=i/256u*176u;
+        let j=i/32u%8u;
+        let l=i%32u;
+        let a=byte(base+4u+j%4u);
+        let m=byte(base+8u+j%4u);
+        let packed_scale=byte(base+12u+j%4u);
+        let sc=select(a&63u,(packed_scale&15u)|((a>>6u)<<4u),j>=4u);
+        let mn=select(m&63u,(packed_scale>>4u)|((m>>6u)<<4u),j>=4u);
+        let low=(byte(base+48u+j/2u*32u+l)>>(j%2u*4u))&15u;
+        let high=(byte(base+16u+l)>>j)&1u;
+        return half_at(base)*f32(sc)*f32(low+16u*high)-half_at(base+2u)*f32(mn);
+    }
     let b=i/256u*210u;
     let h=i/128u%2u;
     let g=i/32u%4u;
