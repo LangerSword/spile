@@ -337,6 +337,65 @@ mod tests {
         assert!(y.iter().all(|v| v.is_finite()), "{y:?}");
     }
 
+    /// Two key heads, four value heads: value head `h` must read key head
+    /// `h % n_k_heads` (tiled), not `h / 2` (grouped).
+    ///
+    /// The HF reference keeps V heads grouped (`repeat_interleave`, so value
+    /// head `h` reads key head `h // n_v_per_k`), but the GGUF converter that
+    /// produced the checkpoint permutes every V-indexed tensor into tiled
+    /// order (`_LinearAttentionVReorderBase` in llama.cpp's conversion/qwen.py),
+    /// and the fused gdn op indexes `k` by `v_head % n_k_heads`
+    /// (ggml/src/ggml-cpu/ops.cpp). spile reads GGUF, so tiled is the layout it
+    /// sees.
+    ///
+    /// Key head 0 is the only nonzero key, so only the value heads that read
+    /// it may leave a nonzero state behind.
+    #[test]
+    fn value_heads_read_key_head_h_modulo_n_k() {
+        let cfg = cfg(); // 2 key heads, 4 value heads, head width 2
+        let d = Dims::of(&cfg);
+        // Every qkv_gate row reads input 0: row r is [1, 0] for the rows set.
+        let mut qkv = vec![0.0f32; (2 * d.key_dim + 2 * d.value_dim) * d.hidden];
+        let mut set = |row: usize| qkv[row * d.hidden] = 1.0;
+        // q and k: key head 0 reads input 0; key head 1 reads nothing.
+        set(0);
+        set(d.key_dim);
+        // v: every value head writes into its first dimension.
+        for h in 0..d.n_v_heads {
+            set(2 * d.key_dim + h * d.head_dim);
+        }
+        for row in 2 * d.key_dim + d.value_dim..2 * d.key_dim + 2 * d.value_dim {
+            set(row); // gate, it only scales the output
+        }
+        let mut conv = vec![0.0; d.conv_dim * d.conv_k];
+        for c in 0..d.conv_dim {
+            conv[c * d.conv_k + d.conv_k - 1] = 1.0; // pass the current input
+        }
+        let w = LinearAttn {
+            qkv_gate: qt(2 * d.key_dim + 2 * d.value_dim, d.hidden, &qkv),
+            conv1d: qt(d.conv_dim, d.conv_k, &conv),
+            a: vec![0.0; d.n_v_heads], // unit decay
+            beta_alpha: qt(2 * d.n_v_heads, d.hidden, &vec![0.0; 2 * d.n_v_heads * d.hidden]),
+            dt_bias: vec![0.0; d.n_v_heads],
+            norm: vec![1.0; d.head_dim],
+            out: qt(d.hidden, d.value_dim, &vec![0.0; d.hidden * d.value_dim]),
+        };
+        let mut st = DeltaState::new(&cfg, 0);
+        forward(&cfg, &w, &[1.0, 1.0], &mut st);
+
+        // The state starts at zero, beta = sigmoid(0) = 0.5 and decay = 1, so
+        // each state is k_h (x) (0.5 v_h): exactly zero for a value head whose
+        // key head is zero.
+        let head = |h: usize| &st.s[h * d.head_dim * d.head_dim..(h + 1) * d.head_dim * d.head_dim];
+        let seen: Vec<usize> = (0..d.n_v_heads).filter(|&h| head(h)[0] != 0.0).collect();
+        assert_eq!(seen, vec![0, 2], "key head 0 serves value heads 0 and 2");
+        // The two value heads of one key head see the identical key.
+        assert_eq!(head(0), head(2));
+        for h in [1usize, 3] {
+            assert!(head(h).iter().all(|v| *v == 0.0), "value head {h} must not see key head 0");
+        }
+    }
+
     #[test]
     fn the_state_evolves_deterministically() {
         let cfg = cfg();
