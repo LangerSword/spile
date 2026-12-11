@@ -133,7 +133,7 @@ impl Qt {
     /// tensors that stack several matrices (experts) along the row axis.
     pub fn matvec_rows(&self, start: usize, x: &[f32], out: &mut [f32]) {
         /// Below this row count the thread hand-off costs more than it saves.
-        const PAR_MIN_ROWS: usize = 1024;
+        const PAR_MIN_ROWS: usize = 256;
         assert_eq!(x.len(), self.cols, "matvec input has the wrong length");
         assert!(
             start + out.len() <= self.rows,

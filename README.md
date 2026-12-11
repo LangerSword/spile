@@ -61,6 +61,14 @@ Measured on stories15M over the session: 1556 ms -> 195 ms (8x) from fused
 dequant dots, AVX2 kernels and rayon. Numbers are for this machine; nothing is
 claimed without a run.
 
+On the real Qwen4 35B-A3B checkpoint (i5-11400H, 15 GiB RAM, 1 GiB expert
+cache) `SPILE_PROFILE=1` splits one token roughly 46% attention half, 47% MoE,
+6% head; generation went 0.53 -> 4.06 tok/s over one session by reusing the
+fused AVX2 kernels for cached experts, row-parallelizing from 256 rows up, and
+running the delta-rule heads in parallel. llama.cpp on the same box does
+6.3 tok/s; the gap is the remaining scalar work (delta rule inner loops, the
+expert-entry copies).
+
 ## Usage
 
 ```sh
@@ -69,6 +77,7 @@ cargo build --release
 spile inspect model.gguf --metadata --tensors
 spile forward model.gguf -p "Once upon a time" -n 32
 spile forward model.gguf --tokens 1,9038,2501 -n 32 --ctx 512 --mmap
+spile qwen4 model.gguf -p "Once upon a time" -n 32 --expert-cache-mb 4096
 ```
 
 `SPILE_PROFILE=1` prints per-phase timings for the forward pass;

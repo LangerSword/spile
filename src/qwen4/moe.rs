@@ -2,9 +2,10 @@
 
 use crate::cache::ExpertCache;
 use crate::ops::{silu, softmax};
-use crate::quant::{dequantize, GgmlType};
+use crate::quant::{dot_row, GgmlType};
 use crate::qwen4::{Moe, Qwen4Config};
 use crate::tensor::Qt;
+use rayon::prelude::*;
 
 /// `1 / (1 + e^-x)`.
 fn sigmoid(x: f32) -> f32 {
@@ -125,25 +126,21 @@ fn copy_expert_rows(
     buf.extend_from_slice(&w.down_exps.data()[start..start + cfg.hidden * layout.down_row_bytes]);
 }
 
-/// `out[r] = dot(row r of `rows`, x)`, dequantizing the row blocks first: the
-/// same per-block arithmetic as `Qt::matvec_rows`, over cached bytes.
+/// `out[r] = dot(row r of `rows`, x)`, over cached bytes: the same fused
+/// per-block kernel and row parallelism as `Qt::matvec_rows`.
 fn matvec_bytes(ty: GgmlType, rows: &[u8], x: &[f32], out: &mut [f32]) {
+    /// Below this row count the thread hand-off costs more than it saves.
+    const PAR_MIN_ROWS: usize = 256;
     let (block_elems, block_bytes) = ty.block();
     let row_bytes = (x.len() / block_elems) * block_bytes;
-    let mut row = vec![0.0f32; x.len()];
-    let n_out = out.len();
-    for (r, o) in out.iter_mut().enumerate() {
-        let src = &rows[r * row_bytes..(r + 1) * row_bytes];
-        dequantize(ty, src, &mut row).expect("cached rows are whole blocks");
-        *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
-        if !o.is_finite() {
-            let bad_row = row.iter().position(|v| !v.is_finite());
-            let bad_x = x.iter().position(|v| !v.is_finite());
-            let max_row = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let max_x = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-            eprintln!(
-                "PROBE ty {ty:?} r {r}/{n_out} out {o} | row: bad {bad_row:?} max {max_row:.3e} | x: bad {bad_x:?} max {max_x:.3e}"
-            );
+    let dot = |r: usize| dot_row(ty, &rows[r * row_bytes..(r + 1) * row_bytes], x);
+    if out.len() >= PAR_MIN_ROWS {
+        out.par_iter_mut()
+            .enumerate()
+            .for_each(|(r, o)| *o = dot(r));
+    } else {
+        for (r, o) in out.iter_mut().enumerate() {
+            *o = dot(r);
         }
     }
 }

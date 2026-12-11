@@ -27,6 +27,7 @@
 
 use crate::ops::silu;
 use crate::qwen4::{LinearAttn, Qwen4Config};
+use rayon::prelude::*;
 
 /// The shapes of one DeltaNet block, all derived from the config.
 #[derive(Debug, Clone, Copy)]
@@ -186,31 +187,35 @@ pub fn forward(cfg: &Qwen4Config, w: &LinearAttn, x: &[f32], st: &mut DeltaState
         decay[h] = (w.a[h] * softplus(ba[d.n_v_heads + h] + w.dt_bias[h])).exp();
     }
 
-    // 5. The delta rule, one value head at a time.
+    // 5. The delta rule, one value head at a time. Heads are independent
+    //    (their own state slice, their own output slice), so they run in
+    //    parallel.
     let mut out = vec![0.0f32; d.value_dim];
-    for h in 0..d.n_v_heads {
-        let kh = h % d.n_k_heads;
-        let k_h = &k[kh * d.head_dim..(kh + 1) * d.head_dim];
-        let q_h = &q[kh * d.head_dim..(kh + 1) * d.head_dim];
-        let v_h = &v[h * d.head_dim..(h + 1) * d.head_dim];
-        let m = &mut st.s[h * d.head_dim * d.head_dim..(h + 1) * d.head_dim * d.head_dim];
-        for s in m.iter_mut() {
-            *s *= decay[h];
-        }
-        let beta_h = beta[h];
-        let out_h = &mut out[h * d.head_dim..(h + 1) * d.head_dim];
-        for (j, (vj, o)) in v_h.iter().zip(out_h.iter_mut()).enumerate() {
-            let row = &mut m[j * d.head_dim..(j + 1) * d.head_dim];
-            // What the state already predicts for value j: S^T k.
-            let mem: f32 = row.iter().zip(k_h).map(|(s, kk)| s * kk).sum();
-            let delta = (vj - mem) * beta_h;
-            for (s, kk) in row.iter_mut().zip(k_h) {
-                *s += delta * kk;
+    let hd2 = d.head_dim * d.head_dim;
+    st.s.par_chunks_mut(hd2)
+        .zip(out.par_chunks_mut(d.head_dim))
+        .enumerate()
+        .for_each(|(h, (m, out_h))| {
+            let kh = h % d.n_k_heads;
+            let k_h = &k[kh * d.head_dim..(kh + 1) * d.head_dim];
+            let q_h = &q[kh * d.head_dim..(kh + 1) * d.head_dim];
+            let v_h = &v[h * d.head_dim..(h + 1) * d.head_dim];
+            for s in m.iter_mut() {
+                *s *= decay[h];
             }
-            // Read the output out of the updated state: q^T S.
-            *o = row.iter().zip(q_h).map(|(s, qq)| s * qq).sum();
-        }
-    }
+            let beta_h = beta[h];
+            for (j, (vj, o)) in v_h.iter().zip(out_h.iter_mut()).enumerate() {
+                let row = &mut m[j * d.head_dim..(j + 1) * d.head_dim];
+                // What the state already predicts for value j: S^T k.
+                let mem: f32 = row.iter().zip(k_h).map(|(s, kk)| s * kk).sum();
+                let delta = (vj - mem) * beta_h;
+                for (s, kk) in row.iter_mut().zip(k_h) {
+                    *s += delta * kk;
+                }
+                // Read the output out of the updated state: q^T S.
+                *o = row.iter().zip(q_h).map(|(s, qq)| s * qq).sum();
+            }
+        });
 
     // 6. Gated RMS norm per value head, then back to the hidden size.
     //    The gate is a sigmoid, not a silu: Qwen4 is the one place the reference

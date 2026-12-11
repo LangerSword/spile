@@ -29,6 +29,25 @@
 use crate::cache::ExpertCache;
 use crate::qwen4::{attention, deltanet, hc, moe, ple, LayerKind, Qwen4Model};
 
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// Phase timings for `SPILE_PROFILE`, in seconds: attention half, MoE half,
+/// output head. Accumulated across positions and reset when read.
+static TIMES: OnceLock<Mutex<[f64; 3]>> = OnceLock::new();
+
+fn times() -> &'static Mutex<[f64; 3]> {
+    TIMES.get_or_init(|| Mutex::new([0.0; 3]))
+}
+
+/// Read and reset the phase timers: `[attn, moe, head]` seconds.
+pub fn take_times() -> [f64; 3] {
+    let mut t = times().lock().unwrap();
+    let out = *t;
+    *t = [0.0; 3];
+    out
+}
+
 /// Per-layer carry-over of one sequence: a growing KV cache for every
 /// full-attention block, a DeltaNet state for every recurrent block, the
 /// recent token history PLE hashes, and the expert cache the MoE reads through.
@@ -187,10 +206,12 @@ pub fn forward_with_stages(
     // The MTP head is a separate block at the end: the lm-head forward runs
     // only the decoder layers (the reference ignores `mtp.*` in ForCausalLM).
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
+    let prof = std::env::var_os("SPILE_PROFILE").is_some();
     if let Some(sink) = sink.as_mut() {
         sink(Stage::HcInit, 0, &stream);
     }
     for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
+        let t_attn = prof.then(Instant::now);
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
             let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos, &mut st.ple_conv);
@@ -234,6 +255,7 @@ pub fn forward_with_stages(
         }
 
         // The MoE half: the same mix / run / apply.
+        let t_ffn = prof.then(Instant::now);
         let x = hc::mix(cfg, &layer.hc_ffn, &stream);
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnMix, i, &x);
@@ -246,17 +268,27 @@ pub fn forward_with_stages(
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnCombine, i, &stream);
         }
+        if let (Some(t0), Some(t1)) = (t_attn, t_ffn) {
+            let now = Instant::now();
+            let mut t = times().lock().unwrap();
+            t[0] += (t1 - t0).as_secs_f64();
+            t[1] += (now - t1).as_secs_f64();
+        }
     }
 
     // 3. The output hyper-connection mixes the streams once more
     //    (`hyper_connection_mixer`, built without the inject half), then the
     //    lm head projects to the vocabulary.
+    let t_head = prof.then(Instant::now);
     let x = hc::mix(cfg, &model.output_hc, &stream);
     if let Some(sink) = sink.as_mut() {
         sink(Stage::ResultNorm, pos, &x);
     }
     let mut logits = vec![0.0f32; cfg.vocab];
     model.output.matvec(&x, &mut logits);
+    if let Some(t0) = t_head {
+        times().lock().unwrap()[2] += t0.elapsed().as_secs_f64();
+    }
     if let Some(sink) = sink.as_mut() {
         sink(Stage::ResultOutput, pos, &logits);
     }

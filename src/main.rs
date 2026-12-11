@@ -297,6 +297,7 @@ fn load_qwen4(
 
     let mut st =
         spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
+    spile::qwen4::block::take_times();
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
@@ -344,6 +345,18 @@ fn load_qwen4(
         "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",
         pos as f64 / secs, s.hits, s.misses, s.evictions, s.bytes_used / (1024 * 1024)
     );
+    if std::env::var_os("SPILE_PROFILE").is_some() {
+        let t = spile::qwen4::block::take_times();
+        let total: f64 = t.iter().sum();
+        eprintln!("profile over {pos} forwards ({:.0} ms):", total * 1e3);
+        for (name, v) in ["attn", "moe", "head"].iter().zip(t) {
+            eprintln!(
+                "  {name:8} {:8.1} ms {:5.1}%",
+                v * 1e3,
+                100.0 * v / total.max(1e-9)
+            );
+        }
+    }
     Ok(())
 }
 
