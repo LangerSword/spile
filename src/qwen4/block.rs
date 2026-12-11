@@ -111,7 +111,10 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
     }
 
     // 2. Every block, in order.
-    for (i, layer) in model.layers.iter().enumerate() {
+    // The MTP head is a separate block at the end: the lm-head forward runs
+    // only the decoder layers (the reference ignores `mtp.*` in ForCausalLM).
+    let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
+    for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
             let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos, &mut st.ple_conv);
