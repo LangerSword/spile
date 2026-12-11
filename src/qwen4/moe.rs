@@ -107,10 +107,20 @@ fn matvec_bytes(ty: GgmlType, rows: &[u8], x: &[f32], out: &mut [f32]) {
     let (block_elems, block_bytes) = ty.block();
     let row_bytes = (x.len() / block_elems) * block_bytes;
     let mut row = vec![0.0f32; x.len()];
+    let n_out = out.len();
     for (r, o) in out.iter_mut().enumerate() {
         let src = &rows[r * row_bytes..(r + 1) * row_bytes];
         dequantize(ty, src, &mut row).expect("cached rows are whole blocks");
         *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
+        if !o.is_finite() {
+            let bad_row = row.iter().position(|v| !v.is_finite());
+            let bad_x = x.iter().position(|v| !v.is_finite());
+            let max_row = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let max_x = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "PROBE ty {ty:?} r {r}/{n_out} out {o} | row: bad {bad_row:?} max {max_row:.3e} | x: bad {bad_x:?} max {max_x:.3e}"
+            );
+        }
     }
 }
 
@@ -145,11 +155,28 @@ impl ExpertSource<'_> {
     fn ffn(&mut self, e: usize, x: &[f32], gate: &mut [f32], up: &mut [f32], down: &mut [f32]) {
         let key = e as u16;
         if let Some(bytes) = self.cache.get(self.block, key) {
+            {
+                let l = &self.layout;
+                let ffn = self.cfg.ffn_expert;
+                let hid = self.cfg.hidden;
+                let expect = |t: &Qt, start: usize, len: usize| -> usize {
+                    let d = t.data();
+                    let win = &d[start..start + len];
+                    bytes.iter().zip(win).filter(|(a, b)| a != b).count()
+                };
+                let g = expect(&self.w.gate_exps, e * ffn * l.gate_row_bytes, ffn * l.gate_row_bytes);
+                let u = expect(&self.w.up_exps, e * ffn * l.gate_row_bytes, ffn * l.gate_row_bytes);
+                let dn = expect(&self.w.down_exps, e * hid * l.down_row_bytes, hid * l.down_row_bytes);
+                eprintln!("PROBE hit e {e}: entry {} bytes, mismatched gate {g} up {u} down {dn}", bytes.len());
+            }
             cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
             return;
         }
         let mut entry = Vec::new();
         copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
+        if self.block == 0 {
+            std::fs::write(format!("/tmp/entry_{e}.bin"), &entry).ok();
+        }
         self.cache.insert(self.block, key, entry);
         if let Some(bytes) = self.cache.get(self.block, key) {
             cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
@@ -274,6 +301,51 @@ mod tests {
         for (o, e) in out.iter().zip(expect) {
             assert!((o - e).abs() < 1e-6, "{o} != {e}");
         }
+    }
+
+    #[test]
+    fn cached_reads_iq_experts_exactly() {
+        // hidden = ffn_expert = 256 so the IQ block types fit whole rows.
+        let c = cfg(256, 2, 1, 256, 256);
+        let block = |d: f32, seed: u8| -> Vec<u8> {
+            let mut b = vec![0u8; 98];
+            b[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            for (i, q) in b[2..].iter_mut().enumerate() {
+                *q = ((i as u8).wrapping_mul(37).wrapping_add(seed)) % 251;
+            }
+            b
+        };
+        let iq3 = |rows: usize, seed: u8| -> Qt {
+            let data: Vec<u8> = (0..rows).flat_map(|_| block(0.1, seed)).collect();
+            Qt::from_parts(GgmlType::IQ3_XXS, rows, 256, data).unwrap()
+        };
+        let mut xs = vec![0u8; 136];
+        xs[0..2].copy_from_slice(&half::f16::from_f32(0.2).to_bits().to_le_bytes());
+        for (i, q) in xs[4..].iter_mut().enumerate() {
+            *q = (i as u8).wrapping_mul(13) % 199;
+        }
+        let iq4 = |rows: usize| -> Qt {
+            let data: Vec<u8> = (0..rows).flat_map(|_| xs.clone()).collect();
+            Qt::from_parts(GgmlType::IQ4_XS, rows, 256, data).unwrap()
+        };
+        let mut router = vec![0.0f32; 512];
+        router[256] = 1.0; // second expert wins
+        let w = Moe {
+            gate_inp: qt(2, 256, &router),
+            gate_inp_shexp: vec![0.0; 256],
+            gate_exps: iq3(c.ffn_expert * c.n_experts, 3),
+            up_exps: iq3(c.ffn_expert * c.n_experts, 5),
+            down_exps: iq4(c.hidden * c.n_experts),
+            gate_sh: qt(256, 256, &vec![0.01; 256 * 256]),
+            up_sh: qt(256, 256, &vec![0.01; 256 * 256]),
+            down_sh: qt(256, 256, &vec![0.01; 256 * 256]),
+        };
+        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.01) - 1.0).collect();
+        let uncached = forward(&c, &w, &x);
+        let mut cache = crate::cache::ExpertCache::new(16 * 1024 * 1024);
+        let cached = forward_cached(&c, &w, &x, &mut cache, 0);
+        assert_eq!(uncached, cached, "cached IQ expert path differs");
+        assert!(cached.iter().all(|v| v.is_finite()), "{cached:?}");
     }
 
     #[test]
