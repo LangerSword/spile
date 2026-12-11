@@ -51,6 +51,8 @@ pub struct Qt {
     rows: usize,
     cols: usize,
     data: Storage,
+    #[cfg(feature = "gpu")]
+    gpu: Option<Arc<std::sync::Mutex<crate::gpu::Head>>>,
 }
 
 impl Qt {
@@ -66,6 +68,8 @@ impl Qt {
             rows,
             cols,
             data: Storage::Owned(data),
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
     }
 
@@ -87,6 +91,8 @@ impl Qt {
             rows,
             cols,
             data: Storage::Mapped { map, start, len },
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
     }
 
@@ -124,8 +130,33 @@ impl Qt {
         }
     }
 
+    /// Try to keep this projection on Vulkan within a buffer budget in bytes.
+    pub fn offload(&mut self, budget: usize) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu = Some(Arc::new(std::sync::Mutex::new(crate::gpu::Head::new(
+                self, budget,
+            )?)));
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = budget;
+            Err("build with --features gpu".into())
+        }
+    }
+
     /// `out[r] = dot(row r, x)` for a single token vector.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            if x.len() == self.cols
+                && out.len() == self.rows
+                && gpu.lock().is_ok_and(|mut g| g.run(x, out))
+            {
+                return;
+            }
+        }
         self.matvec_rows(0, x, out);
     }
 

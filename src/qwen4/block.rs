@@ -52,6 +52,7 @@ pub fn take_times() -> [f64; 3] {
 /// full-attention block, a DeltaNet state for every recurrent block, the
 /// recent token history PLE hashes, and the expert cache the MoE reads through.
 pub struct ModelState {
+    capacity: usize,
     layers: Vec<LayerState>,
     /// The last `ple_ngram` tokens, oldest first: what PLE hashes for the
     /// current position (the reference keeps the same window in its cache).
@@ -88,6 +89,7 @@ impl ModelState {
             })
             .collect();
         Self {
+            capacity: ctx,
             layers,
             tokens: Vec::with_capacity(cfg.ple_ngram.max(1)),
             expert_cache: ExpertCache::new(expert_cache_bytes),
@@ -174,11 +176,27 @@ pub fn forward_with_stages(
     token: u32,
     pos: usize,
     st: &mut ModelState,
+    sink: StageSink<'_>,
+) -> Vec<f32> {
+    step(model, token, pos, st, sink, true)
+}
+
+/// Advance all state without computing unused prompt logits.
+pub fn prefill_token(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) {
+    step(model, token, pos, st, None, false);
+}
+
+fn step(
+    model: &Qwen4Model,
+    token: u32,
+    pos: usize,
+    st: &mut ModelState,
     mut sink: StageSink<'_>,
+    project: bool,
 ) -> Vec<f32> {
     let cfg = &model.cfg;
     assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
-    assert!(pos < cfg.ctx, "position past the context");
+    assert!(pos < st.capacity, "position past the context");
     assert_eq!(
         st.layers.len(),
         model.layers.len(),
@@ -276,6 +294,9 @@ pub fn forward_with_stages(
         }
     }
 
+    if !project {
+        return Vec::new();
+    }
     // 3. The output hyper-connection mixes the streams once more
     //    (`hyper_connection_mixer`, built without the inject half), then the
     //    lm head projects to the vocabulary.
@@ -301,6 +322,18 @@ mod tests {
     use crate::quant::GgmlType;
     use crate::qwen4::{FullAttn, Hc, LinearAttn, Moe, Ple, Qwen4Config, Qwen4Layer};
     use crate::tensor::Qt;
+
+    #[test]
+    fn prefill_preserves_next_logits() {
+        let m = model();
+        let mut a = ModelState::new(&m, 3);
+        let mut b = ModelState::new(&m, 3);
+        for p in 0..2 {
+            forward(&m, 1, p, &mut a);
+            prefill_token(&m, 1, p, &mut b);
+        }
+        assert_eq!(forward(&m, 2, 2, &mut a), forward(&m, 2, 2, &mut b));
+    }
 
     /// A tiny but complete shape: hidden 4, 2 hyper-connection streams of
     /// lowrank 2, DeltaNet heads of width 2, one attention head of width 2,

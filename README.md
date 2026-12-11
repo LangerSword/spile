@@ -26,10 +26,11 @@ touches, not the whole model.
 
 ## Parity
 
-Every numeric path is checked against llama.cpp on a real model
+The CPU and Vulkan output paths have been checked against llama.cpp on a real model
 (`stories15M-q4_0`), comparing raw output bytes, not text:
 
-- greedy generation: byte-identical to llama.cpp
+- greedy generation from `Once upon a time`: same completion through 64 tokens;
+  in a 128-token run both Spile paths agreed but diverged from llama.cpp
 - tokenizer: identical ids for all test prompts
 - MoE: byte-identical on a synthetic 2-layer 4-expert GGUF, including
   byte-token output
@@ -85,11 +86,25 @@ spile qwen4 model.gguf -p "Once upon a time" -n 32 --expert-cache-mb 4096
 
 Internals, module by module: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Optional Vulkan output projection
+
+```sh
+CARGO_BUILD_JOBS=2 cargo build --release --features gpu
+SPILE_GPU_MB=512 SPILE_PROFILE=1 target/release/spile qwen4 model.gguf -p 'Once upon a time' -n 64 --expert-cache-mb 256
+```
+
+`SPILE_GPU_MB` sets a MiB budget for packed output weights and activation,
+logit and readback buffers, excluding driver overhead. Default: 0 (CPU).
+Both `forward` and `qwen4` support Q8_0, Q4_0, Q6_K, F16 and F32 heads.
+Look for `GPU head:` on stderr. If the matrix doesn't fit, the type isn't
+supported or no Vulkan adapter is available, Spile warns and uses CPU.
+Only the output projection moves; experts and attention remain on CPU.
+Compare with `SPILE_GPU_MB=0`: synchronization can outweigh the savings on
+small models. Qwen4 reports decode separately from prompt processing.
+
 ## Roadmap
 
-Expert-aware streaming (hot experts in RAM, the rest paged from disk), more
-quant types (Q6_K, IQ families), a serving mode with tool calls, and
-GPU kernels.
+GPU attention and expert kernels, additional quant types and serving with tool calls.
 
 ## Status
 

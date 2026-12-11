@@ -8,7 +8,7 @@ use memmap2::Mmap;
 
 use crate::gguf::{Gguf, GgufError};
 use crate::ops::{rmsnorm, silu, softmax, Rope};
-use crate::quant::GgmlType;
+
 use crate::tensor::Qt;
 
 #[derive(Debug)]
@@ -152,8 +152,8 @@ pub struct Model {
     pub cfg: ModelConfig,
     token_embd: Qt,
     output_norm: Vec<f32>,
-    /// The lm head; the token embedding transposed when the file ties them.
-    output: Qt,
+    /// None reuses the quantized embedding rows directly.
+    output: Option<Qt>,
     layers: Vec<Layer>,
 }
 
@@ -200,7 +200,7 @@ impl Scratch {
             v: vec![0.0; kv_row],
             attn: vec![0.0; cfg.hidden],
             attn_out: vec![0.0; cfg.hidden],
-            scores: vec![0.0; cfg.ctx],
+            scores: Vec::new(),
             gate: vec![0.0; ffn],
             up: vec![0.0; ffn],
             down: vec![0.0; cfg.hidden],
@@ -375,6 +375,12 @@ fn ms(since: Instant) -> f64 {
 }
 
 impl Model {
+    pub fn offload_head(&mut self, budget: usize) -> Result<(), String> {
+        self.output
+            .as_mut()
+            .unwrap_or(&mut self.token_embd)
+            .offload(budget)
+    }
     /// Load every tensor into memory.
     pub fn load(g: &Gguf) -> Result<Self, ModelError> {
         Self::load_from(&Source::Copy, g)
@@ -391,29 +397,18 @@ impl Model {
         let token_embd = load_qt(src, g, "token_embd.weight")?;
         let output_norm = load_vec(g, "output_norm.weight")?;
         let output = if g.tensor("output.weight").is_some() {
-            load_qt(src, g, "output.weight")?
+            Some(load_qt(src, g, "output.weight")?)
         } else {
-            // Tied embeddings: the lm head is the embedding matrix transposed.
-            let d = g
-                .tensor_data("token_embd.weight")
-                .ok_or(ModelError::Missing("token_embd.weight"))?;
-            let info = g.tensor("token_embd.weight").unwrap();
-            let mut rows = Vec::with_capacity(cfg.hidden * cfg.vocab * 4);
-            let mut deq = vec![0.0f32; cfg.vocab * cfg.hidden];
-            crate::quant::dequantize(info.ty, d, &mut deq).map_err(|_| ModelError::BadShape {
-                name: "token_embd.weight".into(),
-            })?;
-            for c in 0..cfg.hidden {
-                for r in 0..cfg.vocab {
-                    rows.extend_from_slice(&deq[r * cfg.hidden + c].to_le_bytes());
-                }
-            }
-            Qt::from_parts(GgmlType::F32, cfg.hidden, cfg.vocab, rows).ok_or(
-                ModelError::BadShape {
-                    name: "token_embd.weight".into(),
-                },
-            )?
+            None
         };
+        for (name, w) in [
+            ("token_embd.weight", &token_embd),
+            ("output.weight", output.as_ref().unwrap_or(&token_embd)),
+        ] {
+            if w.rows() != cfg.vocab || w.cols() != cfg.hidden {
+                return Err(ModelError::BadShape { name: name.into() });
+            }
+        }
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
@@ -672,7 +667,10 @@ impl Model {
 
         let t = Instant::now();
         rmsnorm(h, &self.output_norm, c.eps, normed);
-        self.output.matvec(normed, logits);
+        self.output
+            .as_ref()
+            .unwrap_or(&self.token_embd)
+            .matvec(normed, logits);
         profile_add(|p| p.head += ms(t));
         logits.to_vec()
     }

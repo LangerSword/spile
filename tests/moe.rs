@@ -142,6 +142,10 @@ const VOCAB: usize = 300;
 const CTX: usize = 64;
 
 fn build_fixture() -> Vec<u8> {
+    fixture_with_head(true)
+}
+
+fn fixture_with_head(explicit: bool) -> Vec<u8> {
     let mut w = Writer::new();
     let mut n_kv = 0;
     let mut kv = |f: &mut dyn FnMut(&mut Writer), w: &mut Writer| {
@@ -227,7 +231,9 @@ fn build_fixture() -> Vec<u8> {
     // Global tensors: dims are innermost-first.
     mat(&mut w, "token_embd.weight", &[HIDDEN as u64, VOCAB as u64]);
     mat(&mut w, "output_norm.weight", &[HIDDEN as u64]);
-    mat(&mut w, "output.weight", &[HIDDEN as u64, VOCAB as u64]);
+    if explicit {
+        mat(&mut w, "output.weight", &[HIDDEN as u64, VOCAB as u64]);
+    }
     for i in 0..LAYERS {
         let p = |s: &str| format!("blk.{i}.{s}");
         mat(&mut w, &p("attn_norm.weight"), &[HIDDEN as u64]);
@@ -262,6 +268,18 @@ fn build_fixture() -> Vec<u8> {
         );
     }
     w.finish(n_kv)
+}
+
+#[test]
+fn tied_output_uses_embedding_rows() {
+    let bytes = fixture_with_head(false);
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let mut cache = KvCache::new(&m.cfg);
+    let logits = m.forward(1, 0, &mut cache);
+    assert_eq!(logits.len(), VOCAB);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    assert!(logits.windows(2).any(|v| v[0] != v[1]));
 }
 
 /// The fixture file at a stable path, written exactly once per process.

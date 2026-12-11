@@ -226,6 +226,50 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn configure_gpu(offload: impl FnOnce(usize) -> Result<(), String>) -> Result<(), String> {
+    if let Ok(value) = std::env::var("SPILE_GPU_MB") {
+        let budget = value
+            .parse::<usize>()
+            .ok()
+            .and_then(|v| v.checked_mul(1 << 20))
+            .ok_or("invalid SPILE_GPU_MB")?;
+        if budget > 0 {
+            if let Err(e) = offload(budget) {
+                eprintln!("GPU unavailable: {e}; using CPU");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn positions(tokens: &[u32], vocab: usize, new: usize, ctx: usize) -> Result<usize, String> {
+    if tokens.is_empty() {
+        return Err("empty prompt".into());
+    }
+    if tokens.iter().any(|&id| id as usize >= vocab) {
+        return Err("token outside vocabulary".into());
+    }
+    let needed = tokens
+        .len()
+        .checked_add(new.saturating_sub(1))
+        .ok_or("context overflow")?;
+    if needed > ctx {
+        return Err(format!(
+            "need {needed} positions, context is {ctx}; increase --ctx"
+        ));
+    }
+    Ok(needed)
+}
+
+#[test]
+fn context_counts_only_consumed_tokens() {
+    assert_eq!(positions(&[1, 2], 3, 2, 3), Ok(3));
+    assert!(positions(&[1, 2], 3, 3, 3).is_err());
+    assert!(positions(&[], 3, 1, 3).is_err());
+    assert!(positions(&[3], 3, 1, 3).is_err());
+    assert!(positions(&[1, 2], 3, usize::MAX, 3).is_err());
+}
+
 /// Bind every Qwen4 tensor through the mapping, then optionally run a forward.
 fn load_qwen4(
     path: &Path,
@@ -237,7 +281,7 @@ fn load_qwen4(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
-    let model = spile::qwen4::Qwen4Model::load(&g, Some(file.mapping()))?;
+    let mut model = spile::qwen4::Qwen4Model::load(&g, Some(file.mapping()))?;
     let total = g.tensor_count();
     let unbound = &model.unbound;
     println!(
@@ -278,6 +322,8 @@ fn load_qwen4(
         None => prompt_ids.to_vec(),
     };
 
+    let ctx = positions(&tokens, model.cfg.vocab, n_new, ctx)?;
+    configure_gpu(|budget| model.output.offload(budget))?;
     let dump_stages = std::env::var_os("SPILE_DUMP_STAGES").is_some();
     let mut stage_sink = |stage: spile::qwen4::block::Stage, pos: usize, values: &[f32]| {
         // Every stage of one forward carries the position, which is the block
@@ -295,13 +341,23 @@ fn load_qwen4(
         }
     };
 
-    let mut st =
-        spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
+    let mut st = spile::qwen4::block::ModelState::with_expert_cache(
+        &model,
+        ctx,
+        cache_mb
+            .checked_mul(1 << 20)
+            .ok_or("expert cache size overflow")?,
+    );
     spile::qwen4::block::take_times();
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
     for &t in &tokens {
+        if !dump_stages && pos + 1 < tokens.len() {
+            spile::qwen4::block::prefill_token(&model, t, pos, &mut st);
+            pos += 1;
+            continue;
+        }
         next = spile::model::argmax(&run_forward(
             &model,
             t,
@@ -315,13 +371,17 @@ fn load_qwen4(
     let mut ids: Vec<u32> = tokens.clone();
     print!("{}", tok.decode(&tokens, false));
     let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
-    for _ in 0..n_new {
+    let decode = std::time::Instant::now();
+    for i in 0..n_new {
         ids.push(next);
         use std::io::Write;
         std::io::stdout()
             .write_all(&tok.decode_bytes(&[next], false))
             .ok();
         std::io::stdout().flush().ok();
+        if i + 1 == n_new {
+            break;
+        }
         let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
         if debug_margin {
             let mut order: Vec<usize> = (0..logits.len()).collect();
@@ -339,6 +399,13 @@ fn load_qwen4(
         next = spile::model::argmax(&logits) as u32;
     }
     let secs = started.elapsed().as_secs_f64();
+    if n_new > 1 {
+        eprintln!(
+            "decode: {:.2} tok/s ({} steps)",
+            (n_new - 1) as f64 / decode.elapsed().as_secs_f64(),
+            n_new - 1
+        );
+    }
     println!();
     let s = st.expert_cache_stats();
     println!(
@@ -400,21 +467,26 @@ fn forward(
     } = *opts;
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
-    let model = if use_mmap {
+    let mut model = if use_mmap {
         spile::model::Model::load_mapped(&g, file.mapping())?
     } else {
         spile::model::Model::load(&g)?
     };
     let tok = spile::tokenizer::Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
-    let mut cache = match ctx {
-        Some(n) => spile::model::KvCache::with_ctx(&model.cfg, n),
-        None => spile::model::KvCache::new(&model.cfg),
-    };
 
     let prompt: Vec<u32> = match prompt_text {
         Some(text) => tok.encode(text, true),
         None => prompt_ids.to_vec(),
     };
+    let needed = positions(
+        &prompt,
+        model.cfg.vocab,
+        n_new,
+        ctx.unwrap_or(model.cfg.ctx),
+    )?;
+    configure_gpu(|budget| model.offload_head(budget))?;
+    let mut cache = spile::model::KvCache::with_ctx(&model.cfg, needed);
+    let mut scratch = spile::model::Scratch::new(&model.cfg);
     let profiling = std::env::var_os("SPILE_PROFILE").is_some();
     if profiling {
         spile::model::profile_start();
@@ -433,7 +505,7 @@ fn forward(
     let mut next = 0;
     let mut rng = spile::ops::Rng::new(seed);
     for &t in &prompt {
-        let logits = model.forward(t, pos, &mut cache);
+        let logits = model.forward_with_scratch(t, pos, &mut cache, &mut scratch);
         dump(pos, &logits);
         next = spile::ops::sample(&logits, &sampler, &mut rng) as u32;
         pos += 1;
@@ -441,12 +513,15 @@ fn forward(
     print!("{}", tok.decode(&prompt, false));
     let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
     let mut raw_out = std::io::stdout();
-    for _ in 0..n_new {
+    for i in 0..n_new {
         ids.push(next);
         use std::io::Write;
         raw_out.write_all(&tok.decode_bytes(&[next], false)).ok();
         raw_out.flush().ok();
-        let logits = model.forward(next, pos, &mut cache);
+        if i + 1 == n_new {
+            break;
+        }
+        let logits = model.forward_with_scratch(next, pos, &mut cache, &mut scratch);
         dump(pos, &logits);
         if debug_margin {
             let mut order: Vec<usize> = (0..logits.len()).collect();

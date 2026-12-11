@@ -1,6 +1,8 @@
 pub mod batch;
 pub mod cache;
 pub mod gguf;
+#[cfg(feature = "gpu")]
+mod gpu;
 pub mod iq_tables;
 pub mod model;
 pub mod ops;
