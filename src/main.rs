@@ -323,6 +323,28 @@ fn load_qwen4(
     };
 
     let ctx = positions(&tokens, model.cfg.vocab, n_new, ctx)?;
+    let half = match std::env::var("SPILE_KV").as_deref() {
+        Ok("f16") => true,
+        Ok("f32") | Err(_) => false,
+        _ => return Err("SPILE_KV must be f16 or f32".into()),
+    };
+    let limit = std::env::var("SPILE_KV_MB")
+        .unwrap_or_else(|_| "2048".into())
+        .parse::<usize>()?
+        .checked_mul(1 << 20)
+        .ok_or("KV budget overflow")?;
+    let bytes = spile::qwen4::block::ModelState::kv_bytes(&model.cfg, ctx, half)
+        .ok_or("KV size overflow")?;
+    eprintln!(
+        "KV + index: {bytes} bytes for {ctx} positions ({})",
+        if half { "f16" } else { "f32" }
+    );
+    if bytes > limit {
+        return Err(format!(
+            "KV exceeds {limit} bytes; shorten request, use SPILE_KV=f16 or raise SPILE_KV_MB"
+        )
+        .into());
+    }
     configure_gpu(|budget| model.output.offload(budget))?;
     let dump_stages = std::env::var_os("SPILE_DUMP_STAGES").is_some();
     let mut stage_sink = |stage: spile::qwen4::block::Stage, pos: usize, values: &[f32]| {
@@ -341,12 +363,13 @@ fn load_qwen4(
         }
     };
 
-    let mut st = spile::qwen4::block::ModelState::with_expert_cache(
+    let mut st = spile::qwen4::block::ModelState::with_kv(
         &model,
         ctx,
         cache_mb
             .checked_mul(1 << 20)
             .ok_or("expert cache size overflow")?,
+        half,
     );
     spile::qwen4::block::take_times();
     let started = std::time::Instant::now();

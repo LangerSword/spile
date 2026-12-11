@@ -43,6 +43,10 @@ impl ExpertCache {
         }
     }
 
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.budget
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock

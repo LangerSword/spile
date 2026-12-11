@@ -189,15 +189,16 @@ impl ExpertSource<'_> {
             cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
             return;
         }
-        let mut entry = Vec::new();
-        copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
-        self.cache.insert(self.block, key, entry);
-        if let Some(bytes) = self.cache.get(self.block, key) {
-            cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
+        let size = self.cfg.ffn_expert * (self.layout.gate_row_bytes + self.layout.up_row_bytes)
+            + self.cfg.hidden * self.layout.down_row_bytes;
+        if self.cache.fits(size) {
+            let mut entry = Vec::with_capacity(size);
+            copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
+            cached_swiglu(self.cfg, &self.layout, &entry, x, gate, up, down);
+            self.cache.insert(self.block, key, entry);
             return;
         }
-        // The entry is bigger than the whole budget, so `insert` dropped it:
-        // run the uncached kernel instead of panicking.
+        // No temporary expert copy when streaming directly from mmap.
         self.w
             .gate_exps
             .matvec_rows(e * self.cfg.ffn_expert, x, gate);
@@ -622,6 +623,7 @@ mod tests {
         );
         forward_cached(&c, &w, &x, &mut cache, 0);
         let second = cache.stats();
+        assert_eq!(first.hits, 0);
         // The second call on the same experts is all hits: no new misses, and
         // exactly one hit per picked expert.
         assert_eq!(second.misses, first.misses, "the second call must not miss");
@@ -662,6 +664,7 @@ mod tests {
             "the uncached fallback must give the same result"
         );
         assert_eq!(cache.stats().bytes_used, 0);
+        assert_eq!(cache.stats().misses, c.n_experts_used as u64);
     }
 
     #[test]

@@ -31,19 +31,59 @@
 
 use super::{FullAttn, Qwen4Config};
 use crate::ops::softmax;
+use half::{f16, slice::HalfFloatSliceExt};
+
+enum Rows {
+    Full(Vec<f32>),
+    Half(Vec<f16>),
+}
+impl Rows {
+    fn new(count: usize, half: bool) -> Self {
+        if half {
+            Self::Half(vec![f16::ZERO; count])
+        } else {
+            Self::Full(vec![0.; count])
+        }
+    }
+    fn put(&mut self, start: usize, x: &[f32]) {
+        let range = start..start + x.len();
+        match self {
+            Self::Full(v) => v[range].copy_from_slice(x),
+            Self::Half(v) => v[range].convert_from_f32_slice(x),
+        }
+    }
+    fn read<'a>(&'a self, start: usize, tmp: &'a mut [f32]) -> &'a [f32] {
+        let range = start..start + tmp.len();
+        match self {
+            Self::Full(v) => &v[range],
+            Self::Half(v) => {
+                v[range].convert_to_f32_slice(tmp);
+                tmp
+            }
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(v) => v.len(),
+            Self::Half(v) => v.len(),
+        }
+    }
+}
 
 /// Per-layer key/value history of one full-attention block.
 ///
 /// One cache serves one layer: the model keeps one per full-attention block.
-/// Besides the K/V rows it keeps the raw indexer keys (one `indexer_key_dim`
-/// vector per position), because the indexer scores pooled blocks of them.
+/// Complete index blocks are normalized and rotated once, not once per query.
 pub struct AttnCache {
     /// `ctx` rows of `n_kv_heads * head_dim` key values (after rotary).
-    k: Vec<f32>,
+    k: Rows,
     /// `ctx` rows of `n_kv_heads * head_dim` value values.
-    v: Vec<f32>,
-    /// `ctx` rows of `indexer_key_dim` raw indexer keys (before norm/rotary).
+    v: Rows,
+    /// One pooled key per complete block and one partial sum.
     idx_k: Vec<f32>,
+    pending: Vec<f32>,
+    ratio: usize,
     kv_row: usize,
     idx_row: usize,
     ctx: usize,
@@ -56,12 +96,19 @@ impl AttnCache {
     /// The indexer has a single key head (the reference requires
     /// `indexer_kv_heads == 1`), so its rows are `indexer_key_dim` wide.
     pub fn new(cfg: &Qwen4Config, ctx: usize) -> Self {
+        Self::for_layer(cfg, ctx, 0, false)
+    }
+
+    pub(super) fn for_layer(cfg: &Qwen4Config, ctx: usize, layer: usize, half: bool) -> Self {
         let kv_row = cfg.n_kv_heads * cfg.head_dim;
         let idx_row = cfg.indexer_key_dim;
+        let ratio = cfg.compress_ratios.get(layer).copied().unwrap_or(0) as usize;
         Self {
-            k: vec![0.0; ctx * kv_row],
-            v: vec![0.0; ctx * kv_row],
-            idx_k: vec![0.0; ctx * idx_row],
+            k: Rows::new(ctx * kv_row, half),
+            v: Rows::new(ctx * kv_row, half),
+            idx_k: Vec::with_capacity(ctx.checked_div(ratio).unwrap_or(0) * idx_row),
+            pending: vec![0.; idx_row],
+            ratio,
             kv_row,
             idx_row,
             ctx,
@@ -132,59 +179,38 @@ fn apply_rope(x: &mut [f32], n_heads: usize, head_dim: usize, cos: &[f32], sin: 
     }
 }
 
-/// The indexer's compression ratio.
-///
-/// The reference reads `indexer_compress_ratio` from the layer's config; spile
-/// stores one ratio per block, but `forward` has no layer index, so the first
-/// entry is used (the checkpoint's ratios are uniform in the fixture this is
-/// tested against).
-fn compress_ratio(cfg: &Qwen4Config) -> usize {
-    (cfg.compress_ratios.first().copied().unwrap_or(1) as usize).max(1)
-}
-
 /// The reference's `Qwen4ExpTextQSAIndexer._select_tokens` for one query: the
 /// cached positions the sparse attention may see, ascending.
 ///
 /// The reference runs this on every full-attention layer - there is no length
 /// threshold; while fewer blocks exist than the budget allows it simply keeps
 /// everything.
-fn select_tokens(cfg: &Qwen4Config, w: &FullAttn, cache: &AttnCache, q_idx: &[f32]) -> Vec<usize> {
+fn select_tokens(cfg: &Qwen4Config, cache: &AttnCache, q_idx: &[f32]) -> Vec<usize> {
     let visible = cache.len;
-    let ratio = compress_ratio(cfg);
+    let ratio = cache.ratio;
+    if ratio == 0 || visible / ratio <= cfg.indexer_top_k / ratio {
+        return (0..visible).collect();
+    }
     let n_blocks = visible / ratio;
     let block_budget = cfg.indexer_top_k / ratio;
     let idx_hd = cfg.indexer_key_dim;
     let mut selected = Vec::new();
     if n_blocks > 0 && block_budget > 0 {
         let mut scores = vec![0.0f32; n_blocks];
-        let mut pooled = vec![0.0f32; idx_hd];
-        for (b, score) in scores.iter_mut().enumerate() {
-            let start = b * ratio;
-            pooled.fill(0.0);
-            for t in start..start + ratio {
-                let row = &cache.idx_k[t * cache.idx_row..(t + 1) * cache.idx_row];
-                for (p, k) in pooled.iter_mut().zip(row) {
-                    *p += k;
-                }
-            }
-            for p in pooled.iter_mut() {
-                *p /= ratio as f32;
-            }
-            rmsnorm_centered(&mut pooled, &w.idx_k_norm, cfg.eps);
-            let (cos, sin) = rope_tables(cfg.rope_dim, cfg.theta, start);
-            apply_rope(&mut pooled, 1, idx_hd, &cos, &sin);
+        for (pooled, score) in cache.idx_k.chunks_exact(idx_hd).zip(&mut scores) {
             let mut s = 0.0;
             for qh in q_idx.chunks_exact(idx_hd) {
-                s += dot(qh, &pooled).max(0.0);
+                s += dot(qh, pooled).max(0.0);
             }
             *score = s / (idx_hd as f32).sqrt();
         }
         // Highest score first, lowest block index on a tie (torch.topk).
         let mut order: Vec<usize> = (0..n_blocks).collect();
-        order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-        let mut kept = order[..block_budget.min(n_blocks)].to_vec();
+        let (kept, _, _) = order.select_nth_unstable_by(block_budget, |&a, &b| {
+            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+        });
         kept.sort_unstable();
-        for b in kept {
+        for &b in kept.iter() {
             selected.extend(b * ratio..(b + 1) * ratio);
         }
     }
@@ -258,24 +284,38 @@ pub fn forward(
 
     // Append to the cache. From here on `cache.len` is `pos + 1`, and the causal
     // mask is simply the visible range `0..cache.len`.
-    cache.k[pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&k);
-    cache.v[pos * kv_row..(pos + 1) * kv_row].copy_from_slice(&v);
+    cache.k.put(pos * kv_row, &k);
+    cache.v.put(pos * kv_row, &v);
 
-    let idx_row = cache.idx_row;
-    let mut q_idx = vec![0.0f32; cfg.indexer_heads * idx_hd];
-    let mut k_idx = vec![0.0f32; idx_row];
-    w.idx_q.matvec(x, &mut q_idx);
-    w.idx_k.matvec(x, &mut k_idx);
-    for head in q_idx.chunks_exact_mut(idx_hd) {
-        rmsnorm_centered(head, &w.idx_q_norm, cfg.eps);
-    }
-    apply_rope(&mut q_idx, cfg.indexer_heads, idx_hd, &cos, &sin);
-    // Raw indexer keys are cached un-normed and un-rotated: the indexer norms
-    // and rotates only the pooled block key, never the individual tokens.
-    cache.idx_k[pos * idx_row..(pos + 1) * idx_row].copy_from_slice(&k_idx);
     cache.len += 1;
-
-    let selected = select_tokens(cfg, w, cache, &q_idx);
+    let mut q_idx = Vec::new();
+    let ratio = cache.ratio;
+    if ratio != 0 {
+        let mut key = vec![0.; cache.idx_row];
+        w.idx_k.matvec(x, &mut key);
+        for (sum, val) in cache.pending.iter_mut().zip(key) {
+            *sum += val;
+        }
+        if cache.len.is_multiple_of(ratio) {
+            for val in &mut cache.pending {
+                *val /= ratio as f32;
+            }
+            rmsnorm_centered(&mut cache.pending, &w.idx_k_norm, cfg.eps);
+            let (c, s) = rope_tables(cfg.rope_dim, cfg.theta, cache.len - ratio);
+            apply_rope(&mut cache.pending, 1, idx_hd, &c, &s);
+            cache.idx_k.extend_from_slice(&cache.pending);
+            cache.pending.fill(0.);
+        }
+        if cache.len / ratio > cfg.indexer_top_k / ratio {
+            q_idx.resize(cfg.indexer_heads * idx_hd, 0.);
+            w.idx_q.matvec(x, &mut q_idx);
+            for head in q_idx.chunks_exact_mut(idx_hd) {
+                rmsnorm_centered(head, &w.idx_q_norm, cfg.eps);
+            }
+            apply_rope(&mut q_idx, cfg.indexer_heads, idx_hd, &cos, &sin);
+        }
+    }
+    let selected = select_tokens(cfg, cache, &q_idx);
 
     // GQA attention over the selected keys (all of them at or before `pos`, so
     // the causal mask is already enforced by the selection range), f32 softmax,
@@ -287,11 +327,11 @@ pub fn forward(
     for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
         let kbase = (h / group) * hd;
         for (s, &t) in scores.iter_mut().zip(&selected) {
-            *s = dot(qh, &cache.k[t * kv_row + kbase..t * kv_row + kbase + hd]) * scale;
+            *s = dot(qh, cache.k.read(t * kv_row + kbase, &mut k[..hd])) * scale;
         }
         softmax(&mut scores);
         for (&p, &t) in scores.iter().zip(&selected) {
-            let vb = &cache.v[t * kv_row + kbase..t * kv_row + kbase + hd];
+            let vb = cache.v.read(t * kv_row + kbase, &mut v[..hd]);
             for (o, val) in oh.iter_mut().zip(vb) {
                 *o += p * val;
             }
@@ -526,10 +566,10 @@ mod tests {
         let q_idx = vec![0.0; cfg.indexer_heads * cfg.indexer_key_dim];
         // A budget at least as large as the context keeps everything: no threshold.
         cfg.indexer_top_k = 2048;
-        assert_eq!(select_tokens(&cfg, &w, &cache, &q_idx), vec![0, 1, 2]);
+        assert_eq!(select_tokens(&cfg, &cache, &q_idx), vec![0, 1, 2]);
         // A one-token budget keeps one block (ties go to the lowest index).
         cfg.indexer_top_k = 1;
-        assert_eq!(select_tokens(&cfg, &w, &cache, &q_idx), vec![0]);
+        assert_eq!(select_tokens(&cfg, &cache, &q_idx), vec![0]);
     }
 
     #[test]
@@ -546,7 +586,26 @@ mod tests {
         let q_idx = vec![0.0; cfg.indexer_heads * cfg.indexer_key_dim];
         // 5 positions, ratio 2: two complete blocks and a one-token tail; the
         // budget is one block, and the tail is always kept.
-        assert_eq!(select_tokens(&cfg, &w, &cache, &q_idx), vec![0, 1, 4]);
+        assert_eq!(select_tokens(&cfg, &cache, &q_idx), vec![0, 1, 4]);
+    }
+
+    #[test]
+    fn sustained_sparse_half_cache() {
+        let mut cfg = cfg();
+        cfg.compress_ratios = vec![0, 8];
+        cfg.indexer_top_k = 16;
+        let w = weights();
+        let mut a = AttnCache::for_layer(&cfg, 8192, 1, false);
+        let mut b = AttnCache::for_layer(&cfg, 8192, 1, true);
+        let cap = b.idx_k.capacity();
+        for pos in 0..8192 {
+            let x = [1., (pos % 17) as f32 / 17., -0.25, 0.75];
+            let y = forward(&cfg, &w, &x, pos, &mut a);
+            let z = forward(&cfg, &w, &x, pos, &mut b);
+            assert!(y.iter().zip(z).all(|(v, u)| (v - u).abs() < 0.002));
+        }
+        assert_eq!(b.idx_k.len(), 1024 * cfg.indexer_key_dim);
+        assert_eq!(cap, b.idx_k.capacity());
     }
 
     #[test]

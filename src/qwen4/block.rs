@@ -80,12 +80,37 @@ impl ModelState {
     /// As [`ModelState::new`], with a given expert-cache budget in bytes
     /// (0 keeps no experts, every read goes to the model mapping).
     pub fn with_expert_cache(model: &Qwen4Model, ctx: usize, expert_cache_bytes: usize) -> Self {
+        Self::with_kv(model, ctx, expert_cache_bytes, false)
+    }
+
+    /// Persistent attention payload only, excluding scratch, recurrent state and weights.
+    pub fn kv_bytes(cfg: &super::Qwen4Config, ctx: usize, half: bool) -> Option<usize> {
+        let row = cfg
+            .n_kv_heads
+            .checked_mul(cfg.head_dim)?
+            .checked_mul(if half { 4 } else { 8 })?;
+        let mut bytes = 0usize;
+        for i in 0..cfg.n_layers.checked_sub(cfg.n_nextn)? {
+            if cfg.layer_kind(i) == LayerKind::Attention {
+                let ratio = cfg.compress_ratios.get(i).copied().unwrap_or(0) as usize;
+                let pools = ctx.checked_div(ratio).unwrap_or(0).checked_add(1)?;
+                bytes = bytes
+                    .checked_add(ctx.checked_mul(row)?)?
+                    .checked_add(pools.checked_mul(cfg.indexer_key_dim)?.checked_mul(4)?)?;
+            }
+        }
+        Some(bytes)
+    }
+
+    pub fn with_kv(model: &Qwen4Model, ctx: usize, expert_cache_bytes: usize, half: bool) -> Self {
         let cfg = &model.cfg;
         assert!(ctx > 0, "the attention cache needs at least one position");
-        let layers = (0..cfg.n_layers)
+        let layers = (0..cfg.n_layers.saturating_sub(cfg.n_nextn))
             .map(|i| match cfg.layer_kind(i) {
                 LayerKind::Recurrent => LayerState::Recurrent(deltanet::DeltaState::new(cfg, i)),
-                LayerKind::Attention => LayerState::Attention(attention::AttnCache::new(cfg, ctx)),
+                LayerKind::Attention => {
+                    LayerState::Attention(attention::AttnCache::for_layer(cfg, ctx, i, half))
+                }
             })
             .collect();
         Self {
@@ -199,7 +224,7 @@ fn step(
     assert!(pos < st.capacity, "position past the context");
     assert_eq!(
         st.layers.len(),
-        model.layers.len(),
+        model.layers.len().saturating_sub(cfg.n_nextn),
         "the state belongs to another model"
     );
 

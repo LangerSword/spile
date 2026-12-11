@@ -102,6 +102,25 @@ Only the output projection moves; experts and attention remain on CPU.
 Compare with `SPILE_GPU_MB=0`: synchronization can outweigh the savings on
 small models. Qwen4 reports decode separately from prompt processing.
 
+## Qwen4 context and stability
+
+`SPILE_KV=f16` halves key/value storage but can change generated tokens. The
+default is `f32`. Indexer pools stay in f32. `SPILE_KV_MB` (default 2048)
+limits the KV and index payload, not total process RAM. Spile checks the
+requested prompt and decode length before allocating it. `--ctx` is a
+position ceiling, not a reservation. `--expert-cache-mb 0` reads routed
+weights directly from mmap without making temporary expert copies.
+
+Linux soak test (prints sampled anonymous RSS and system memory available):
+
+```sh
+SPILE_KV=f16 RAYON_NUM_THREADS=6 python3 scripts/soak.py target/release/spile model.gguf --tokens 256 --expert-mb 0
+```
+
+The harness stops its child below 1024 MiB available or after 600 seconds
+by default. Anonymous RSS excludes file-backed weight pages. A short run
+does not establish long-context stability.
+
 ## Roadmap
 
 GPU attention and expert kernels, additional quant types and serving with tool calls.

@@ -29,7 +29,20 @@ fn weight(i:u32)->f32 {
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
     var sum=0.0;
-    for(var j=lane; j<COLS; j+=64u) { sum+=weight(group.x*COLS+j)*x[j]; }
+    if KIND==3u {
+        // Four adjacent signed weights share one scale and one activation vector.
+        for(var j=lane*4u; j<COLS; j+=256u) {
+            let block=(group.x*COLS+j)/32u*34u;
+            let off=block+2u+j%32u;
+            var packed=weights[off/4u];
+            if off%4u!=0u { packed=(packed>>16u)|(weights[off/4u+1u]<<16u); }
+            let lanes=bitcast<vec4<i32>>(vec4<u32>(packed)<<vec4<u32>(24,16,8,0))>>vec4<u32>(24);
+            let act=vec4<f32>(x[j],x[j+1u],x[j+2u],x[j+3u]);
+            sum+=half_at(block)*dot(vec4<f32>(lanes),act);
+        }
+    } else {
+        for(var j=lane; j<COLS; j+=64u) { sum+=weight(group.x*COLS+j)*x[j]; }
+    }
     partial[lane]=sum;
     for(var stride=32u; stride>0u; stride/=2u) {
         workgroupBarrier();
