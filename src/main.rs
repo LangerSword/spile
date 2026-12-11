@@ -236,12 +236,29 @@ fn load_qwen4(
         None => prompt_ids.to_vec(),
     };
 
+    let dump_stages = std::env::var_os("SPILE_DUMP_STAGES").is_some();
+    let mut stage_sink = |stage: spile::qwen4::block::Stage, pos: usize, values: &[f32]| {
+        // Every stage of one forward carries the position, which is the block
+        // index inside the loop: name it the way the reference graph does.
+        let name = stage.name();
+        let label = match stage {
+            spile::qwen4::block::Stage::HcInit
+            | spile::qwen4::block::Stage::ResultNorm
+            | spile::qwen4::block::Stage::ResultOutput => name.to_string(),
+            _ => format!("blk{pos}.{name}"),
+        };
+        println!("# {label} {pos}");
+        for v in values {
+            println!("{v:.8}");
+        }
+    };
+
     let mut st = spile::qwen4::block::ModelState::with_expert_cache(&model, ctx, cache_mb * 1024 * 1024);
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
     for &t in &tokens {
-        next = spile::model::argmax(&spile::qwen4::block::forward(&model, t, pos, &mut st)) as u32;
+        next = spile::model::argmax(&run_forward(&model, t, pos, &mut st, dump_stages, &mut stage_sink)) as u32;
         pos += 1;
     }
     let mut ids: Vec<u32> = tokens.clone();
@@ -251,7 +268,7 @@ fn load_qwen4(
         use std::io::Write;
         std::io::stdout().write_all(&tok.decode_bytes(&[next], false)).ok();
         std::io::stdout().flush().ok();
-        let logits = spile::qwen4::block::forward(&model, next, pos, &mut st);
+        let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
         pos += 1;
         next = spile::model::argmax(&logits) as u32;
     }
@@ -263,6 +280,22 @@ fn load_qwen4(
         pos as f64 / secs, s.hits, s.misses, s.evictions, s.bytes_used / (1024 * 1024)
     );
     Ok(())
+}
+
+/// One Qwen4 forward, handing its stages to `sink` only when `dump` is set.
+fn run_forward(
+    model: &spile::qwen4::Qwen4Model,
+    token: u32,
+    pos: usize,
+    st: &mut spile::qwen4::block::ModelState,
+    dump: bool,
+    sink: &mut dyn FnMut(spile::qwen4::block::Stage, usize, &[f32]),
+) -> Vec<f32> {
+    if dump {
+        spile::qwen4::block::forward_with_stages(model, token, pos, st, Some(sink))
+    } else {
+        spile::qwen4::block::forward(model, token, pos, st)
+    }
 }
 
 /// Everything one generation run needs beyond the model and prompt.

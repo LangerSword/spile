@@ -82,12 +82,81 @@ impl ModelState {
     }
 }
 
+/// One stage of a forward: what the stream holds at a point in the block flow.
+///
+/// The names mirror the reference graph's tensor names (`hc_init`,
+/// `ple_gated_value`, `hc_mixed`, `hc_combine`, `l_last`, ...) so a dump can be
+/// lined up against another implementation's per-node dump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// The embedding, repeated per stream, before any block.
+    HcInit,
+    /// The PLE delta added to the streams (`ple_gated_value + ple_conv_out`).
+    PleDelta,
+    /// The attention half's mix into the sublayer (`hc_mixed`).
+    AttnMix,
+    /// The attention or DeltaNet output (`attn_output` / `linear_attn_out`).
+    AttnOut,
+    /// The streams after the attention half's scatter (`hc_combine`).
+    AttnCombine,
+    /// The MoE half's mix into the sublayer.
+    FfnMix,
+    /// The MoE output (`ffn_out`).
+    FfnOut,
+    /// The streams after the MoE half's scatter (`l_last`).
+    FfnCombine,
+    /// The output hyper-connection mix, before the lm head.
+    ResultNorm,
+    /// The vocabulary logits (`result_output`).
+    ResultOutput,
+}
+
+impl Stage {
+    /// The dump name, as `SPILE_DUMP_STAGES` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::HcInit => "hc_init",
+            Stage::PleDelta => "ple_delta",
+            Stage::AttnMix => "attn_mix",
+            Stage::AttnOut => "attn_out",
+            Stage::AttnCombine => "attn_combine",
+            Stage::FfnMix => "ffn_mix",
+            Stage::FfnOut => "ffn_out",
+            Stage::FfnCombine => "ffn_combine",
+            Stage::ResultNorm => "result_norm",
+            Stage::ResultOutput => "result_output",
+        }
+    }
+}
+
+/// Where a forward hands its stages to, when it wants them.
+///
+/// The callback gets the stage, the index it belongs to (the block index for
+/// per-block stages, the sequence position for the global ones) and the values.
+pub type StageSink<'a> = Option<&'a mut dyn FnMut(Stage, usize, &[f32])>;
+
 /// One token through the whole model: its vocabulary logits.
 ///
 /// `token` is the current token id and `pos` its position in the sequence; the
 /// caches in `st` must hold exactly the previous `pos` positions (`st` is what
 /// [`ModelState::new`] returned after `pos` forwards).
 pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) -> Vec<f32> {
+    forward_with_stages(model, token, pos, st, None)
+}
+
+/// As [`forward`], handing every stage of the flow to `sink` (when given).
+///
+/// The stages are the same points the reference graph names: per block the
+/// attention mix, the attention output and the combined streams, then the MoE
+/// mix, output and combined streams; the final mix and the logits once at the end.
+#[allow(clippy::too_many_lines)]
+pub fn forward_with_stages(
+    model: &Qwen4Model,
+    token: u32,
+    pos: usize,
+    st: &mut ModelState,
+    mut sink: StageSink<'_>,
+) -> Vec<f32> {
     let cfg = &model.cfg;
     assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
     assert!(pos < cfg.ctx, "position past the context");
@@ -114,6 +183,9 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
     // The MTP head is a separate block at the end: the lm-head forward runs
     // only the decoder layers (the reference ignores `mtp.*` in ForCausalLM).
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
+    if let Some(sink) = sink.as_mut() {
+        sink(Stage::HcInit, 0, &stream);
+    }
     for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
@@ -121,11 +193,17 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
             for (s, d) in stream.iter_mut().zip(&delta) {
                 *s += d;
             }
+            if let Some(sink) = sink.as_mut() {
+                sink(Stage::PleDelta, i, &stream);
+            }
         }
 
         // The attention half: mix the streams down, run the attention or the
         // DeltaNet, scatter the output back into every stream.
         let x = hc::mix(cfg, &layer.hc_attn, &stream);
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::AttnMix, i, &x);
+        }
         let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
             (LayerState::Attention(cache), LayerKind::Attention) => {
                 let w = layer.full.as_ref().expect("an attention block has full-attention weights");
@@ -137,20 +215,41 @@ pub fn forward(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) 
             }
             _ => unreachable!("the layer state and the layer kind disagree"),
         };
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::AttnOut, i, &y);
+        }
         stream = hc::apply(cfg, &layer.hc_attn, &stream, &y);
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::AttnCombine, i, &stream);
+        }
 
         // The MoE half: the same mix / run / apply.
         let x = hc::mix(cfg, &layer.hc_ffn, &stream);
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::FfnMix, i, &x);
+        }
         let y = moe::forward_cached(cfg, &layer.moe, &x, &mut st.expert_cache, i as u16);
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::FfnOut, i, &y);
+        }
         stream = hc::apply(cfg, &layer.hc_ffn, &stream, &y);
+        if let Some(sink) = sink.as_mut() {
+            sink(Stage::FfnCombine, i, &stream);
+        }
     }
 
     // 3. The output hyper-connection mixes the streams once more
     //    (`hyper_connection_mixer`, built without the inject half), then the
     //    lm head projects to the vocabulary.
     let x = hc::mix(cfg, &model.output_hc, &stream);
+    if let Some(sink) = sink.as_mut() {
+        sink(Stage::ResultNorm, pos, &x);
+    }
     let mut logits = vec![0.0f32; cfg.vocab];
     model.output.matvec(&x, &mut logits);
+    if let Some(sink) = sink.as_mut() {
+        sink(Stage::ResultOutput, pos, &logits);
+    }
     logits
 }
 
@@ -395,6 +494,65 @@ mod tests {
                 }
             }
             assert_eq!(seen, at_end, "a different continuation changed the prefix logits");
+        }
+    }
+
+    #[test]
+    fn the_stage_sink_sees_every_block_stage_in_order() {
+        let model = model();
+        let mut st = ModelState::new(&model, model.cfg.ctx);
+        let mut seen: Vec<(Stage, usize, usize)> = Vec::new();
+        let mut sink = |stage: Stage, pos: usize, values: &[f32]| {
+            seen.push((stage, pos, values.len()));
+        };
+        forward_with_stages(&model, 1, 0, &mut st, Some(&mut sink));
+
+        let mut want = vec![(Stage::HcInit, 0)];
+        for i in 0..model.cfg.n_layers {
+            // Block 1 owns the only PLE layer.
+            if i == 1 {
+                want.push((Stage::PleDelta, i));
+            }
+            want.extend([
+                (Stage::AttnMix, i),
+                (Stage::AttnOut, i),
+                (Stage::AttnCombine, i),
+                (Stage::FfnMix, i),
+                (Stage::FfnOut, i),
+                (Stage::FfnCombine, i),
+            ]);
+        }
+        want.push((Stage::ResultNorm, 0));
+        want.push((Stage::ResultOutput, 0));
+
+        let got: Vec<(Stage, usize)> = seen.iter().map(|&(s, p, _)| (s, p)).collect();
+        assert_eq!(got, want, "the stage sequence does not follow the block flow");
+
+        // The stream stages carry hc_count copies of the hidden width; the
+        // sublayer stages (mix and output) carry one hidden vector.
+        let hc_dim = model.cfg.hc_count * model.cfg.hidden;
+        for &(stage, _, len) in &seen {
+            let want_len = match stage {
+                Stage::AttnMix | Stage::AttnOut | Stage::FfnMix | Stage::FfnOut | Stage::ResultNorm => {
+                    model.cfg.hidden
+                }
+                Stage::ResultOutput => model.cfg.vocab,
+                _ => hc_dim,
+            };
+            assert_eq!(len, want_len, "{stage:?} has the wrong width");
+        }
+    }
+
+    #[test]
+    fn the_stage_dump_does_not_change_the_logits() {
+        let model = model();
+        let mut plain = ModelState::new(&model, model.cfg.ctx);
+        let mut dumped = ModelState::new(&model, model.cfg.ctx);
+        let mut sink = |_: Stage, _: usize, _: &[f32]| {};
+        for (pos, token) in [2u32, 3, 0, 1].iter().enumerate() {
+            let a = forward(&model, *token, pos, &mut plain);
+            let b = forward_with_stages(&model, *token, pos, &mut dumped, Some(&mut sink));
+            assert_eq!(a, b, "the sink changed the forward at position {pos}");
         }
     }
 }
