@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Rust inference engine for MoE models that do not fit in VRAM"
 license = "MIT"
+repository = "https://github.com/LangerSword/spile"
+homepage = "https://github.com/LangerSword/spile"
 
 [dependencies]
 memmap2 = "0.9"
