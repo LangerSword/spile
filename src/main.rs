@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata] [--dump NAME]
+       spile serve <model.gguf> [--host H] [--port P] [--ctx N] [--expert-cache-mb N]
        spile qwen4 <model.gguf>
        spile dequant <block.bin> --type TYPE
        spile forward <model.gguf> [-p TEXT | --tokens ID,ID,...] [-n N] [--ctx N] [--mmap]
@@ -83,6 +84,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("serve") => match spile::serve::main(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("spile serve: {e}\n{USAGE}");
+                ExitCode::FAILURE
+            }
+        },
         Some("qwen4") => {
             let mut path: Option<PathBuf> = None;
             let mut tokens: Vec<u32> = Vec::new();
@@ -450,6 +458,21 @@ fn load_qwen4(
             }
             #[cfg(not(feature = "cuda"))]
             eprintln!("DeltaNet on CPU: build with --features cuda");
+        }
+    }
+    if let Ok(value) = std::env::var("SPILE_CUDA_ATTN_MB") {
+        let bytes = value
+            .parse::<usize>()?
+            .checked_mul(1 << 20)
+            .ok_or("CUDA attention budget overflow")?;
+        if bytes > 0 {
+            #[cfg(feature = "cuda")]
+            match st.offload_cuda_attention(&model, bytes) {
+                Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
+                Err(e) => eprintln!("attention on CPU: {e}"),
+            }
+            #[cfg(not(feature = "cuda"))]
+            eprintln!("attention on CPU: build with --features cuda");
         }
     }
     spile::qwen4::block::take_times();

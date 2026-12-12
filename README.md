@@ -188,9 +188,11 @@ after fixing an f16-subnormal scale decode bug the real Q6_K weights exposed
 (95% of those block scales are subnormal; fixtures with normal scales passed
 while real data halved every projection). It predicts the same tokens but
 still trails warm CPU on the 3050 (4.18 vs ~5.0 tok/s) — per-layer launch
-and copy overhead at idle clocks. The Vulkan Delta got the same two-phase
-submission split (`run_overlapped`); measured overlap there is zero — the
-CPU factor matvec starves the submission path instead of hiding under it.
+and copy overhead at idle clocks. The Vulkan Delta's two-phase overlapped
+submission (`run_overlapped`) was removed after wave-5 measurement: at the
+real dt_rank the hideable CPU window (~2 us of factors, now fast after the
+F32 dot fix) is smaller than the extra submit (~7 us) — a structural loss,
+not noise. `run_async`/`finish` remain for any future cross-layer wiring.
 Wave 4 root-caused that: the factors were never submission-bound — the F32
 `beta_alpha` dot itself ran one dequantize call per multiply (115-930 us for
 a 16-64 KiB row). An unrolled one-element-block fast path in `dot_row`
@@ -199,7 +201,26 @@ a 16-64 KiB row). An unrolled one-element-block fast path in `dot_row`
 `cuda_attention` (device-resident KV + GQA core, 15-38x the CPU attention
 step in isolation on both GPUs; sparse-indexer configs are rejected to CPU
 fallback) and `cuda_expert` (resident batched SwiGLU, bit-exact fixtures).
-Block wiring for both is the next wave.
+Block wiring for both is the next wave. Wave 5 landed that wiring for
+attention (`SPILE_CUDA_ATTN_MB`): placement correctly refuses sparse-indexer
+(QSA) blocks — which is every attention block in the real checkpoint — so
+end-to-end it currently falls back to CPU there (dense fixtures measure
+15-38x). The CUDA expert MoE wiring was reverted on the same evidence:
+correct and token-identical, but 15-30% slower decode on the RTX 3050
+(per-expert context/launch overhead); it returns only as a batched
+top-k launch design.
+
+## Serving
+
+`spile serve <model.gguf> [--host H] [--port P] [--ctx N]` runs a minimal
+HTTP server (`GET /health`, `/v1/models`, `POST /completion`,
+`POST /v1/chat/completions` with streaming and ChatML assembly) for
+interactive use from other tools. `scripts/serve-msi.sh` builds spile,
+hosts Qwen4-35B-A3B on the MSI laptop over Tailscale, forwards it to
+`127.0.0.1:18096` here (register that as a custom provider to select it in
+a new session), and runs a demo completion. Caveat: prefill is sequential
+single-token forwards, so a ~28k-token agent prompt takes tens of minutes
+to first byte; batched prefill is the queued fix.
 
 ## Roadmap
 

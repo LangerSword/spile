@@ -24,10 +24,6 @@ fn dot8(row: &[f32], x: &[f32]) -> f32 {
 pub(crate) struct Delta {
     plan: Head,
     factors: wgpu::Buffer,
-    /// How many of `plan`'s chunks can run before the CPU factors land: the
-    /// qkv projection chunks plus `conv`. `update` is the first kernel that
-    /// reads `factors`, so phase 2 starts there.
-    split: usize,
 }
 impl Delta {
     pub fn bytes(c: &Qwen4Config, w: &LinearAttn) -> Option<usize> {
@@ -123,11 +119,9 @@ impl Delta {
             &last.input,
             &factors,
         ];
-        // Everything the CPU's beta/alpha factors do not feed is in the first
-        // phase: the qkv projection and the causal conv, which only need the
-        // activations and `params`. `update` is the first kernel that reads
-        // `factors`, so the split point sits between `conv` and `update`.
-        let proj = first.chunks.len();
+        // Everything the CPU's beta/alpha factors feed is `update` and later;
+        // the qkv projection and the causal conv only need the activations and
+        // `params`, which is why the factor matvec can be issued after them.
         {
             let mut add = |name: &str, bindings: &[usize], n: usize| {
                 let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -156,14 +150,12 @@ impl Delta {
             add("update", &[3, 4, 5, 6], v * d);
             add("gate", &[0, 1, 5], v);
         }
-        let split = proj + 1;
         first.chunks.extend(last.chunks);
         first.output = last.output;
         first.read = last.read;
         Ok(Self {
             plan: first,
             factors,
-            split,
         })
     }
     /// `2*v` dots of one `beta_alpha` row against `x`.
@@ -207,45 +199,15 @@ impl Delta {
     /// upload them, and submit the whole chain (projection → conv → update →
     /// gate → projection) without waiting for the GPU.
     ///
-    /// The CPU-side factor matvec is the part that can run against the *next*
-    /// layer's needs while this layer's kernels are in flight; the wait is
-    /// deferred to `finish`, at the point the caller consumes the output.
+    /// One submission, one wait: a two-phase split of the same stream
+    /// (`run_overlapped`, removed in wave 5) measured no win at the real
+    /// `dt_rank` shape — see `overlap_verdict` for the numbers.
     pub fn run_async(&mut self, w: &LinearAttn, x: &[f32]) -> bool {
         let ba = Self::factors(w, x);
         self.plan
             .queue
             .write_buffer(&self.factors, 0, bytemuck::cast_slice(&ba));
         self.plan.run_async(x)
-    }
-
-    /// `run_async` with the GPU work that does not need the factors moved ahead
-    /// of them: phase 1 (qkv projection → conv) is submitted, then the CPU
-    /// computes the beta/alpha factors and uploads them, then phase 2 (update →
-    /// gate → output projection) is submitted and polled.
-    ///
-    /// The factor upload is a queue write issued between the two submissions,
-    /// so it is ordered after phase 1 and before phase 2 without any extra
-    /// synchronisation. Whether this actually hides the CPU time depends on
-    /// phase 1 being long enough to cover it; the `overlapped_latency` bench
-    /// measures the answer rather than assuming it.
-    ///
-    /// Results are bit-identical to `run`: same command stream, same order,
-    /// only the submission is split. A half-submitted plan is drained by the
-    /// next staging, so a failure here cannot poison the sequence.
-    #[allow(dead_code)] // opt-in for callers; the shipped path still calls `run`
-    pub fn run_overlapped(&mut self, w: &LinearAttn, x: &[f32]) -> Option<Vec<f32>> {
-        if !self.plan.stage_prefix(x, self.split) {
-            return None;
-        }
-        let ba = Self::factors(w, x);
-        self.plan
-            .queue
-            .write_buffer(&self.factors, 0, bytemuck::cast_slice(&ba));
-        if !self.plan.run_rest() {
-            return None;
-        }
-        let mut y = vec![0.; x.len()];
-        self.finish(&mut y).then_some(y)
     }
 
     /// Wait for the layer staged by `run_async` and copy its output out.
@@ -375,30 +337,6 @@ mod tests {
         v[v.len() / 2]
     }
 
-    /// The overlapped path must reproduce `run` exactly: same kernels, same
-    /// order, only the submission split and the wait moved.
-    #[test]
-    #[ignore = "requires Vulkan hardware"]
-    fn overlapped_matches_run() {
-        let (dev, queue) = crate::gpu::open().unwrap();
-        let (c, w) = fixture(128, 2, 4, 2560);
-        let mut a = Delta::new(&c, &w, &dev, &queue).unwrap();
-        let mut b = Delta::new(&c, &w, &dev, &queue).unwrap();
-        for salt in 0..8 {
-            let x = input(c.hidden, salt);
-            let want = a.run(&w, &x).unwrap();
-            let got = b.run_overlapped(&w, &x).unwrap();
-            assert_eq!(want.len(), got.len());
-            for (i, (l, r)) in want.iter().zip(&got).enumerate() {
-                assert!(
-                    (l - r).abs() < 1e-6,
-                    "token {salt} row {i}: overlapped {r} vs run {l}"
-                );
-            }
-            assert!(got.iter().all(|v| v.is_finite()));
-        }
-    }
-
     /// The pre-wave-4 factor path, kept only so the bench can price the change:
     /// everything through `Qt::matvec`.
     fn factors_scalar(w: &LinearAttn, x: &[f32]) -> Vec<f32> {
@@ -413,304 +351,88 @@ mod tests {
         ba
     }
 
-    /// Which hypothesis explains the additive `run_overlapped ≈ split + cpu`?
+    /// Why the two-phase submission is gone, in numbers.
     ///
-    /// Per variant, median of 100: total wall time and the `finish` poll wait.
-    /// The poll wait is the honest overlap observable — it is the only place a
-    /// GPU already busy under the CPU matvec can show up as less waiting.
+    /// Wave 3 split the layer's single command stream into prefix (projection →
+    /// conv) and rest (update → gate → out) so the CPU factor matvec could run
+    /// under phase 1. Wave 4 showed the split itself was never the problem: the
+    /// F32 beta/alpha dot cost 930 us at v=32. Wave 5 re-ran the split after
+    /// that fix (20 us) on the same laptop, median of 100:
     ///
-    /// - (a) `write_buffer` stalls behind prior GPU work → `upload only` would
-    ///   be tens of microseconds, not one.
-    /// - (b) the CPU matvec blocks on the GPU → `matvec busy` >> `matvec idle`.
-    /// - (c) submit flushes/waits → `stage only` would cost a phase-1's worth of
-    ///   GPU time and `poll(stage)` would add nothing.
-    /// - (d) the CPU factor time is simply on the critical path and larger than
-    ///   the phase-1 GPU work → `poll(run) - poll(ovl) ≈ gpu1 << cpu factors`.
+    /// | shape | `run()` | `run_overlapped` | difference |
+    /// |---|---|---|---|
+    /// | v=4, hidden 2560 (the real `dt_rank`) | 103.0 us | 113.0 us | **+9.7%** |
+    /// | v=32, hidden 2560 (fixture only) | 295.6 us | 254.1 us | -14.0% |
+    ///
+    /// At the real shape the hideable window is the 2.1 us factor step against a
+    /// 67 us phase 1, while the second submit costs 7-10 us and the phase-2 wait
+    /// grows: nothing left to hide, one submit to pay for. The v=32 win is a
+    /// shape the checkpoint does not have. So `run_overlapped`, `stage_prefix`,
+    /// `run_rest` and the `pending_from` bookkeeping were removed; `run` (one
+    /// submit, one wait) and `run_async`/`finish` stay.
     #[test]
     #[ignore = "requires Vulkan hardware"]
-    fn overlap_discriminate() {
+    fn overlap_verdict() {
         use std::time::Instant;
         let (dev, queue) = crate::gpu::open().unwrap();
         let iters = 100;
         let us = |ns: u128| ns as f64 / 1e3;
-        for (v, hidden, name) in [
-            (32usize, 2560usize, "factor-heavy v=32"),
-            (4usize, 2560usize, "real dt_rank v=4"),
-        ] {
-            let (c, w) = fixture(128, 2, v, hidden);
-            let mut d = Delta::new(&c, &w, &dev, &queue).unwrap();
-            let x = input(hidden, 1);
-            let mut y = vec![0.; hidden];
-            let mut ba = vec![0.; 2 * v];
-            w.beta_alpha.matvec(&x, &mut ba);
-            for _ in 0..10 {
-                assert!(d.run(&w, &x).is_some());
-                assert!(d.run_overlapped(&w, &x).is_some());
-                assert!(d.plan.stage_prefix(&x, d.split) && d.plan.run_rest());
-                assert!(d.finish(&mut y));
-            }
-            // One variant, `iters` samples: (total wall, finish poll wait).
-            // The poll wait is the only honest overlap observable — it is where
-            // a phase 1 already running under the CPU matvec shows up as less
-            // waiting at the end.
-            fn bench(iters: usize, f: &mut dyn FnMut() -> (u128, u128)) -> (u128, u128) {
-                let mut t = Vec::with_capacity(iters);
-                let mut p = Vec::with_capacity(iters);
-                for _ in 0..iters {
-                    let (a, b) = f();
-                    t.push(a);
-                    p.push(b);
-                }
-                (median(t), median(p))
-            }
-            let run = bench(iters, &mut || {
-                d.plan.split.reset();
-                let t = Instant::now();
-                assert!(d.run(&w, &x).is_some());
-                (t.elapsed().as_nanos(), d.plan.split.poll_ns)
-            });
-            // The shipped path with the old, generic factor matvec.
-            let run_scalar = bench(iters, &mut || {
-                d.plan.split.reset();
-                let t = Instant::now();
-                let ba = factors_scalar(&w, &x);
-                d.plan
-                    .queue
-                    .write_buffer(&d.factors, 0, bytemuck::cast_slice(&ba));
-                assert!(d.plan.run_async(&x));
-                assert!(d.finish(&mut y));
-                (t.elapsed().as_nanos(), d.plan.split.poll_ns)
-            });
-            // The two-submit machinery with no CPU work between the submits:
-            // how much GPU time is there to hide at all.
-            let nocpu = bench(iters, &mut || {
-                d.plan.split.reset();
-                let t = Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split) && d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (t.elapsed().as_nanos(), d.plan.split.poll_ns)
-            });
-            // The overlapped path, old factors (same CPU work as run_scalar).
-            let ovl_scalar = bench(iters, &mut || {
-                d.plan.split.reset();
-                let t = Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let ba = factors_scalar(&w, &x);
-                d.plan
-                    .queue
-                    .write_buffer(&d.factors, 0, bytemuck::cast_slice(&ba));
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (t.elapsed().as_nanos(), d.plan.split.poll_ns)
-            });
-            let ovl = bench(iters, &mut || {
-                d.plan.split.reset();
-                let t = Instant::now();
-                assert!(d.run_overlapped(&w, &x).is_some());
-                (t.elapsed().as_nanos(), d.plan.split.poll_ns)
-            });
-            // (c) Does `submit` block until the GPU drains? Then phase 1's own
-            // call already costs its GPU time and the poll adds nothing.
-            let stage_only = bench(iters, &mut || {
-                let t = Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let e = t.elapsed().as_nanos();
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (e, 0)
-            });
-            // Phase 1's GPU time, measured by waiting for just that submit.
-            let gpu1 = bench(iters, &mut || {
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let t = Instant::now();
-                let _ = d.plan.device.poll(wgpu::PollType::wait_indefinitely());
-                let e = t.elapsed().as_nanos();
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (e, e)
-            });
-            // (a) The factors `write_buffer` issued while phase 1 is in flight:
-            // a synchronous staging copy behind GPU work would show up here.
-            let upload = bench(iters, &mut || {
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let t = Instant::now();
-                d.plan
-                    .queue
-                    .write_buffer(&d.factors, 0, bytemuck::cast_slice(&ba));
-                let e = t.elapsed().as_nanos();
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (e, 0)
-            });
-            // (b) The matvec with the GPU idle, and with phase 1 in flight.
-            let mv_idle = bench(iters, &mut || {
-                let t = Instant::now();
-                let ba = factors_scalar(&w, &x);
-                std::hint::black_box(ba);
-                (t.elapsed().as_nanos(), 0)
-            });
-            let mv_busy = bench(iters, &mut || {
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let t = Instant::now();
-                let ba = factors_scalar(&w, &x);
-                std::hint::black_box(ba);
-                let e = t.elapsed().as_nanos();
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                (e, 0)
-            });
-            let fast = bench(iters, &mut || {
-                let t = Instant::now();
-                let ba = Delta::factors(&w, &x);
-                std::hint::black_box(ba);
-                (t.elapsed().as_nanos(), 0)
-            });
-
-            println!(
-                "\n== {name}: head_dim 128, k 2, v {v}, hidden {hidden}; median of {iters} =="
-            );
-            let row = |label: &str, (t, p): (u128, u128)| {
-                println!(
-                    "  {label:<18}{:8.1} us   finish poll {:7.1} us",
-                    us(t),
-                    us(p)
-                )
-            };
-            row("run()", run);
-            row("run(), scalar ba", run_scalar);
-            row("split, no cpu", nocpu);
-            row("overlapped", ovl);
-            row("ovl, scalar ba", ovl_scalar);
-            row("stage only", stage_only);
-            row("poll after stage", gpu1);
-            row("upload in flight", upload);
-            row("matvec, gpu idle", mv_idle);
-            row("matvec, gpu busy", mv_busy);
-            row("factors (new)", fast);
-            println!(
-                "  -> phase-1 gpu ~{:5.1} us; overlap reclaimed {:5.1} us of wait \
-                 (run {} vs ovl {})",
-                us(gpu1.1),
-                us(run_scalar.1.saturating_sub(ovl_scalar.1)),
-                us(run_scalar.1),
-                us(ovl_scalar.1)
-            );
-        }
-    }
-    ///
-    /// Four variants over the same plan, 100 timed iterations each, median
-    /// reported: `run()` (factors, then one submit), split-without-CPU (the
-    /// two-submit overhead alone), `run_overlapped`, and the standalone factor
-    /// matvec. `hidden` is what the restructure bought; `overhead` is what the
-    /// extra submit cost.
-    #[test]
-    #[ignore = "requires Vulkan hardware"]
-    fn overlapped_latency() {
-        let (dev, queue) = crate::gpu::open().unwrap();
-        let iters = 100;
         for (head_dim, k, v, hidden, name) in [
-            (128, 2, 4, 2560, "deltanet fixture"),
-            (128, 2, 32, 2560, "factor-heavy"),
+            (128, 2, 4, 2560, "real dt_rank v=4"),
             (128, 2, 4, 4096, "wide hidden"),
+            (
+                128,
+                2,
+                32,
+                2560,
+                "factor-heavy v=32 (absent from the checkpoint)",
+            ),
         ] {
             let (c, w) = fixture(head_dim, k, v, hidden);
             let mut d = Delta::new(&c, &w, &dev, &queue).unwrap();
             let x = input(hidden, 1);
             let mut y = vec![0.; hidden];
-
-            let mut run = Vec::new();
-            let mut split = Vec::new();
-            let mut ovl = Vec::new();
-            let mut cpu = Vec::new();
-            let mut wonly = Vec::new();
-            let mut ba = vec![0.; 2 * w.a.len()];
-            w.beta_alpha.matvec(&x, &mut ba);
-            let ba = ba.clone();
             for _ in 0..10 {
                 assert!(d.run(&w, &x).is_some());
-                assert!(d.plan.stage_prefix(&x, d.split) && d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                assert!(d.run_overlapped(&w, &x).is_some());
             }
-            // One variant per loop: interleaving them in the same pass lets the
-            // previous variant's CPU threads colour the next one's timing.
+            // One variant per pass: interleaving them lets the previous
+            // variant's CPU colour the next one's timing.
+            let mut run = Vec::with_capacity(iters);
             for _ in 0..iters {
-                let t = std::time::Instant::now();
+                let t = Instant::now();
                 assert!(d.run(&w, &x).is_some());
                 run.push(t.elapsed().as_nanos());
             }
+            let mut split = Vec::with_capacity(iters);
             for _ in 0..iters {
-                let t = std::time::Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split));
-                assert!(d.plan.run_rest());
+                let t = Instant::now();
+                assert!(d.run_async(&w, &x));
                 assert!(d.finish(&mut y));
                 split.push(t.elapsed().as_nanos());
             }
-            // The same split, with only the factor *upload* between the two
-            // submissions and no CPU matvec: isolates a queue-write stall.
+            let (mut fast, mut slow) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
             for _ in 0..iters {
-                let t = std::time::Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split));
-                d.plan
-                    .queue
-                    .write_buffer(&d.factors, 0, bytemuck::cast_slice(&ba));
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                wonly.push(t.elapsed().as_nanos());
+                let t = Instant::now();
+                std::hint::black_box(Delta::factors(&w, &x));
+                fast.push(t.elapsed().as_nanos());
+                let t = Instant::now();
+                std::hint::black_box(factors_scalar(&w, &x));
+                slow.push(t.elapsed().as_nanos());
             }
-            for _ in 0..iters {
-                let t = std::time::Instant::now();
-                assert!(d.run_overlapped(&w, &x).is_some());
-                ovl.push(t.elapsed().as_nanos());
-            }
-            // Same overlap, plus a non-blocking device poll after phase 1. If the
-            // queue only advances when the device is ticked, this is what makes
-            // phase 1 actually start under the CPU matvec.
-            let mut kicked = Vec::new();
-            for _ in 0..iters {
-                let t = std::time::Instant::now();
-                assert!(d.plan.stage_prefix(&x, d.split));
-                let _ = d.plan.device.poll(wgpu::PollType::Poll);
-                let ba = Delta::factors(&w, &x);
-                d.plan
-                    .queue
-                    .write_buffer(&d.factors, 0, bytemuck::cast_slice(&ba));
-                assert!(d.plan.run_rest());
-                assert!(d.finish(&mut y));
-                kicked.push(t.elapsed().as_nanos());
-            }
-            let mut scratch = vec![0.; 2 * w.a.len()];
-            for _ in 0..iters {
-                let t = std::time::Instant::now();
-                w.beta_alpha.matvec(&x, &mut scratch);
-                cpu.push(t.elapsed().as_nanos());
-            }
-            let (run, split, ovl, cpu, wonly) = (
-                median(run),
-                median(split),
-                median(ovl),
-                median(cpu),
-                median(wonly),
-            );
-            let kicked = median(kicked);
-            let us = |ns: u128| ns as f64 / 1e3;
-            let hidden_us = us(run.saturating_sub(ovl));
             println!(
                 "\n== {name}: head_dim {head_dim}, k {k}, v {v}, hidden {hidden}; \
                  median of {iters} =="
             );
-            println!("  run()            {:7.1} us", us(run));
-            println!("  split, no cpu    {:7.1} us", us(split));
-            println!("  split + upload   {:7.1} us", us(wonly));
-            println!("  run_overlapped   {:7.1} us", us(ovl));
-            println!("  ovl + poll kick  {:7.1} us", us(kicked));
-            println!("  cpu factors      {:7.1} us", us(cpu));
             println!(
-                "  hidden {:6.1} us  ({:5.1}% of run()), split overhead {:+.1} us",
-                hidden_us,
-                100. * hidden_us / us(run),
-                us(split) - us(run)
+                "  run()            {:7.1} us   one submit, one wait",
+                us(median(run))
             );
+            println!(
+                "  run_async+finish {:7.1} us   same stream, wait deferred",
+                us(median(split))
+            );
+            println!("  factors (fast)   {:7.1} us", us(median(fast)));
+            println!("  factors (scalar) {:7.1} us", us(median(slow)));
         }
     }
 }

@@ -75,6 +75,9 @@ enum LayerState {
     Vulkan(Box<crate::gpu::Delta>),
     #[cfg(feature = "cuda")]
     Cuda(Box<crate::cuda_delta::CudaDelta>),
+    /// A full-attention block resident on the device, K/V cache included.
+    #[cfg(feature = "cuda")]
+    CudaAttn(Box<crate::cuda_attention::CudaAttn>),
     Recurrent(deltanet::DeltaState),
     Attention(attention::AttnCache),
 }
@@ -226,6 +229,61 @@ impl ModelState {
         }
         for (i, plan) in plans {
             self.layers[i] = LayerState::Cuda(Box::new(plan));
+        }
+        Ok(n)
+    }
+
+    /// Place whole full-attention blocks on CUDA before the first token: the
+    /// packed q/k/v/o weights and the whole `ctx`-row K/V cache stay resident,
+    /// so one token step moves only the block input and the block output
+    /// across the bus. Placement is partial, like the DeltaNet paths.
+    ///
+    /// A layer whose shape [`crate::cuda_attention::CudaAttn::bytes`] refuses
+    /// stays on the CPU: that covers a sparse-indexer config (where
+    /// `attention::forward` drops keys the device would attend to, so the two
+    /// paths would silently disagree), a non-power-of-two context, and shapes
+    /// outside the kernel's bounds. `Err` only when nothing was placed.
+    #[cfg(feature = "cuda")]
+    pub fn offload_cuda_attention(
+        &mut self,
+        model: &Qwen4Model,
+        mut budget: usize,
+    ) -> Result<usize, String> {
+        if !self.tokens.is_empty() {
+            return Err("cannot migrate a live sequence".into());
+        }
+        let ctx = self.capacity;
+        let mut plans = vec![];
+        for (i, layer) in model.layers.iter().take(self.layers.len()).enumerate() {
+            if !matches!(self.layers[i], LayerState::Attention(_)) {
+                continue;
+            }
+            let Some(w) = &layer.full else { continue };
+            let Some(bytes) = crate::cuda_attention::CudaAttn::bytes(&model.cfg, w, ctx) else {
+                continue;
+            };
+            if bytes > budget {
+                continue;
+            }
+            match crate::cuda_attention::CudaAttn::new(&model.cfg, w, ctx, budget) {
+                Ok(plan) => {
+                    plans.push((i, plan));
+                    budget -= bytes;
+                }
+                // Keep the blocks placed so far; a low-VRAM box gets partial
+                // residency instead of none.
+                Err(e) => {
+                    eprintln!("CUDA attention placement stopped at layer {i}: {e}");
+                    break;
+                }
+            }
+        }
+        let n = plans.len();
+        if n == 0 {
+            return Err("no attention block fits on CUDA".into());
+        }
+        for (i, plan) in plans {
+            self.layers[i] = LayerState::CudaAttn(Box::new(plan));
         }
         Ok(n)
     }
@@ -499,6 +557,18 @@ fn step(
                     .as_ref()
                     .expect("an attention block has full-attention weights");
                 attention::forward(cfg, w, &x, pos, cache)
+            }
+            #[cfg(feature = "cuda")]
+            (LayerState::CudaAttn(plan), LayerKind::Attention) => {
+                // The device state owns its own `pos` and cache length; a
+                // `None` means it can never serve this sequence again, so the
+                // run fails instead of migrating back mid-stream (the DeltaNet
+                // device arms do the same).
+                let Some(y) = plan.step(&x, pos) else {
+                    st.failed = true;
+                    return Vec::new();
+                };
+                y
             }
             (LayerState::Recurrent(state), LayerKind::Recurrent) => {
                 let w = layer
@@ -941,5 +1011,58 @@ mod tests {
             let b = forward_with_stages(&model, *token, pos, &mut dumped, Some(&mut sink));
             assert_eq!(a, b, "the sink changed the forward at position {pos}");
         }
+    }
+
+    /// The resident CUDA attention block must land on the same logits as the
+    /// CPU attention cache. Only layer 1's attention moves, so any divergence
+    /// comes from that block alone.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_placement_matches_cpu_logits() {
+        let model = model();
+        let mut cpu = ModelState::new(&model, model.cfg.ctx);
+        let mut gpu = ModelState::new(&model, model.cfg.ctx);
+        let placed = gpu
+            .offload_cuda_attention(&model, 256 << 20)
+            .expect("CUDA attention placement");
+        assert_eq!(placed, 1, "the fixture has one full-attention block");
+        assert!(
+            matches!(gpu.layers[1], LayerState::CudaAttn(_)),
+            "layer 1 did not move to the device"
+        );
+
+        let mut worst = 0.0f32;
+        for (pos, token) in [2u32, 3, 0, 1, 2].iter().enumerate() {
+            let a = forward(&model, *token, pos, &mut cpu);
+            let b = forward(&model, *token, pos, &mut gpu);
+            gpu.check()
+                .expect("the device attention state stayed healthy");
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                worst = worst.max((x - y).abs());
+            }
+        }
+        println!("logits max abs divergence {worst:.3e}");
+        assert!(worst < 5e-3, "logits diverged by {worst:.3e}");
+    }
+
+    /// A sparse-indexer config keeps its attention on the CPU: `CudaAttn`
+    /// refuses those shapes, so placement must report that nothing fits rather
+    /// than run dense device attention beside a sparse CPU reference.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sparse_indexer_attention_is_not_placed_on_cuda() {
+        let mut model = model();
+        model.cfg.compress_ratios = vec![8, 1, 1];
+        let mut st = ModelState::new(&model, model.cfg.ctx);
+        let err = st
+            .offload_cuda_attention(&model, 256 << 20)
+            .expect_err("a sparse indexer config must not be placed");
+        assert!(err.contains("no attention block fits"), "{err}");
+        assert!(
+            matches!(st.layers[1], LayerState::Attention(_)),
+            "layer 1 must still be a CPU attention cache"
+        );
     }
 }

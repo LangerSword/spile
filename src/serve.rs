@@ -224,11 +224,16 @@ fn generate(
     };
     n_predict = n_predict.min(ctx - tokens.len()).min(4096);
     let mut st = ModelState::with_kv(model, ctx, cache_bytes, half);
+    #[cfg(feature = "cuda")]
     if let Some(bytes) = env_mb("SPILE_CUDA_DELTA_MB") {
         match st.offload_cuda_delta(model, bytes) {
             Ok(n) => eprintln!("CUDA DeltaNet: {n} resident layers"),
             Err(e) => eprintln!("DeltaNet on CPU: {e}"),
         }
+    }
+    #[cfg(not(feature = "cuda"))]
+    if env_mb("SPILE_CUDA_DELTA_MB").is_some() {
+        eprintln!("DeltaNet on CPU: build with --features cuda");
     }
     let started = Instant::now();
     let mut pos = 0usize;
