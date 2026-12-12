@@ -1,0 +1,64 @@
+#!/bin/bash
+# Build spile, host Qwen4-35B-A3B on the MSI laptop (lakshaya-gpt, RTX 3050),
+# forward it to a local port here, wait for health, then run live completions.
+# Idempotent: existing spile-serve and port-forward are restarted.
+# Env knobs: SPILE_PORT (8080 remote), SPILE_FWD_PORT (18096 local),
+# SPILE_CTX (32768), SPILE_CUDA_DELTA_MB (0=off).
+set -eu
+
+cd "$(dirname "$0")/.."
+export CUDA_HOME="${CUDA_HOME:-/opt/cuda}" CARGO_BUILD_JOBS=2
+SSH_CFG="${SPILE_SSH_CONFIG:-$HOME/.hermes/cache/scratch/spile.ssh}"
+REMOTE_HOST="${SPILE_REMOTE_HOST:-lakshaya-gpt}"
+PORT="${SPILE_PORT:-8080}"
+FWD_PORT="${SPILE_FWD_PORT:-18096}"
+CTX="${SPILE_CTX:-65536}"
+CUD="${SPILE_CUDA_DELTA_MB:-0}"
+BIN="${TMPDIR:-/tmp}/spile-serve"
+FWD_PID_FILE="${TMPDIR:-/tmp}/spile-fwd.pid"
+MODEL="$HOME/Models/turbofit/weights/IQ3_XXS/Qwen4-35B-A3B-IQ3_XXS.gguf"
+LOG="$HOME/.cache/spile-bench/spile-serve.log"
+LOCAL="http://127.0.0.1:$FWD_PORT"
+
+echo "building spile (release, --features cuda)..."
+cargo build -q --release --features cuda
+strip -o "$BIN" target/release/spile
+ssh -F "$SSH_CFG" "$REMOTE_HOST" 'pkill -x spile-serve 2>/dev/null || true; sleep 1'
+scp -q -F "$SSH_CFG" "$BIN" "$REMOTE_HOST:.cache/spile-bench/spile-serve"
+
+echo "starting spile serve on $REMOTE_HOST..."
+ssh -F "$SSH_CFG" "$REMOTE_HOST" "
+set -eu
+mkdir -p ~/.cache/spile-bench
+setsid nohup env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 SPILE_CUDA_DELTA_MB=$CUD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
+echo \$! > ~/.cache/spile-bench/spile-serve.pid
+for i in \$(seq 1 60); do
+  curl -fsS http://127.0.0.1:$PORT/health >/dev/null 2>&1 && break
+  sleep 2
+done
+curl -fsS http://127.0.0.1:$PORT/health
+echo
+"
+
+echo "forwarding localhost:$FWD_PORT -> $REMOTE_HOST:$PORT..."
+if [ -f "$FWD_PID_FILE" ]; then
+  kill "$(cat "$FWD_PID_FILE")" 2>/dev/null || true
+  sleep 1
+fi
+setsid nohup ssh -F "$SSH_CFG" -N -L "$FWD_PORT:127.0.0.1:$PORT" "$REMOTE_HOST" >/dev/null 2>&1 < /dev/null &
+echo $! > "$FWD_PID_FILE"
+sleep 2
+
+echo "--- health from here ($LOCAL) ---"
+curl -fsS "$LOCAL/health"
+echo
+
+echo "--- live completion from here (spile serve /completion) ---"
+curl -fsS "$LOCAL/completion" \
+  -d '{"prompt":"Once upon a time","n_predict":48,"temperature":0}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["content"]); t=d.get("timings",{}); print("predicted: %.2f tok/s (%s tokens, %.0f ms)" % (t.get("predicted_per_second",0), t.get("predicted_n"), t.get("predicted_ms",0)))'
+
+echo "--- live chat completion from here (/v1/chat/completions) ---"
+curl -fsS "$LOCAL/v1/chat/completions" \
+  -d '{"model":"qwen4-local","messages":[{"role":"user","content":"Once upon a time"}],"max_tokens":32,"temperature":0}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["choices"][0]["message"]["content"]); print("usage:", d.get("usage"))'

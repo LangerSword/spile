@@ -184,6 +184,12 @@ impl Tokenizer {
         self.pieces.get(id as usize).map(String::as_str)
     }
 
+    /// Id of an exact piece string (special tokens included), for callers
+    /// that assemble token sequences themselves (chat templates).
+    pub fn id_for_piece(&self, piece: &str) -> Option<u32> {
+        self.piece_to_id.get(piece).copied()
+    }
+
     /// Encode text like llama.cpp's SPM or BPE path; `add_special` prepends BOS.
     pub fn encode(&self, text: &str, add_special: bool) -> Vec<u32> {
         let mut out = Vec::new();

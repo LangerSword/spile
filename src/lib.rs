@@ -19,6 +19,7 @@ mod q8;
 pub mod quant;
 pub mod quant_avx512;
 pub mod qwen4;
+pub mod serve;
 pub mod spec;
 pub mod tensor;
 pub mod tokenizer;
