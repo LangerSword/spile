@@ -434,12 +434,32 @@ pub fn shared_batch(cfg: &Qwen4Config, w: &Moe, xs: &[f32], tokens: usize) -> Ve
     down
 }
 
+/// Which way a chunk's routed experts are run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routed {
+    /// Expert by expert, token by token: every picked expert's rows are read
+    /// once per token that picked it.
+    PerToken,
+    /// After routing the whole chunk, group the `(token, expert)` picks by
+    /// expert and run each expert's gate/up/down once over all of its tokens'
+    /// rows, so the expert's weights are read once per chunk instead of once
+    /// per token that picked it.
+    Grouped,
+}
+
+/// [`Routed`] from `SPILE_PREFILL_GROUPED` (unset or anything but `0` groups).
+fn routed_mode() -> Routed {
+    match std::env::var("SPILE_PREFILL_GROUPED") {
+        Ok(v) if v == "0" => Routed::PerToken,
+        _ => Routed::Grouped,
+    }
+}
+
 /// One MoE layer over a chunk of tokens: the router and the shared expert run
-/// as matmuls over the chunk, while each token's routed experts still loop per
-/// token (different tokens pick different experts, so their rows cannot share).
+/// as matmuls over the chunk, and the routed experts run in `mode`.
 ///
 /// Every projection is the same `dot_row` the per-token path runs, and the
-/// shared branch is added to the routed sum in the same order as
+/// routed sum is added onto the shared branch in the same order as
 /// [`forward_cached`], so the rows are bit-identical to a per-token loop.
 pub fn forward_chunk(
     cfg: &Qwen4Config,
@@ -449,22 +469,227 @@ pub fn forward_chunk(
     cache: &mut ExpertCache,
     block: u16,
 ) -> Vec<f32> {
+    forward_chunk_mode(cfg, w, xs, tokens, cache, block, routed_mode())
+}
+
+/// [`forward_chunk`] with the routed-expert strategy chosen by the caller
+/// (the prefill ablation in `block`'s bench uses this).
+pub fn forward_chunk_mode(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    xs: &[f32],
+    tokens: usize,
+    cache: &mut ExpertCache,
+    block: u16,
+    mode: Routed,
+) -> Vec<f32> {
     assert_eq!(
         xs.len(),
         tokens * cfg.hidden,
         "moe chunk has the wrong length"
     );
     let logits = route_logits(cfg, w, xs, tokens);
+    let picks: Vec<Vec<(usize, f32)>> = (0..tokens)
+        .map(|t| picked(cfg, &logits[t * cfg.n_experts..(t + 1) * cfg.n_experts]))
+        .collect();
     let mut out = shared_batch(cfg, w, xs, tokens);
-    for (t, row) in out.chunks_exact_mut(cfg.hidden).enumerate() {
-        let x = &xs[t * cfg.hidden..(t + 1) * cfg.hidden];
-        let picked = picked(cfg, &logits[t * cfg.n_experts..(t + 1) * cfg.n_experts]);
-        let routed = routed_cached(cfg, w, x, &picked, cache, block);
-        for (o, v) in row.iter_mut().zip(routed) {
-            *o += v;
+    match mode {
+        Routed::PerToken => {
+            for (t, row) in out.chunks_exact_mut(cfg.hidden).enumerate() {
+                let x = &xs[t * cfg.hidden..(t + 1) * cfg.hidden];
+                let routed = routed_cached(cfg, w, x, &picks[t], cache, block);
+                for (o, v) in row.iter_mut().zip(routed) {
+                    *o += v;
+                }
+            }
         }
+        Routed::Grouped => grouped_routed(cfg, w, xs, tokens, &picks, cache, block, &mut out),
     }
     out
+}
+
+/// `out[r * tokens + t] = dot(row r, xs[t])` over cached expert bytes: the
+/// grouped counterpart of [`matvec_bytes`], row-outer so a weight row is
+/// dequantized once and dotted against every token of the group.
+///
+/// Every element is the same `dot_row` call [`Qt::matvec_rows`] makes, so the
+/// result is bit-identical to running the matvec once per token.
+fn matmul_bytes(
+    ty: GgmlType,
+    rows_bytes: &[u8],
+    rows: usize,
+    xs: &[f32],
+    tokens: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    let (block_elems, block_bytes) = ty.block();
+    let row_bytes = (cols / block_elems) * block_bytes;
+    debug_assert_eq!(rows_bytes.len(), rows * row_bytes);
+    // Row-major scratch: one weight row's dots for the whole group are
+    // contiguous, so a worker owns a whole row and reads its bytes once.
+    let mut tmp = vec![0.0f32; rows * tokens];
+    let run = |r: usize, slot: &mut [f32]| {
+        let row = &rows_bytes[r * row_bytes..(r + 1) * row_bytes];
+        for (t, o) in slot.iter_mut().enumerate() {
+            *o = dot_row(ty, row, &xs[t * cols..(t + 1) * cols]);
+        }
+    };
+    if rows * tokens >= 4096 {
+        tmp.par_chunks_mut(tokens)
+            .enumerate()
+            .for_each(|(r, slot)| run(r, slot));
+    } else {
+        for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
+            run(r, slot);
+        }
+    }
+    // Transpose into the token-major layout the callers read.
+    for (t, row) in out.chunks_exact_mut(rows).enumerate() {
+        for (r, o) in row.iter_mut().enumerate() {
+            *o = tmp[r * tokens + t];
+        }
+    }
+}
+
+/// The routed experts of a chunk with the chunk's picks grouped by expert.
+///
+/// Grouping only reorders the loop nest: expert `e`'s gate and up rows are
+/// dotted against every row of every token that picked `e` (in one row-outer
+/// pass, so the weights are read once), `silu(gate) * up` is formed per
+/// `(token, row)`, and `down` runs over the group's activated rows. Each
+/// token's weighted expert outputs are then summed in its own route order,
+/// starting from zero and added onto the shared branch exactly as
+/// [`forward_cached`] adds them, so the chunk's rows stay bit-identical to the
+/// per-token path.
+#[allow(clippy::too_many_arguments)]
+fn grouped_routed(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    xs: &[f32],
+    tokens: usize,
+    picks: &[Vec<(usize, f32)>],
+    cache: &mut ExpertCache,
+    block: u16,
+    out: &mut [f32],
+) {
+    let hidden = cfg.hidden;
+    let f = cfg.ffn_expert;
+    let k = cfg.n_experts_used.min(cfg.n_experts);
+    let layout = ExpertLayout::of(w);
+    // (token, route slot, router weight) per expert, in token order so a
+    // group's rows stay in the order the per-token path visits them.
+    let mut groups: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); cfg.n_experts];
+    for (t, p) in picks.iter().enumerate() {
+        for (slot, &(e, weight)) in p.iter().enumerate() {
+            if let Some(g) = groups.get_mut(e) {
+                g.push((t, slot, weight));
+            }
+        }
+    }
+
+    // Cache bookkeeping matches the per-token path: one affinity record per
+    // token's picks, and a streamed miss per pick when nothing can be held.
+    for p in picks {
+        cache.record(block, p);
+    }
+    let fits = cache.fits(1);
+    if !fits {
+        for _ in 0..tokens {
+            cache.streamed(k);
+        }
+    }
+
+    // `prod[t * k * hidden + slot * hidden ..]` = weight * the expert's down
+    // output for that token, so each token can be summed in route order.
+    let mut prod = vec![0.0f32; tokens * k * hidden];
+    let mut xs_e: Vec<f32> = Vec::new();
+    let mut gate: Vec<f32> = Vec::new();
+    let mut up: Vec<f32> = Vec::new();
+    let mut act: Vec<f32> = Vec::new();
+    let mut down: Vec<f32> = Vec::new();
+
+    for (e, group) in groups.iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
+        let n = group.len();
+        // The group's input rows, gathered so the kernel walks them contiguously.
+        xs_e.clear();
+        xs_e.reserve(n * hidden);
+        for &(t, _, _) in group {
+            xs_e.extend_from_slice(&xs[t * hidden..(t + 1) * hidden]);
+        }
+        gate.resize(n * f, 0.0);
+        up.resize(n * f, 0.0);
+        act.resize(n * f, 0.0);
+        down.resize(n * hidden, 0.0);
+
+        let mut run = |bytes: Option<&[u8]>| {
+            match bytes {
+                Some(b) => {
+                    let gate_len = f * layout.gate_row_bytes;
+                    let up_len = f * layout.up_row_bytes;
+                    let (gate_up, down_bytes) = b.split_at(gate_len + up_len);
+                    let (gate_bytes, up_bytes) = gate_up.split_at(gate_len);
+                    matmul_bytes(layout.gate_ty, gate_bytes, f, &xs_e, n, hidden, &mut gate);
+                    matmul_bytes(layout.up_ty, up_bytes, f, &xs_e, n, hidden, &mut up);
+                    for i in 0..act.len() {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    matmul_bytes(layout.down_ty, down_bytes, hidden, &act, n, f, &mut down);
+                }
+                None => {
+                    w.gate_exps.matmul_rows(e * f, f, &xs_e, n, &mut gate);
+                    w.up_exps.matmul_rows(e * f, f, &xs_e, n, &mut up);
+                    for i in 0..act.len() {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    w.down_exps
+                        .matmul_rows(e * hidden, hidden, &act, n, &mut down);
+                }
+            }
+            for (i, &(t, slot, weight)) in group.iter().enumerate() {
+                let base = (t * k + slot) * hidden;
+                let d = &down[i * hidden..(i + 1) * hidden];
+                for (p, v) in prod[base..base + hidden].iter_mut().zip(d) {
+                    *p = weight * v;
+                }
+            }
+        };
+
+        if fits {
+            if let Some(bytes) = cache.get(block, e as u16) {
+                run(Some(bytes));
+            } else if cache.admit(block, e) {
+                let size = f * (layout.gate_row_bytes + layout.up_row_bytes)
+                    + hidden * layout.down_row_bytes;
+                let mut entry = Vec::with_capacity(size);
+                copy_expert_rows(cfg, w, e, &layout, &mut entry);
+                run(Some(&entry));
+                cache.insert(block, e as u16, entry);
+            } else {
+                run(None);
+            }
+        } else {
+            run(None);
+        }
+    }
+
+    // Per token: the routed sum in route order, then onto the shared branch.
+    let mut acc = vec![0.0f32; hidden];
+    for (t, row) in out.chunks_exact_mut(hidden).enumerate() {
+        acc.iter_mut().for_each(|a| *a = 0.0);
+        for slot in 0..picks[t].len() {
+            let base = (t * k + slot) * hidden;
+            for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
+                *a += p;
+            }
+        }
+        for (o, a) in row.iter_mut().zip(acc.iter()) {
+            *o += a;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -833,6 +1058,49 @@ mod tests {
             "the second call must be all hits"
         );
         assert_eq!(second.evictions, 0);
+    }
+
+    /// Grouped expert batching must be bit-identical to the per-token chunked
+    /// path, for tokens that share experts, tokens that pick disjoint experts,
+    /// and both cache states (warm entries and the streamed fallback).
+    #[test]
+    fn grouped_chunk_matches_per_token_routing() {
+        let c = cfg(32, 4, 2, 32, 32);
+        let w = moe_of(GgmlType::F32, 32, 4, 32);
+        let tokens = 6;
+        // Tokens 0..3 are the same row (same picks), 3..6 are distinct: one
+        // chunk holds both a shared group and disjoint groups.
+        let mut xs = Vec::new();
+        for t in 0..tokens {
+            let base = if t < 3 { 0.1 } else { 0.1 + t as f32 * 0.07 };
+            xs.extend(ramp(32, base));
+        }
+        // A warm cache (every expert admitted) and a budget too small to hold
+        // one (the streamed fallback) must both agree.
+        for budget in [1usize << 20, 16] {
+            let mut a = ExpertCache::new(budget);
+            let mut b = ExpertCache::new(budget);
+            let per_token = forward_chunk_mode(&c, &w, &xs, tokens, &mut a, 0, Routed::PerToken);
+            let grouped = forward_chunk_mode(&c, &w, &xs, tokens, &mut b, 0, Routed::Grouped);
+            assert_eq!(
+                per_token, grouped,
+                "grouped chunk differs with a {budget} byte cache"
+            );
+        }
+        // ... and the chunk equals the per-token `forward_cached` loop the
+        // sequential prefill runs, for every token.
+        let mut cache = ExpertCache::new(1 << 20);
+        let grouped = forward_chunk_mode(&c, &w, &xs, tokens, &mut cache, 0, Routed::Grouped);
+        let mut cache = ExpertCache::new(1 << 20);
+        for t in 0..tokens {
+            let x = &xs[t * 32..(t + 1) * 32];
+            let want = forward_cached(&c, &w, x, &mut cache, 0);
+            assert_eq!(
+                &grouped[t * 32..(t + 1) * 32],
+                &want[..],
+                "token {t} differs from the sequential forward_cached row"
+            );
+        }
     }
 
     #[test]

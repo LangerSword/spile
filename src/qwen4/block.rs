@@ -467,10 +467,12 @@ pub const PREFILL_CHUNK: usize = 64;
 /// projections, the MoE router and the shared expert, and the delta/attention
 /// projections that only see the block input) run as a matmul over the chunk's
 /// rows, so each weight row is read from the page cache once per chunk instead
-/// of once per token. Everything that carries state across tokens stays
-/// sequential and in order: the PLE window and short conv, the DeltaNet conv
-/// history and delta-rule state, the KV append and rope, and each token's own
-/// expert picks.
+/// of once per token. The routed experts are grouped by expert across the
+/// chunk ([`moe::Routed::Grouped`]), so an expert's weights are read once per
+/// chunk rather than once per token that picked it. Everything that carries
+/// state across tokens stays sequential and in order: the PLE window and short
+/// conv, the DeltaNet conv history and delta-rule state, the KV append and
+/// rope.
 ///
 /// The structure is layer-outer / token-inner, which is what makes the batching
 /// legal: at layer `i` the input of every chunk token is already final, because
@@ -490,9 +492,30 @@ pub fn prefill_tokens(
     start_pos: usize,
     st: &mut ModelState,
 ) -> Vec<f32> {
+    prefill_tokens_with(model, tokens, start_pos, st, None)
+}
+
+/// [`prefill_tokens`] with the routed-expert strategy pinned instead of read
+/// from `SPILE_PREFILL_GROUPED`: `Some(true)` groups the chunk's picks by
+/// expert, `Some(false)` keeps the per-token loop, `None` follows the
+/// environment. Only the benchmark and the equivalence tests need to override.
+pub fn prefill_tokens_with(
+    model: &Qwen4Model,
+    tokens: &[u32],
+    start_pos: usize,
+    st: &mut ModelState,
+    grouped: Option<bool>,
+) -> Vec<f32> {
     if tokens.is_empty() {
         return Vec::new();
     }
+    let mode = grouped.map(|g| {
+        if g {
+            moe::Routed::Grouped
+        } else {
+            moe::Routed::PerToken
+        }
+    });
     let cfg = &model.cfg;
     if st.failed {
         return Vec::new();
@@ -617,7 +640,18 @@ pub fn prefill_tokens(
 
             let t_ffn = prof.then(Instant::now);
             let x = hc::mix_batch(cfg, &layer.hc_ffn, &streams, n);
-            let y = moe::forward_chunk(cfg, &layer.moe, &x, n, &mut st.expert_cache, i as u16);
+            let y = match mode {
+                Some(mode) => moe::forward_chunk_mode(
+                    cfg,
+                    &layer.moe,
+                    &x,
+                    n,
+                    &mut st.expert_cache,
+                    i as u16,
+                    mode,
+                ),
+                None => moe::forward_chunk(cfg, &layer.moe, &x, n, &mut st.expert_cache, i as u16),
+            };
             streams = hc::apply_batch(cfg, &layer.hc_ffn, &streams, &y, n);
             if let (Some(t0), Some(t1)) = (t_attn, t_ffn) {
                 let now = Instant::now();
@@ -889,10 +923,10 @@ mod tests {
     }
 
     /// The correctness gate for chunked prefill: a prompt longer than one chunk
-    /// run through [`prefill_tokens`] must leave exactly the state and the
-    /// next-token logits that the per-token `prefill_token` loop leaves.
-    #[test]
-    fn chunked_prefill_matches_sequential() {
+    /// run through [`prefill_tokens_with`] must leave exactly the state and the
+    /// next-token logits that the per-token `prefill_token` loop leaves, for
+    /// both routed-expert strategies.
+    fn check_chunked_prefill_matches_sequential(grouped: Option<bool>) {
         let m = model();
         // 70 tokens is more than one default chunk, so the chunk boundary (and
         // the position bookkeeping across it) is exercised.
@@ -907,11 +941,11 @@ mod tests {
         let want = forward(&m, prompt[last], last, &mut seq);
 
         let mut chunked = ModelState::new(&m, ctx);
-        let got = prefill_tokens(&m, &prompt, 0, &mut chunked);
+        let got = prefill_tokens_with(&m, &prompt, 0, &mut chunked, grouped);
 
         assert_eq!(
             want, got,
-            "the chunked prefill logits differ from the sequential ones"
+            "the chunked prefill logits differ from the sequential ones (grouped {grouped:?})"
         );
         // The carry-over state the next decode step reads must agree too.
         assert_eq!(
@@ -931,6 +965,46 @@ mod tests {
         let a = forward(&m, 3, prompt.len(), &mut seq);
         let b = forward(&m, 3, prompt.len(), &mut chunked);
         assert_eq!(a, b, "the decode step after a chunked prefill differs");
+    }
+
+    #[test]
+    fn chunked_prefill_matches_sequential() {
+        // The default strategy (grouped) and the per-token ablation both have
+        // to land on the sequential logits exactly.
+        check_chunked_prefill_matches_sequential(Some(true));
+        check_chunked_prefill_matches_sequential(Some(false));
+        check_chunked_prefill_matches_sequential(None);
+    }
+
+    /// Grouped expert batching must be bit-identical to the per-token chunked
+    /// path on prompts where tokens share experts and where they do not: a
+    /// 2-expert top-1 router with 4 distinct token ids gives both cases inside
+    /// one chunk, and the 70-token prompt crosses a chunk boundary.
+    #[test]
+    fn grouped_prefill_is_bit_identical_to_per_token() {
+        let m = model();
+        for prompt in [
+            // Every token the same: one expert serves the whole chunk.
+            vec![2u32; 20],
+            // Alternating ids: the picks split across both experts.
+            (0..20).map(|i| (i % 2) as u32).collect::<Vec<_>>(),
+            // Longer than a chunk, with repeats across the boundary.
+            (0..70).map(|i| (i * 5 % 4) as u32).collect::<Vec<_>>(),
+        ] {
+            let ctx = prompt.len() + 8;
+            let mut per_token = ModelState::new(&m, ctx);
+            let a = prefill_tokens_with(&m, &prompt, 0, &mut per_token, Some(false));
+            let mut g = ModelState::new(&m, ctx);
+            let b = prefill_tokens_with(&m, &prompt, 0, &mut g, Some(true));
+            assert_eq!(
+                a,
+                b,
+                "grouped logits differ for a {} token prompt",
+                prompt.len()
+            );
+            assert_eq!(recurring(&per_token, 0), recurring(&g, 0));
+            assert_eq!(per_token.tokens, g.tokens, "the PLE window diverged");
+        }
     }
 
     /// A prefill interrupted mid-prompt must be resumable: chunking a prompt at
@@ -1387,6 +1461,10 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4096);
+        let rounds: usize = std::env::var("SPILE_CHUNK_BENCH_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
         let file = GgufFile::open(std::path::Path::new(&path)).expect("open the checkpoint");
         let g = file.parse().expect("parse the checkpoint");
         let model = Qwen4Model::load(&g, Some(file.mapping())).expect("bind the checkpoint");
@@ -1395,32 +1473,74 @@ mod tests {
             .map(|i| (i * 7919 % (model.cfg.vocab - 1)) as u32)
             .collect();
 
-        let mut seq = ModelState::new(&model, ctx);
-        let t0 = Instant::now();
-        for (pos, &token) in prompt[..n - 1].iter().enumerate() {
-            prefill_token(&model, token, pos, &mut seq);
+        // Three arms over the same prompt and the same fresh state each time:
+        //   seq       - one forward per token (the sequential prefill)
+        //   per-token - [`prefill_tokens_with`] with the routed experts still
+        //               looping per token (`Routed::PerToken`)
+        //   grouped   - [`prefill_tokens_with`] with the chunk's expert picks
+        //               grouped by expert (`Routed::Grouped`)
+        // The arms run interleaved (round-robin) so a page-cache or load drift
+        // hits them all alike; the report gives every round and the best.
+        let mut times = [[0.0f64; 3]; 8];
+        let mut logits: Vec<Vec<f32>> = Vec::new();
+        for row in times[..rounds.min(8)].iter_mut() {
+            for (arm, slot) in row.iter_mut().enumerate() {
+                let started = Instant::now();
+                let (got, state) = match arm {
+                    0 => {
+                        let mut st = ModelState::new(&model, ctx);
+                        for (pos, &token) in prompt[..n - 1].iter().enumerate() {
+                            prefill_token(&model, token, pos, &mut st);
+                        }
+                        (forward(&model, prompt[n - 1], n - 1, &mut st), st)
+                    }
+                    1 => {
+                        let mut st = ModelState::new(&model, ctx);
+                        let got = prefill_tokens_with(&model, &prompt, 0, &mut st, Some(false));
+                        (got, st)
+                    }
+                    _ => {
+                        let mut st = ModelState::new(&model, ctx);
+                        let got = prefill_tokens_with(&model, &prompt, 0, &mut st, Some(true));
+                        (got, st)
+                    }
+                };
+                *slot = started.elapsed().as_secs_f64();
+                let stats = state.expert_cache_stats();
+                assert!(stats.hits + stats.misses > 0);
+                logits.push(got);
+            }
         }
-        let want = forward(&model, prompt[n - 1], n - 1, &mut seq);
-        let sequential = t0.elapsed().as_secs_f64();
-
-        let mut chunked = ModelState::new(&model, ctx);
-        let t1 = Instant::now();
-        let got = prefill_tokens(&model, &prompt, 0, &mut chunked);
-        let batched = t1.elapsed().as_secs_f64();
-
-        let worst = want
+        let worst = logits[1..]
             .iter()
-            .zip(&got)
-            .map(|(a, b)| (a - b).abs())
+            .flat_map(|l| l.iter().zip(&logits[0]).map(|(a, b)| (a - b).abs()))
             .fold(0.0f32, f32::max);
+        let best = |arm: usize| {
+            times[..rounds.min(8)]
+                .iter()
+                .map(|row| row[arm])
+                .fold(f64::INFINITY, f64::min)
+        };
+        let names = ["sequential", "chunked-per-token", "chunked-grouped"];
+        for (arm, name) in names.iter().enumerate() {
+            let per_round: Vec<String> = times[..rounds.min(8)]
+                .iter()
+                .map(|row| format!("{:.2}", row[arm]))
+                .collect();
+            println!(
+                "prefill {n} tokens {name:>18}: best {:.3}s ({:.2} ms/token), rounds [{}]",
+                best(arm),
+                best(arm) * 1e3 / n as f64,
+                per_round.join(", ")
+            );
+        }
         println!(
-            "prefill {n} tokens: sequential {sequential:.3}s ({:.1} ms/token), \
-             chunked {batched:.3}s ({:.1} ms/token), speedup {:.2}x, {}",
-            sequential * 1e3 / n as f64,
-            batched * 1e3 / n as f64,
-            sequential / batched,
+            "speedup vs sequential: per-token {:.2}x, grouped {:.2}x; grouped vs per-token {:.2}x; {}",
+            best(0) / best(1),
+            best(0) / best(2),
+            best(1) / best(2),
             if worst == 0.0 {
-                "logits bit-identical".to_string()
+                "logits bit-identical across all arms".to_string()
             } else {
                 format!("max |dlogit| {worst:.3e}")
             }
