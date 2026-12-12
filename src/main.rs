@@ -226,6 +226,22 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn configure_cuda(offload: impl FnOnce(usize) -> Result<(), String>) -> Result<(), String> {
+    if let Ok(value) = std::env::var("SPILE_CUDA_MB") {
+        let budget = value
+            .parse::<usize>()
+            .ok()
+            .and_then(|v| v.checked_mul(1 << 20))
+            .ok_or("invalid SPILE_CUDA_MB")?;
+        if budget > 0 {
+            if let Err(e) = offload(budget) {
+                eprintln!("CUDA unavailable: {e}; using CPU");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn configure_gpu(offload: impl FnOnce(usize) -> Result<(), String>) -> Result<(), String> {
     if let Ok(value) = std::env::var("SPILE_GPU_MB") {
         let budget = value
@@ -374,6 +390,7 @@ fn load_qwen4(
         .into());
     }
     configure_gpu(|budget| model.output.offload(budget))?;
+    configure_cuda(|budget| model.output.offload_cuda(budget))?;
     let dump_stages = std::env::var_os("SPILE_DUMP_STAGES").is_some();
     let mut stage_sink = |stage: spile::qwen4::block::Stage, pos: usize, values: &[f32]| {
         // Every stage of one forward carries the position, which is the block
@@ -606,6 +623,7 @@ fn forward(
         ctx.unwrap_or(model.cfg.ctx),
     )?;
     configure_gpu(|budget| model.offload_head(budget))?;
+    configure_cuda(|budget| model.offload_head_cuda(budget))?;
     let mut cache = spile::model::KvCache::with_ctx(&model.cfg, needed);
     let mut scratch = spile::model::Scratch::new(&model.cfg);
     let profiling = std::env::var_os("SPILE_PROFILE").is_some();

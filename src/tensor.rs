@@ -53,6 +53,8 @@ pub struct Qt {
     data: Storage,
     #[cfg(feature = "gpu")]
     gpu: Option<Arc<std::sync::Mutex<crate::gpu::Head>>>,
+    #[cfg(feature = "cuda")]
+    cuda: Option<Arc<std::sync::Mutex<crate::cuda::CudaHead>>>,
 }
 
 impl Qt {
@@ -70,6 +72,8 @@ impl Qt {
             data: Storage::Owned(data),
             #[cfg(feature = "gpu")]
             gpu: None,
+            #[cfg(feature = "cuda")]
+            cuda: None,
         })
     }
 
@@ -93,6 +97,8 @@ impl Qt {
             data: Storage::Mapped { map, start, len },
             #[cfg(feature = "gpu")]
             gpu: None,
+            #[cfg(feature = "cuda")]
+            cuda: None,
         })
     }
 
@@ -146,6 +152,22 @@ impl Qt {
         }
     }
 
+    /// Try to keep this projection on CUDA within a buffer budget in bytes.
+    pub fn offload_cuda(&mut self, budget: usize) -> Result<(), String> {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda = Some(Arc::new(std::sync::Mutex::new(crate::cuda::CudaHead::new(
+                self, budget,
+            )?)));
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = budget;
+            Err("build with --features cuda".into())
+        }
+    }
+
     /// `out[r] = dot(row r, x)` for a single token vector.
     pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
         #[cfg(feature = "gpu")]
@@ -153,6 +175,15 @@ impl Qt {
             if x.len() == self.cols
                 && out.len() == self.rows
                 && gpu.lock().is_ok_and(|mut g| g.run(x, out))
+            {
+                return;
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = &self.cuda {
+            if x.len() == self.cols
+                && out.len() == self.rows
+                && cuda.lock().is_ok_and(|mut c| c.run(x, out))
             {
                 return;
             }

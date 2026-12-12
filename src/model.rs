@@ -133,7 +133,11 @@ struct MoeLayer {
 
 /// The feed-forward half of a block: one dense MLP or a routed MoE.
 enum Mlp {
-    Dense { w_gate: Qt, w_up: Qt, w_down: Qt },
+    Dense {
+        w_gate: Qt,
+        w_up: Qt,
+        w_down: Box<Qt>,
+    },
     Moe(Box<MoeLayer>),
 }
 
@@ -381,6 +385,13 @@ impl Model {
             .unwrap_or(&mut self.token_embd)
             .offload(budget)
     }
+
+    pub fn offload_head_cuda(&mut self, budget: usize) -> Result<(), String> {
+        self.output
+            .as_mut()
+            .unwrap_or(&mut self.token_embd)
+            .offload_cuda(budget)
+    }
     /// Load every tensor into memory.
     pub fn load(g: &Gguf) -> Result<Self, ModelError> {
         Self::load_from(&Source::Copy, g)
@@ -437,7 +448,7 @@ impl Model {
                 Mlp::Dense {
                     w_gate: load_qt(src, g, &p("ffn_gate.weight"))?,
                     w_up: load_qt(src, g, &p("ffn_up.weight"))?,
-                    w_down: load_qt(src, g, &p("ffn_down.weight"))?,
+                    w_down: Box::new(load_qt(src, g, &p("ffn_down.weight"))?),
                 }
             };
             layers.push(Layer {

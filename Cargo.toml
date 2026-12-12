@@ -14,13 +14,23 @@ rayon = "1"
 wgpu = { version = "28", optional = true, default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
+cudarc = { version = "0.19", features = ["cuda-13040"], optional = true }
 
 [features]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+cuda = ["dep:cudarc"]
 
 [[example]]
 name = "expert_gpu_probe"
 required-features = ["gpu"]
+
+[[example]]
+name = "cuda_expert_probe"
+required-features = ["cuda"]
+
+[[example]]
+name = "cuda_probe"
+required-features = ["cuda"]
 
 [profile.release]
 opt-level = 3

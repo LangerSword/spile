@@ -163,6 +163,27 @@ The 6.3 tok/s figure in the Speed section is llama.cpp on the same box, not
 a spile baseline; the previous spile baseline is the 4.06 tok/s session
 recorded there.
 
+## Optional CUDA backend (`--features cuda`)
+
+```sh
+CUDA_HOME=/opt/cuda CARGO_BUILD_JOBS=2 cargo build --release --features cuda
+SPILE_CUDA_MB=768 target/release/spile qwen4 model.gguf -p "Once upon a time" -n 64
+```
+
+Kernels are NVIDIA CUDA C++ compiled at runtime with NVRTC via cudarc (no
+nvcc needed; runtime libs under `CUDA_HOME`). `SPILE_CUDA_MB` budgets packed
+output weights plus activation/result buffers, excluding driver overhead;
+both `forward` and `qwen4` support F32/F16/Q4_0/Q8_0/Q6_K/Q5_K heads, with
+automatic CPU fallback on any CUDA error. Measured honestly: on the RTX 5060
+a 4096x2048 Q8_0 matvec runs end-to-end in 65 us vs 175 us through wgpu
+(sync wait 48.5 us vs 140.1 us poll), and CUDA IQ3_XXS/IQ4_XS expert kernels
+(`examples/cuda_expert_probe.rs`) are bit-exact vs CPU at 44.0/43.5 ns/row
+kernel time locally. But the resident CUDA *head* alone does not beat the
+rayon CPU head end-to-end on the RTX 3050 laptop (20.0 vs 14.9 ms/token,
+identical ids) — its value is as the foundation for device-resident
+DeltaNet/expert work. Green clocks matter: idle-clock 3050 numbers are
+lower bounds.
+
 ## Roadmap
 
 GPU attention and expert kernels, additional quant types and serving with tool calls.
