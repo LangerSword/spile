@@ -73,6 +73,17 @@ fn env_mb(name: &str) -> Option<usize> {
         .filter(|&v| v > 0)
 }
 
+struct Shared {
+    model: Qwen4Model,
+    tok: Tokenizer,
+    ctx: usize,
+    cache_bytes: usize,
+    half: bool,
+    /// Serializes generation; health/probe routes bypass it so a long
+    /// generation never makes the server look dead to monitors.
+    gen_lock: std::sync::Mutex<()>,
+}
+
 /// Serve forever. Returns only on a bind/accept failure.
 pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
@@ -118,17 +129,28 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         kv_bytes,
         cfg.cache_mb
     );
+    let shared = std::sync::Arc::new(Shared {
+        model,
+        tok,
+        ctx: cfg.ctx,
+        cache_bytes,
+        half,
+        gen_lock: std::sync::Mutex::new(()),
+    });
     for stream in listener.incoming() {
         match stream {
             Ok(mut s) => {
-                if let Err(e) = handle(&mut s, &model, &tok, cfg, cache_bytes, half) {
-                    eprintln!("serve: request failed: {e}");
-                    let _ = respond(
-                        &mut s,
-                        "500 Internal Server Error",
-                        &json_error(&e.to_string()),
-                    );
-                }
+                let shared = std::sync::Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    if let Err(e) = handle(&mut s, &shared) {
+                        eprintln!("serve: request failed: {e}");
+                        let _ = respond(
+                            &mut s,
+                            "500 Internal Server Error",
+                            &json_error(&e.to_string()),
+                        );
+                    }
+                });
             }
             Err(e) => eprintln!("serve: accept failed: {e}"),
         }
@@ -136,14 +158,7 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn handle(
-    s: &mut TcpStream,
-    model: &Qwen4Model,
-    tok: &Tokenizer,
-    cfg: &Cfg,
-    cache_bytes: usize,
-    half: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Error>> {
     s.set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .ok();
     let Some((head, body)) = read_request(s) else {
@@ -153,6 +168,13 @@ fn handle(
     let method = parts.next().unwrap_or("");
     let route = parts.next().unwrap_or("");
     eprintln!("serve: {method} {route} ({} body bytes)", body.len());
+    let model = &sh.model;
+    let tok = &sh.tok;
+    let _gen_guard = if method == "POST" {
+        Some(sh.gen_lock.lock().unwrap_or_else(|p| p.into_inner()))
+    } else {
+        None
+    };
     match (method, route) {
         ("GET", "/health") => respond(s, "200 OK", "{\"status\":\"ok\"}"),
         ("GET", "/v1/models") => respond(
@@ -160,8 +182,32 @@ fn handle(
             "200 OK",
             "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-local\",\"object\":\"model\",\"owned_by\":\"spile\"}]}",
         ),
+        ("GET", "/slots") => {
+            let busy = sh.gen_lock.try_lock().is_err();
+            respond(
+                s,
+                "200 OK",
+                &format!(
+                    "[{{\"id\":0,\"n_ctx\":{},\"is_processing\":{},\"task_id\":0}}]",
+                    sh.ctx,
+                    if busy { "true" } else { "false" }
+                ),
+            )
+        }
+        ("GET", "/props") => respond(
+            s,
+            "200 OK",
+            &format!(
+                "{{\"default_generation_settings\":{{\"n_ctx\":{}}},\"total_slots\":1}}",
+                sh.ctx
+            ),
+        ),
+        ("GET", "/version") => respond(s, "200 OK", "{\"version\":\"spile-0.1.0\"}"),
+        ("GET", "/api/tags") => {
+            respond(s, "200 OK", "{\"models\":[{\"name\":\"qwen4-local\"}]}")
+        }
         ("POST", "/v1/chat/completions") => {
-            chat(s, model, tok, cfg, cache_bytes, half, &body)
+            chat(s, model, tok, sh.ctx, sh.cache_bytes, sh.half, &body)
         }
         ("POST", "/completion") => match completion_args(&body) {
             Ok((prompt, n_req, sampler)) => {
@@ -170,9 +216,9 @@ fn handle(
                 match generate(
                     model,
                     tok,
-                    cfg.ctx,
-                    cache_bytes,
-                    half,
+                    sh.ctx,
+                    sh.cache_bytes,
+                    sh.half,
                     tokens,
                     n_req,
                     sampler,
@@ -379,7 +425,7 @@ fn chat(
     s: &mut TcpStream,
     model: &Qwen4Model,
     tok: &Tokenizer,
-    cfg: &Cfg,
+    ctx: usize,
     cache_bytes: usize,
     half: bool,
     body: &str,
@@ -430,7 +476,7 @@ fn chat(
     match generate(
         model,
         tok,
-        cfg.ctx,
+        ctx,
         cache_bytes,
         half,
         tokens,
