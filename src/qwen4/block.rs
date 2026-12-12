@@ -69,6 +69,20 @@ pub struct ModelState {
     ple_conv: ple::PleConvState,
 }
 
+/// One layer's restorable state inside a [`StateSnapshot`].
+enum LayerSnap {
+    Recurrent(deltanet::DeltaState),
+    Attention(attention::Snapshot),
+}
+
+/// A restorable copy of a sequence's mutable state; see
+/// [`ModelState::snapshot_state`].
+pub struct StateSnapshot {
+    layers: Vec<LayerSnap>,
+    tokens: Vec<u32>,
+    ple_conv: ple::PleConvState,
+}
+
 /// One block's carry-over: exactly one of the two, matching the layer kind.
 enum LayerState {
     #[cfg(feature = "gpu")]
@@ -369,6 +383,47 @@ impl ModelState {
     /// available-memory figure, keeping `reserve` bytes for the OS.
     pub fn expert_cache_pressure(&mut self, available: usize, reserve: usize) {
         self.expert_cache.pressure(available, reserve);
+    }
+
+    /// Capture the sequence state at the current position (recurrent states,
+    /// attention caches, token window, PLE history) so a later request with
+    /// a common token prefix can resume instead of re-prefilling. The expert
+    /// weight cache is excluded (pure cache; restoring it is never required
+    /// for correctness). `None` when any layer is device-resident, whose
+    /// state this API cannot see.
+    pub fn snapshot_state(&self) -> Option<StateSnapshot> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            match l {
+                LayerState::Recurrent(s) => layers.push(LayerSnap::Recurrent(s.clone())),
+                LayerState::Attention(c) => layers.push(LayerSnap::Attention(c.snapshot_full())),
+                _ => return None,
+            }
+        }
+        Some(StateSnapshot {
+            layers,
+            tokens: self.tokens.clone(),
+            ple_conv: self.ple_conv.clone(),
+        })
+    }
+
+    /// Restore a [`snapshot_state`] capture into this state (which must be
+    /// the same model with the same capacity). Device-resident layers are
+    /// left untouched; snapshots are only produced for all-CPU states.
+    pub fn restore_state(&mut self, snap: &StateSnapshot) {
+        for (l, s) in self.layers.iter_mut().zip(&snap.layers) {
+            match (l, s) {
+                (LayerState::Recurrent(cur), LayerSnap::Recurrent(saved)) => {
+                    *cur = saved.clone();
+                }
+                (LayerState::Attention(cur), LayerSnap::Attention(saved)) => {
+                    cur.restore(saved);
+                }
+                _ => {}
+            }
+        }
+        self.tokens.clone_from(&snap.tokens);
+        self.ple_conv.clone_from(&snap.ple_conv);
     }
 }
 

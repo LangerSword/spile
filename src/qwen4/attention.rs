@@ -33,6 +33,7 @@ use super::{FullAttn, Qwen4Config};
 use crate::ops::softmax;
 use half::{f16, slice::HalfFloatSliceExt};
 
+#[derive(Clone, Debug, PartialEq)]
 enum Rows {
     Full(Vec<f32>),
     Half(Vec<f16>),
@@ -84,6 +85,10 @@ pub struct Snapshot {
     len: usize,
     idx_len: usize,
     pending: Vec<f32>,
+    /// Full KV/index payload, only from [`AttnCache::snapshot_full`]: lets a
+    /// snapshot restore into a *fresh* cache (prefix caching), where the
+    /// rewind-only path below would have no rows to rewind over.
+    full: Option<(Rows, Rows, Vec<f32>)>,
 }
 
 /// Per-layer key/value history of one full-attention block.
@@ -155,6 +160,20 @@ impl AttnCache {
             len: self.len,
             idx_len: self.idx_k.len(),
             pending: self.pending.clone(),
+            full: None,
+        }
+    }
+
+    /// Like [`snapshot`](Self::snapshot) but also copies the K/V rows and
+    /// pooled keys, so the snapshot can restore into a fresh cache that
+    /// never ran those positions (serve prefix caching). Memory cost is
+    /// the cache's full capacity per layer; snapshots are few and long-lived.
+    pub fn snapshot_full(&self) -> Snapshot {
+        Snapshot {
+            len: self.len,
+            idx_len: self.idx_k.len(),
+            pending: self.pending.clone(),
+            full: Some((self.k.clone(), self.v.clone(), self.idx_k.clone())),
         }
     }
 
@@ -166,6 +185,23 @@ impl AttnCache {
     /// future is a bug in the caller: pooled keys past the boundary were
     /// overwritten, not saved.
     pub fn restore(&mut self, snap: &Snapshot) {
+        if let Some((k, v, idx)) = &snap.full {
+            let same = |a: &Rows, b: &Rows| match (a, b) {
+                (Rows::Full(x), Rows::Full(y)) => x.len() == y.len(),
+                (Rows::Half(x), Rows::Half(y)) => x.len() == y.len(),
+                _ => false,
+            };
+            assert!(
+                same(k, &self.k) && same(v, &self.v),
+                "full snapshot shapes do not match this cache"
+            );
+            self.k = k.clone();
+            self.v = v.clone();
+            self.idx_k.clone_from(idx);
+            self.len = snap.len;
+            self.pending.clone_from(&snap.pending);
+            return;
+        }
         assert!(
             snap.len <= self.len,
             "snapshot is ahead of the cache ({} > {})",

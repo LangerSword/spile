@@ -212,6 +212,7 @@ fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, eps: f32) -> Vec<f3
 ///
 /// The PLE short-convolution history: the last `(kernel - 1) * dilation`
 /// normalized inputs per channel, oldest first.
+#[derive(Clone)]
 pub struct PleConvState {
     hist: Vec<f32>,
 }

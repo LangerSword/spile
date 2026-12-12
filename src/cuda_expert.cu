@@ -56,9 +56,9 @@ __device__ __forceinline__ float iq3_group(
     float a0 = 0.f, a1 = 0.f;
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const unsigned int signs = (unsigned int)IQ3_SIGNS[(aux >> (7 * l)) & 127u];
-        const unsigned int g1 = IQ3_GRID[qs[2 * l]];
-        const unsigned int g2 = IQ3_GRID[qs[2 * l + 1]];
+        const unsigned int signs = (unsigned int)__ldg(IQ3_SIGNS + ((aux >> (7 * l)) & 127u));
+        const unsigned int g1 = __ldg(IQ3_GRID + qs[2 * l]);
+        const unsigned int g2 = __ldg(IQ3_GRID + qs[2 * l + 1]);
         const int o = base + l * 8;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -88,8 +88,8 @@ __device__ __forceinline__ float iq4_group(
     float a0 = 0.f, a1 = 0.f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        a0 += dl * (float)KV_IQ4[q[j] & 0xF] * x[base + j];
-        a1 += dl * (float)KV_IQ4[q[j] >> 4] * x[base + 16 + j];
+        a0 += dl * __ldg(KV_IQ4 + (q[j] & 0xF)) * x[base + j];
+        a1 += dl * __ldg(KV_IQ4 + (q[j] >> 4)) * x[base + 16 + j];
     }
     return a0 + a1;
 }
@@ -99,7 +99,10 @@ __device__ __forceinline__ float iq4_group(
 // activation `x`, so it is uploaded once per call. `act` is expert-major:
 // act[e * rows + row]. `rows` must be a multiple of 4 (callers enforce
 // 256-value blocks).
-extern "C" __global__ void __launch_bounds__(64) expert_gu_batch(
+// Rows per 256-thread block: 16 half-warps, one row each.
+#define ROWS_PER_BLOCK 16
+
+extern "C" __global__ void __launch_bounds__(256) expert_gu_batch(
     const unsigned char * __restrict__ w,
     const float * __restrict__ x,
     float * __restrict__ act,
@@ -108,9 +111,12 @@ extern "C" __global__ void __launch_bounds__(64) expert_gu_batch(
 {
     const int e = (int)blockIdx.y;
     const int lane = (int)threadIdx.x & 15;
-    const int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 4);
+    const int slot = (int)threadIdx.x >> 4;
+    const int row = (int)blockIdx.x * ROWS_PER_BLOCK + slot;
+    const bool live = row < rows;
+    const int r = live ? row : 0;
     const int blocks = groups >> 3;
-    const long long rbase = (long long)row * blocks;
+    const long long rbase = (long long)r * blocks;
 
     // Per expert: gate offset, up offset, down offset, packed kinds.
     const long long * m = meta + (long long)e * 4;
@@ -134,13 +140,16 @@ extern "C" __global__ void __launch_bounds__(64) expert_gu_batch(
         wg += __shfl_down_sync(0xffffffffu, wg, off, 16);
         wu += __shfl_down_sync(0xffffffffu, wu, off, 16);
     }
-    if (lane == 0) act[(long long)e * rows + row] = wg / (1.f + expf(-wg)) * wu;
+    if (live && lane == 0) act[(long long)e * rows + row] = wg / (1.f + expf(-wg)) * wu;
 }
 
-// Down projection for every picked expert. One 64-thread block per (row,
-// expert); the activation window is that expert's `groups * 32` floats.
-// Two warps reduced through shared memory, one output row per block.
-extern "C" __global__ void __launch_bounds__(64) expert_down_batch(
+// Down projection for every picked expert. One 16-lane half-warp per (row,
+// expert), 16 rows per 256-thread block; the activation window is that
+// expert's `groups * 32` floats. The reduction is the same tree the old
+// 64-thread block ran -- its upper 16 lanes always held 0.0 and adding 0.0 is
+// exact -- so the fixture stays bit-identical, but a block now finishes 16
+// rows instead of 1 and no lane sits idle.
+extern "C" __global__ void __launch_bounds__(256) expert_down_batch(
     const unsigned char * __restrict__ w,
     const float * __restrict__ act,
     float * __restrict__ y,
@@ -148,10 +157,13 @@ extern "C" __global__ void __launch_bounds__(64) expert_down_batch(
     int rows, int groups)
 {
     const int e = (int)blockIdx.y;
-    const int row = (int)blockIdx.x;
-    const int t = (int)threadIdx.x;
+    const int lane = (int)threadIdx.x & 15;
+    const int slot = (int)threadIdx.x >> 4;
+    const int row = (int)blockIdx.x * ROWS_PER_BLOCK + slot;
+    const bool live = row < rows;
+    const int r = live ? row : 0;
     const int blocks = groups >> 3;
-    const long long rbase = (long long)row * blocks;
+    const long long rbase = (long long)r * blocks;
 
     const long long * m = meta + (long long)e * 4;
     const unsigned char * dw = w + m[2];
@@ -159,7 +171,7 @@ extern "C" __global__ void __launch_bounds__(64) expert_down_batch(
     const int k = (int)((m[3] >> 32) & 0xFF);
 
     float acc = 0.f;
-    for (int g = t; g < groups; g += 64) {
+    for (int g = lane; g < groups; g += 16) {
         const long long bi = rbase + (g >> 3);
         const int grp = g & 7;
         const int base = g * 32;
@@ -167,11 +179,9 @@ extern "C" __global__ void __launch_bounds__(64) expert_down_batch(
                         : iq4_group(dw, bi, grp, ax, base);
     }
 
-    __shared__ float rd[2];
-    const float wsum = warp_sum(acc);
-    if ((t & 31) == 0) rd[t >> 5] = wsum;
-    __syncthreads();
-    if (t == 0) y[(long long)e * rows + row] = rd[0] + rd[1];
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    if (live && lane == 0) y[(long long)e * rows + row] = acc;
 }
 
 // Router weights applied on the device: out = sum_e wts[e] * y[e].

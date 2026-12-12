@@ -3,8 +3,14 @@
 //! commands work against either engine. One request at a time (the model
 //! state is per-request; generation itself is sequential anyway), greedy
 //! unless `temperature > 0`. CPU by default; `SPILE_GPU_MB`,
-//! `SPILE_CUDA_MB`, `SPILE_CUDA_DELTA_MB`, `SPILE_KV` and `SPILE_KV_MB`
-//! behave exactly as in the CLI generation paths.
+//! `SPILE_CUDA_MB`, `SPILE_CUDA_DELTA_MB`, `SPILE_KV`, `SPILE_KV_MB` and
+//! `SPILE_PREFIX_MIN` behave exactly as in the CLI generation paths.
+//!
+//! Repeated agent turns resend a long system+tools preamble. The last prefix
+//! this server prefilled is kept as a [`StateSnapshot`] and reinstated for the
+//! next request that starts with the same tokens, so only the new suffix is
+//! processed; `SPILE_PREFIX_MIN` (default 1024) is the shortest prefix worth
+//! keeping.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,7 +19,7 @@ use std::time::Instant;
 
 use crate::gguf::GgufFile;
 use crate::ops::{sample, Rng, Sampler};
-use crate::qwen4::block::{self, ModelState};
+use crate::qwen4::block::{self, ModelState, StateSnapshot};
 use crate::qwen4::Qwen4Model;
 use crate::tokenizer::Tokenizer;
 
@@ -73,6 +79,58 @@ fn env_mb(name: &str) -> Option<usize> {
         .filter(|&v| v > 0)
 }
 
+/// The prefix state this server last prefilled: the tokens it covers and the
+/// sequence state right after them. Only touched by the request holding
+/// `gen_lock`, so a plain `Mutex` is enough.
+///
+/// [`StateSnapshot`] is only as portable as the per-layer snapshots behind it:
+/// a DeltaNet state clones into any fresh state, but
+/// `attention::AttnCache`'s snapshot is a *rewind* record (a position, not the
+/// key/value rows), so restoring one into a fresh cache is rejected by that
+/// type's own assertion. `usable` records the first such rejection and turns
+/// the whole cache off instead of paying for a panic per request.
+struct PrefixCache {
+    slot: std::sync::Mutex<Option<(Vec<u32>, StateSnapshot)>>,
+    usable: std::sync::atomic::AtomicBool,
+}
+
+impl PrefixCache {
+    fn new() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+            usable: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// Whether a snapshot may be offered to a fresh state at all.
+    fn usable(&self) -> bool {
+        self.usable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reinstate `snap` into `st`, returning whether `st` now sits at the
+    /// snapshot's position. A rejected snapshot disables the cache: the layers
+    /// themselves decide whether a capture is portable, and serve must keep
+    /// answering either way.
+    fn restore_into(&self, st: &mut ModelState, snap: &StateSnapshot) -> bool {
+        if !self.usable() {
+            return false;
+        }
+        let done =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.restore_state(snap)));
+        if done.is_ok() {
+            return true;
+        }
+        self.usable
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        eprintln!(
+            "prefix cache: off for this process - a layer's snapshot cannot be \
+             restored into a fresh state"
+        );
+        false
+    }
+}
+
 struct Shared {
     model: Qwen4Model,
     tok: Tokenizer,
@@ -82,6 +140,8 @@ struct Shared {
     /// Serializes generation; health/probe routes bypass it so a long
     /// generation never makes the server look dead to monitors.
     gen_lock: std::sync::Mutex<()>,
+    /// System+tools preamble reuse across turns; see [`PrefixCache`].
+    prefix_cache: PrefixCache,
 }
 
 /// Serve forever. Returns only on a bind/accept failure.
@@ -136,6 +196,7 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         cache_bytes,
         half,
         gen_lock: std::sync::Mutex::new(()),
+        prefix_cache: PrefixCache::new(),
     });
     for stream in listener.incoming() {
         match stream {
@@ -206,9 +267,16 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
         ("GET", "/api/tags") => {
             respond(s, "200 OK", "{\"models\":[{\"name\":\"qwen4-local\"}]}")
         }
-        ("POST", "/v1/chat/completions") => {
-            chat(s, model, tok, sh.ctx, sh.cache_bytes, sh.half, &body)
-        }
+        ("POST", "/v1/chat/completions") => chat(
+            s,
+            model,
+            tok,
+            sh.ctx,
+            sh.cache_bytes,
+            sh.half,
+            &sh.prefix_cache,
+            &body,
+        ),
         ("POST", "/completion") => match completion_args(&body) {
             Ok((prompt, n_req, sampler)) => {
                 let tokens = tok.encode(&prompt, false);
@@ -223,6 +291,7 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
                     n_req,
                     sampler,
                     &stop_ids,
+                    &sh.prefix_cache,
                 ) {
                     Ok((content, n, secs, _)) => {
                         let body = format!(
@@ -242,33 +311,11 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate(
-    model: &Qwen4Model,
-    tok: &Tokenizer,
-    ctx: usize,
-    cache_bytes: usize,
-    half: bool,
-    tokens: Vec<u32>,
-    n_predict_req: usize,
-    sampler: Sampler,
-    stop_ids: &[u32],
-) -> Result<(String, usize, f64, usize), String> {
-    if tokens.is_empty() {
-        return Err("empty prompt".into());
-    }
-    if tokens.len() >= ctx {
-        return Err(format!(
-            "prompt is {} tokens, context is {ctx}",
-            tokens.len()
-        ));
-    }
-    let mut n_predict = if n_predict_req == 0 {
-        64
-    } else {
-        n_predict_req
-    };
-    n_predict = n_predict.min(ctx - tokens.len()).min(4096);
+/// Build a sequence state for this server, placing layers on the device
+/// exactly as [`run`] configured them. A restored snapshot is only valid in a
+/// state built the same way (same ctx, same KV budget, same half).
+fn fresh_state(model: &Qwen4Model, ctx: usize, cache_bytes: usize, half: bool) -> ModelState {
+    #[allow(unused_mut)]
     let mut st = ModelState::with_kv(model, ctx, cache_bytes, half);
     #[cfg(feature = "cuda")]
     if let Some(bytes) = env_mb("SPILE_CUDA_DELTA_MB") {
@@ -285,12 +332,90 @@ fn generate(
     if let Some(bytes) = env_mb("SPILE_CUDA_ATTN_MB") {
         match st.offload_cuda_attention(model, bytes) {
             Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
-            Err(e) => eprintln!("attention on CPU: {e}"),
+            Err(e) => eprintln!("Attention on CPU: {e}"),
         }
     }
     #[cfg(not(feature = "cuda"))]
     if env_mb("SPILE_CUDA_ATTN_MB").is_some() {
         eprintln!("attention on CPU: build with --features cuda");
+    }
+    st
+}
+
+/// Length of the common token prefix of `a` and `b`.
+fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate(
+    model: &Qwen4Model,
+    tok: &Tokenizer,
+    ctx: usize,
+    cache_bytes: usize,
+    half: bool,
+    tokens: Vec<u32>,
+    n_predict_req: usize,
+    sampler: Sampler,
+    stop_ids: &[u32],
+    prefix: &PrefixCache,
+) -> Result<(String, usize, f64, usize), String> {
+    if tokens.is_empty() {
+        return Err("empty prompt".into());
+    }
+    if tokens.len() >= ctx {
+        return Err(format!(
+            "prompt is {} tokens, context is {ctx}",
+            tokens.len()
+        ));
+    }
+    let mut n_predict = if n_predict_req == 0 {
+        64
+    } else {
+        n_predict_req
+    };
+    n_predict = n_predict.min(ctx - tokens.len()).min(4096);
+    let prefix_min: usize = std::env::var("SPILE_PREFIX_MIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    // Everything but the last token is prefilled; the last one is forwarded
+    // for its logits. A snapshot is captured exactly at this boundary.
+    let prefill_end = tokens.len() - 1;
+    // A cached snapshot holds the state after `cached.len()` tokens, so it can
+    // only be reinstated when that whole prefix is a prefix of this prompt: a
+    // shorter common prefix would need a state we never captured.
+    let mut start = 0usize;
+    let mut st = fresh_state(model, ctx, cache_bytes, half);
+    // One cached prefix: taken out of the slot so a restore never runs under
+    // the lock; a prefix that does not apply is put straight back.
+    let hit = prefix.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some((hit_tokens, snap)) = hit {
+        let applies = hit_tokens.len() >= prefix_min
+            && hit_tokens.len() < tokens.len()
+            && common_prefix(&hit_tokens, &tokens) == hit_tokens.len();
+        // Restore into a candidate, never into the state being built: a
+        // rejected restore leaves its target half-rewritten, and the fallback
+        // must be a genuinely fresh state.
+        let restored = applies && {
+            let mut cand = fresh_state(model, ctx, cache_bytes, half);
+            if prefix.restore_into(&mut cand, &snap) {
+                st = cand;
+                true
+            } else {
+                false
+            }
+        };
+        if restored {
+            start = hit_tokens.len();
+            eprintln!(
+                "prefix cache: restored {} tokens, prefill {} left",
+                hit_tokens.len(),
+                tokens.len() - hit_tokens.len()
+            );
+        } else {
+            *prefix.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((hit_tokens, snap));
+        }
     }
     let started = Instant::now();
     // Wall-clock cap per request: a pathological prompt must not hold the
@@ -299,20 +424,28 @@ fn generate(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600.);
-    let mut pos = 0usize;
+    let mut pos = start;
     let mut logits: Vec<f32> = Vec::new();
-    for &t in &tokens {
+    while pos < prefill_end {
         if started.elapsed().as_secs_f64() > max_secs {
             break;
         }
-        if pos + 1 < tokens.len() {
-            block::prefill_token(model, t, pos, &mut st);
-            st.check().map_err(|e| e.to_string())?;
-            pos += 1;
-        } else {
-            logits = block::forward(model, t, pos, &mut st);
-            st.check().map_err(|e| e.to_string())?;
+        block::prefill_token(model, tokens[pos], pos, &mut st);
+        st.check().map_err(|e| e.to_string())?;
+        pos += 1;
+    }
+    if pos == prefill_end {
+        // MTP drafts carry state the snapshot does not cover, so they are
+        // never cached (serve never enables a draft; this keeps that honest).
+        if prefill_end >= prefix_min && prefix.usable() && st.draft_stats().is_none() {
+            if let Some(snap) = st.snapshot_state() {
+                *prefix.slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((tokens[..prefill_end].to_vec(), snap));
+                eprintln!("prefix cache: stored {} tokens", prefill_end);
+            }
         }
+        logits = block::forward(model, tokens[prefill_end], prefill_end, &mut st);
+        st.check().map_err(|e| e.to_string())?;
     }
     if logits.is_empty() {
         return Err("generation timed out during prefill".into());
@@ -447,6 +580,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chat(
     s: &mut TcpStream,
     model: &Qwen4Model,
@@ -454,6 +588,7 @@ fn chat(
     ctx: usize,
     cache_bytes: usize,
     half: bool,
+    prefix: &PrefixCache,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let msgs = json_messages(body);
@@ -516,6 +651,7 @@ fn chat(
         n_req,
         request_sampler(body),
         &stop_ids,
+        prefix,
     ) {
         Ok((content, done, _secs, ptoks)) => {
             if stream {

@@ -277,6 +277,29 @@ impl Qt {
         // contiguous, so the parallel worker owns a whole row's output and the
         // row's bytes are read once for every token in the chunk.
         let mut tmp = vec![0.0f32; rows * tokens];
+        // Fast path: decode each row's blocks into the exact per-element
+        // lattice plus its group scales once, then dot every token of the
+        // chunk against that buffer. Reproduces `dot_row`'s per-output
+        // summation order exactly (see [`lattice`]).
+        if lattice::supported(ty) {
+            let mut deq = lattice::Decoded::new(cols);
+            if rows * tokens >= 4096 {
+                tmp.par_chunks_mut(tokens).enumerate().for_each_init(
+                    || lattice::Decoded::new(cols),
+                    |deq, (r, slot)| {
+                        deq.decode(ty, &window[r * row_bytes..(r + 1) * row_bytes]);
+                        deq.dot_chunk(xs, cols, slot);
+                    },
+                );
+            } else {
+                for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
+                    deq.decode(ty, &window[r * row_bytes..(r + 1) * row_bytes]);
+                    deq.dot_chunk(xs, cols, slot);
+                }
+            }
+            transpose_token_major(&tmp, tokens, rows, out);
+            return;
+        }
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
             for (t, o) in slot.iter_mut().enumerate() {
@@ -293,16 +316,207 @@ impl Qt {
             }
         }
         // Transpose into the token-major layout the callers read.
-        for (t, row) in out.chunks_exact_mut(rows).enumerate() {
-            for (r, o) in row.iter_mut().enumerate() {
-                *o = tmp[r * tokens + t];
-            }
-        }
+        transpose_token_major(&tmp, tokens, rows, out);
     }
 
     /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).
     pub fn matmul(&self, xs: &[f32], tokens: usize, out: &mut [f32]) {
         self.matmul_rows(0, self.rows, xs, tokens, out);
+    }
+}
+
+/// Copy `rows x tokens` row-major scratch into the token-major layout callers read.
+fn transpose_token_major(tmp: &[f32], tokens: usize, rows: usize, out: &mut [f32]) {
+    for (t, row) in out.chunks_exact_mut(rows).enumerate() {
+        for (r, o) in row.iter_mut().enumerate() {
+            *o = tmp[r * tokens + t];
+        }
+    }
+}
+
+/// Dequantize-once batched projection kernels.
+///
+/// `dot_row` re-decodes a weight row's blocks for every token it dots. For a
+/// chunk of `T` tokens that is `T` decodes of the same bytes. These kernels
+/// decode a row ONCE into
+///
+/// * `vals` — the exact per-element lattice value `dot_row` multiplies `x` by
+///   (an integer grid value times +/-1, both exact in `f32`), and
+/// * `scales` — the one scale factor `dot_row` applies to a whole 32-value
+///   group after summing that group's products,
+///
+/// then run the chunk's tokens against that buffer. Because `dot_row`'s AVX2
+/// kernels accumulate per 32-value group in eight lanes, `hsum` the lanes with
+/// `(a0+a4 + a1+a5) + (a2+a6 + a3+a7)`, multiply by the group scale and add
+/// that to the running total, this reproduces the same rounding decisions in
+/// the same order — so results are bit-identical to looping `dot_row`, not
+/// merely close.
+///
+/// Types whose kernels fold a scale into each element (Q4_K, Q5_K, Q6_K,
+/// IQ4_XS) or use a different reduction (F32/F16/BF16's eight unrolled
+/// accumulators) are not handled here; `matmul_rows` keeps the `dot_row` loop
+/// for them, which is exact by construction.
+mod lattice {
+    use crate::quant::GgmlType;
+
+    /// Values per group the scale is applied to.
+    const GROUP: usize = 32;
+
+    /// Types with a `dot_row` path this module reproduces exactly.
+    pub fn supported(ty: GgmlType) -> bool {
+        matches!(ty, GgmlType::Q8_0 | GgmlType::IQ3_XXS)
+    }
+
+    /// One decoded weight row: lattice values plus one scale per 32 values.
+    pub struct Decoded {
+        pub vals: Vec<f32>,
+        pub scales: Vec<f32>,
+    }
+
+    /// `dot_row`'s eight-lane horizontal sum, in the same tree order:
+    /// `hadd(hadd(add(lo,hi),..))` = `(a0+a4 + a1+a5) + (a2+a6 + a3+a7)`.
+    #[inline]
+    fn hsum8(a: &[f32; 8]) -> f32 {
+        let s0 = a[0] + a[4];
+        let s1 = a[1] + a[5];
+        let s2 = a[2] + a[6];
+        let s3 = a[3] + a[7];
+        (s0 + s1) + (s2 + s3)
+    }
+
+    /// Scalar group dot: eight lanes accumulated over the group's 8-value
+    /// chunks, then `hsum8` — the exact per-group arithmetic `dot_row` runs.
+    fn group_dot(v: &[f32], x: &[f32]) -> f32 {
+        let mut acc = [0.0f32; 8];
+        for c in 0..GROUP / 8 {
+            for k in 0..8 {
+                acc[k] += v[c * 8 + k] * x[c * 8 + k];
+            }
+        }
+        hsum8(&acc)
+    }
+
+    /// AVX2 group dot: same lane assignment, same `hsum` tree, so bit-identical
+    /// to [`group_dot`] — only wider.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn group_dot_avx2(v: &[f32], x: &[f32]) -> f32 {
+        use std::arch::x86_64::*;
+        let mut acc = _mm256_setzero_ps();
+        for c in 0..GROUP / 8 {
+            acc = _mm256_add_ps(
+                acc,
+                _mm256_mul_ps(
+                    _mm256_loadu_ps(v.as_ptr().add(c * 8)),
+                    _mm256_loadu_ps(x.as_ptr().add(c * 8)),
+                ),
+            );
+        }
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let lo = _mm256_castps256_ps128(acc);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn avx2() -> bool {
+        use std::sync::OnceLock;
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+    }
+
+    impl Decoded {
+        pub fn new(cols: usize) -> Self {
+            Self {
+                vals: vec![0.0; cols],
+                scales: Vec::new(),
+            }
+        }
+
+        /// Fill `vals`/`scales` from one quantized row.
+        pub fn decode(&mut self, ty: GgmlType, row: &[u8]) {
+            self.scales.clear();
+            match ty {
+                GgmlType::Q8_0 => {
+                    let (blocks, _) = row.as_chunks::<34>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d =
+                            half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                        for (i, &q) in block[2..34].iter().enumerate() {
+                            self.vals[b * 32 + i] = (q as i8) as f32;
+                        }
+                        self.scales.push(d);
+                    }
+                }
+                GgmlType::IQ3_XXS => {
+                    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+                    let (blocks, _) = row.as_chunks::<98>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d =
+                            half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                        let qs = &block[2..66];
+                        let signs_all = &block[66..98];
+                        for ib32 in 0..8usize {
+                            let aux = u32::from_le_bytes(
+                                signs_all[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
+                            );
+                            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                            for l in 0..4usize {
+                                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as i32;
+                                let g1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize];
+                                let g2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize];
+                                let bytes = (g1 as u64) | ((g2 as u64) << 32);
+                                let base = b * 256 + ib32 * 32 + l * 8;
+                                for k in 0..8usize {
+                                    let mag = ((bytes >> (8 * k)) & 0xFF) as f32;
+                                    let sgn = if (signs >> k) & 1 != 0 { -1.0 } else { 1.0 };
+                                    self.vals[base + k] = mag * sgn;
+                                }
+                            }
+                            self.scales.push(db);
+                        }
+                    }
+                }
+                _ => unreachable!("lattice::Decoded::decode called for an unsupported type"),
+            }
+        }
+
+        /// `slot[t] = dot(row, xs[t])` for every token, in `dot_row`'s order.
+        pub fn dot_chunk(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            let groups = cols / GROUP;
+            debug_assert_eq!(self.scales.len(), groups);
+            #[cfg(target_arch = "x86_64")]
+            let wide = avx2();
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = false;
+            for (t, o) in slot.iter_mut().enumerate() {
+                let x = &xs[t * cols..(t + 1) * cols];
+                let mut total = 0.0f32;
+                for g in 0..groups {
+                    let v = &self.vals[g * GROUP..(g + 1) * GROUP];
+                    let xg = &x[g * GROUP..(g + 1) * GROUP];
+                    let sum = {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if wide {
+                                unsafe { group_dot_avx2(v, xg) }
+                            } else {
+                                group_dot(v, xg)
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let _ = wide;
+                            group_dot(v, xg)
+                        }
+                    };
+                    total += sum * self.scales[g];
+                }
+                *o = total;
+            }
+        }
     }
 }
 
@@ -452,6 +666,91 @@ mod tests {
     #[test]
     fn rejects_data_of_the_wrong_size() {
         assert!(Qt::from_parts(GgmlType::Q8_0, 1, 32, vec![0; 33]).is_none());
+    }
+
+    /// Deterministic pseudo-random bytes: every value is a legal encoding for
+    /// the block formats under test (all of them decode any byte pattern).
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 8) as u8
+            })
+            .collect()
+    }
+
+    /// Kernel-level equivalence gate for the dequantize-once batched kernel:
+    /// `matmul_rows` must equal a loop of `matvec_rows` bit for bit, for every
+    /// chunk size including ragged ones, over a row window.
+    #[test]
+    fn dequant_once_matmul_matches_a_loop_of_matvecs() {
+        let cols = 256usize;
+        let rows = 3usize;
+        for (ty, seed) in [
+            (GgmlType::IQ3_XXS, 7u32),
+            (GgmlType::Q8_0, 11),
+            (GgmlType::Q5_K, 13),
+            (GgmlType::Q6_K, 17),
+            (GgmlType::IQ4_XS, 19),
+            (GgmlType::F32, 23),
+        ] {
+            let (be, bb) = ty.block();
+            assert_eq!(cols % be, 0);
+            let row_bytes = (cols / be) * bb;
+            let w = Qt::from_parts(ty, rows, cols, noise(row_bytes * rows, seed)).unwrap();
+            for tokens in 1..=5usize {
+                let xs: Vec<f32> = (0..tokens * cols)
+                    .map(|i| ((i * 37 + 11) % 29) as f32 * 0.0625 - 0.5)
+                    .collect();
+                let mut batched = vec![0.0f32; tokens * 2];
+                w.matmul_rows(1, 2, &xs, tokens, &mut batched);
+                let mut one = vec![0.0f32; 2];
+                for t in 0..tokens {
+                    w.matvec_rows(1, &xs[t * cols..(t + 1) * cols], &mut one);
+                    for r in 0..2 {
+                        assert_eq!(
+                            batched[t * 2 + r].to_bits(),
+                            one[r].to_bits(),
+                            "{ty:?} row {r} of token {t} of {tokens}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The lattice fast path must actually be taken for the types it claims:
+    /// decoding a row and dotting it from the buffer has to match `dot_row`
+    /// exactly, including the group-scale boundary.
+    #[test]
+    fn lattice_matches_dot_row() {
+        let cols = 512usize;
+        for (ty, seed) in [(GgmlType::IQ3_XXS, 29u32), (GgmlType::Q8_0, 31)] {
+            assert!(lattice::supported(ty));
+            let (be, bb) = ty.block();
+            let row_bytes = (cols / be) * bb;
+            let row = noise(row_bytes, seed);
+            let mut deq = lattice::Decoded::new(cols);
+            deq.decode(ty, &row);
+            for tokens in [1usize, 3] {
+                let xs: Vec<f32> = (0..tokens * cols)
+                    .map(|i| ((i * 53 + 7) % 31) as f32 * 0.03125 - 0.25)
+                    .collect();
+                let mut got = vec![0.0f32; tokens];
+                deq.dot_chunk(&xs, cols, &mut got);
+                for t in 0..tokens {
+                    let want = dot_row(ty, &row, &xs[t * cols..(t + 1) * cols]);
+                    assert_eq!(
+                        got[t].to_bits(),
+                        want.to_bits(),
+                        "{ty:?} token {t} of {tokens}"
+                    );
+                }
+            }
+        }
     }
 
     /// Kernel-level check that the batched projection really shares the weight

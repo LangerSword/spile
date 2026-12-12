@@ -49,9 +49,12 @@ const SOURCE: &str = include_str!("cuda_expert.cu");
 /// Where the generated lookup tables are spliced into [`SOURCE`].
 const TABLES: &str = "// __TABLES__";
 
-/// Threads per gate/up and down launch: four rows of 16 lanes for gate/up,
-/// 64 threads for a down row. The weighted-sum kernel uses [`WSUM`].
-const BLOCK: u32 = 64;
+/// Threads per gate/up and down launch: 16 rows of 16 lanes, one half-warp per
+/// row. The weighted-sum kernel uses [`WSUM`].
+const BLOCK: u32 = 256;
+/// Rows (down) / ff rows (gate+up) that one block covers; must match
+/// `ROWS_PER_BLOCK` in the kernel source.
+const ROWS: usize = 16;
 /// Threads for the device-side router weighting.
 const WSUM: u32 = 256;
 /// One row is `cols / 32` sub-groups; the kernels index them as i32.
@@ -360,9 +363,9 @@ fn dispatch(
     let g_groups = (hidden / GROUP) as i32;
     let d_groups = (ff / GROUP) as i32;
     {
-        // ff rows per expert, four rows per block, one grid slice per expert.
+        // ff rows per expert, 16 rows per block, one grid slice per expert.
         let cfg = LaunchConfig {
-            grid_dim: ((ff / 4) as u32, n as u32, 1),
+            grid_dim: (ff.div_ceil(ROWS) as u32, n as u32, 1),
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -380,7 +383,7 @@ fn dispatch(
     }
     {
         let cfg = LaunchConfig {
-            grid_dim: (hidden as u32, n as u32, 1),
+            grid_dim: (hidden.div_ceil(ROWS) as u32, n as u32, 1),
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -952,7 +955,7 @@ fn source() -> String {
     use std::fmt::Write as _;
     let mut tables = String::with_capacity(8 * 1024);
 
-    tables.push_str("__constant__ unsigned int IQ3_GRID[256] = {\n    ");
+    tables.push_str("__device__ const unsigned int IQ3_GRID[256] = {\n    ");
     for (i, g) in IQ3XXS_GRID.iter().enumerate() {
         let _ = write!(
             tables,
@@ -962,7 +965,7 @@ fn source() -> String {
     }
     tables.push_str("};\n");
 
-    tables.push_str("\n__constant__ unsigned char IQ3_SIGNS[128] = {\n    ");
+    tables.push_str("\n__device__ const unsigned char IQ3_SIGNS[128] = {\n    ");
     for (i, g) in KSIGNS_IQ2XS.iter().enumerate() {
         let _ = write!(
             tables,
@@ -972,7 +975,7 @@ fn source() -> String {
     }
     tables.push_str("};\n");
 
-    tables.push_str("\n__constant__ signed char KV_IQ4[16] = {");
+    tables.push_str("\n__device__ const signed char KV_IQ4[16] = {");
     for (i, v) in KVALUES_IQ4NL.iter().enumerate() {
         let _ = write!(
             tables,
