@@ -293,9 +293,18 @@ fn generate(
         eprintln!("attention on CPU: build with --features cuda");
     }
     let started = Instant::now();
+    // Wall-clock cap per request: a pathological prompt must not hold the
+    // generation lock (and the whole server) for hours.
+    let max_secs: f64 = std::env::var("SPILE_SERVE_MAX_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600.);
     let mut pos = 0usize;
     let mut logits: Vec<f32> = Vec::new();
     for &t in &tokens {
+        if started.elapsed().as_secs_f64() > max_secs {
+            break;
+        }
         if pos + 1 < tokens.len() {
             block::prefill_token(model, t, pos, &mut st);
             st.check().map_err(|e| e.to_string())?;
@@ -305,10 +314,16 @@ fn generate(
             st.check().map_err(|e| e.to_string())?;
         }
     }
+    if logits.is_empty() {
+        return Err("generation timed out during prefill".into());
+    }
     let mut out: Vec<u8> = Vec::new();
     let mut rng = Rng::new(42);
     let mut done = 0usize;
     for _ in 0..n_predict {
+        if started.elapsed().as_secs_f64() > max_secs {
+            break;
+        }
         let next = sample(&logits, &sampler, &mut rng) as u32;
         done += 1;
         if stop_ids.contains(&next) {
@@ -483,6 +498,13 @@ fn chat(
     let n_req = json_num(body, "max_tokens")
         .or_else(|| json_num(body, "n_predict"))
         .unwrap_or(0.) as usize;
+    // Chat replies are capped so one agent turn cannot monopolize the
+    // single generation slot for tens of minutes (SPILE_SERVE_CHAT_MAX).
+    let chat_cap: usize = std::env::var("SPILE_SERVE_CHAT_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let n_req = if n_req == 0 { 0 } else { n_req.min(chat_cap) };
     let stream = body.contains("\"stream\":true") || body.contains("\"stream\": true");
     match generate(
         model,

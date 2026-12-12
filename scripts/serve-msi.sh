@@ -30,7 +30,7 @@ echo "starting spile serve on $REMOTE_HOST..."
 ssh -F "$SSH_CFG" "$REMOTE_HOST" "
 set -eu
 mkdir -p ~/.cache/spile-bench
-setsid nohup env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 SPILE_CUDA_DELTA_MB=$CUD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
+setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-4} SPILE_CUDA_DELTA_MB=$CUD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
 echo \$! > ~/.cache/spile-bench/spile-serve.pid
 for i in \$(seq 1 60); do
   curl -fsS http://127.0.0.1:$PORT/health >/dev/null 2>&1 && break
@@ -45,9 +45,12 @@ if [ -f "$FWD_PID_FILE" ]; then
   kill "$(cat "$FWD_PID_FILE")" 2>/dev/null || true
   sleep 1
 fi
-setsid nohup ssh -F "$SSH_CFG" -N -L "$FWD_PORT:127.0.0.1:$PORT" "$REMOTE_HOST" >/dev/null 2>&1 < /dev/null &
+setsid nohup ssh -F "$SSH_CFG" -o ExitOnForwardFailure=yes -N -L "$FWD_PORT:127.0.0.1:$PORT" "$REMOTE_HOST" >/dev/null 2>&1 < /dev/null &
 echo $! > "$FWD_PID_FILE"
-sleep 2
+for i in $(seq 1 15); do
+  curl -fsS "http://127.0.0.1:$FWD_PORT/health" >/dev/null 2>&1 && break
+  sleep 2
+done
 
 echo "--- health from here ($LOCAL) ---"
 curl -fsS "$LOCAL/health"
