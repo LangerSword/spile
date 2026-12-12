@@ -20,9 +20,13 @@ use std::sync::Arc;
 /// The kernel source, embedded so the binary is self-contained.
 const SOURCE: &str = include_str!("cuda_delta.cu");
 
-/// Threads per block for the projection: one warp-reduction tree over 256
-/// strided lanes, same as `cuda.rs`.
+/// Threads per block for the projection: eight warps, one row each, so the row
+/// loop needs no block barrier at all.
 const BLOCK: u32 = 256;
+/// One row per warp.
+const WARPS: usize = (BLOCK / 32) as usize;
+/// Threads for the beta/alpha head kernel: a hidden-wide dot per block.
+const BETA_BLOCK: u32 = 256;
 /// The projection grid is capped; the kernel strides over rows.
 const MAX_GRID: u32 = 65535;
 
@@ -44,12 +48,21 @@ fn kind_of(t: GgmlType) -> Result<i32, String> {
 pub struct CudaDelta {
     stream: Arc<CudaStream>,
     matvec: CudaFunction,
+    beta: CudaFunction,
     conv: CudaFunction,
     update: CudaFunction,
     gate: CudaFunction,
     /// Packed `qkv_gate` (rows x hidden) and `ssm_out` (hidden x value_dim).
     qkv_w: CudaSlice<u8>,
     out_w: CudaSlice<u8>,
+    /// `beta_alpha` (`2V x hidden`) plus `a` and `dt_bias`, so the per-token
+    /// factors are a kernel instead of a CPU matvec. `None` when the checkpoint
+    /// stores that projection in a type the decode does not cover; the CPU
+    /// matvec below then stays in charge, exactly as before.
+    ba_w: Option<CudaSlice<u8>>,
+    ba_s: Option<CudaSlice<f32>>,
+    ba_row_bytes: i64,
+    ba_kind: i32,
     /// The activation, then the full `[q | k | v | gate]` projection.
     x: CudaSlice<f32>,
     proj: CudaSlice<f32>,
@@ -146,10 +159,20 @@ impl CudaDelta {
             + channels
             + v * d * d
             + v * d
+            + 2 * v
+            // the beta/alpha head kernel's a and dt_bias copy
             + 2 * v;
         (4 * floats)
             .checked_add(w.qkv_gate.data().len().next_multiple_of(4))?
-            .checked_add(w.out.data().len().next_multiple_of(4))
+            .checked_add(w.out.data().len().next_multiple_of(4))?
+            .checked_add(
+                // resident only when the decode covers that projection's type
+                if kind_of(w.beta_alpha.ty()).is_ok() {
+                    w.beta_alpha.data().len().next_multiple_of(4)
+                } else {
+                    0
+                },
+            )
     }
 
     pub fn new(c: &Qwen4Config, w: &LinearAttn, budget: usize) -> Result<Self, String> {
@@ -180,6 +203,7 @@ impl CudaDelta {
                 .map_err(|e| format!("CUDA symbol {name}: {e}"))
         };
         let matvec = func("spile_delta_matvec")?;
+        let beta = func("spile_delta_beta")?;
         let conv = func("spile_delta_conv")?;
         let update = func("spile_delta_update")?;
         let gate = func("spile_delta_gate")?;
@@ -196,6 +220,26 @@ impl CudaDelta {
         };
         let qkv_w = upload(w.qkv_gate.data())?;
         let out_w = upload(w.out.data())?;
+        // The beta/alpha projection rides the same decode path as the others;
+        // a type it does not cover leaves the CPU matvec in charge.
+        let ba_kind = kind_of(w.beta_alpha.ty()).unwrap_or(-1);
+        let ba_rows = w.beta_alpha.rows();
+        let (ba_w, ba_s, ba_row_bytes) = if ba_kind >= 0 {
+            let mut s = vec![0f32; 2 * v];
+            s[..v].copy_from_slice(&w.a);
+            s[v..].copy_from_slice(&w.dt_bias);
+            (
+                Some(upload(w.beta_alpha.data())?),
+                Some(
+                    stream
+                        .clone_htod(&s)
+                        .map_err(|e| format!("CUDA params: {e}"))?,
+                ),
+                (w.beta_alpha.data().len() / ba_rows) as i64,
+            )
+        } else {
+            (None, None, 0)
+        };
         // The conv taps and the norm are small and read once per channel, so
         // they are decoded on the CPU exactly as `gpu::Delta` packs them.
         let mut taps = vec![0.; channels * t];
@@ -232,11 +276,16 @@ impl CudaDelta {
         Ok(Self {
             stream,
             matvec,
+            beta,
             conv,
             update,
             gate,
             qkv_w,
             out_w,
+            ba_w,
+            ba_s,
+            ba_row_bytes,
+            ba_kind,
             x,
             proj,
             params,
@@ -287,15 +336,56 @@ impl CudaDelta {
     }
 
     fn attempt(&mut self, w: &LinearAttn, x: &[f32]) -> Result<Vec<f32>, String> {
-        let (d, k, v, t) = (self.d, self.k, self.v, self.t);
-        let eps = self.eps;
+        self.upload(w, x)?;
+        self.stage_proj()?;
+        self.stage_conv()?;
+        self.stage_update()?;
+        self.stage_gate()?;
+        self.stage_out()?;
+        self.readback()
+    }
+
+    /// Push the activation and the per-token beta/alpha factors down to the
+    /// device. Split out so the stage launches below can be timed on their own.
+    fn upload(&mut self, w: &LinearAttn, x: &[f32]) -> Result<(), String> {
+        let v = self.v;
         let stream = self.stream.clone();
         stream
             .memcpy_htod(x, &mut self.x)
             .map_err(|e| format!("CUDA upload: {e}"))?;
 
-        // The beta/alpha factors are a hidden-wide matvec: computed here, on
-        // the CPU, exactly as `gpu::Delta` does, and shipped as 2*V floats.
+        // The beta/alpha factors are a 2V x hidden matvec plus a sigmoid and a
+        // softplus per head. On the CPU that matvec cost more per token than
+        // every kernel below put together (6.4 ms of a 7.5 ms block at the real
+        // shape), so it runs as one small kernel over the same decode path.
+        // Only a projection type the decode cannot express falls back.
+        if let (Some(bw), Some(bs)) = (self.ba_w.as_ref(), self.ba_s.as_ref()) {
+            let cfg = LaunchConfig {
+                grid_dim: (v as u32, 1, 1),
+                block_dim: (BETA_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (cols, row_bytes, kind, vv) = (
+                self.hidden as i32,
+                self.ba_row_bytes,
+                self.ba_kind,
+                v as i32,
+            );
+            let mut launch = stream.launch_builder(&self.beta);
+            launch
+                .arg(bw)
+                .arg(&self.x)
+                .arg(bs)
+                .arg(&mut self.factors)
+                .arg(&cols)
+                .arg(&row_bytes)
+                .arg(&kind)
+                .arg(&vv);
+            // SAFETY: one block per head, 2*V rows in the buffer, and the
+            // factors slice holds both the beta and the decay halves.
+            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            return Ok(());
+        }
         let mut ba = vec![0.; 2 * v];
         w.beta_alpha.matvec(x, &mut ba);
         for h in 0..v {
@@ -306,11 +396,19 @@ impl CudaDelta {
         stream
             .memcpy_htod(&ba, &mut self.factors)
             .map_err(|e| format!("CUDA upload: {e}"))?;
+        Ok(())
+    }
 
-        // 1. proj = qkv_gate @ x, byte-addressed like `cuda.rs`.
+    /// 1. `proj = qkv_gate @ x`, byte-addressed like `cuda.rs`.
+    fn stage_proj(&mut self) -> Result<(), String> {
+        let stream = self.stream.clone();
         {
             let cfg = LaunchConfig {
-                grid_dim: (self.qkv_rows.min(MAX_GRID as usize) as u32, 1, 1),
+                grid_dim: (
+                    (self.qkv_rows.div_ceil(WARPS)).min(MAX_GRID as usize) as u32,
+                    1,
+                    1,
+                ),
                 block_dim: (BLOCK, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -329,7 +427,13 @@ impl CudaDelta {
             // and the buffers were sized from the same shapes.
             unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
-        // 2. conv + SiLU + L2 norm of q/k, shifting the history in place.
+        Ok(())
+    }
+
+    /// 2. Causal conv + SiLU + L2 norm of q/k, shifting the history in place.
+    fn stage_conv(&mut self) -> Result<(), String> {
+        let (d, k, v, t, eps) = (self.d, self.k, self.v, self.t, self.eps);
+        let stream = self.stream.clone();
         {
             let cfg = LaunchConfig {
                 grid_dim: ((2 * k + v) as u32, 1, 1),
@@ -350,7 +454,13 @@ impl CudaDelta {
                 .arg(&eps);
             unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
-        // 3. The delta rule over the resident state.
+        Ok(())
+    }
+
+    /// 3. The delta rule over the resident state.
+    fn stage_update(&mut self) -> Result<(), String> {
+        let (d, k, v) = (self.d, self.k, self.v);
+        let stream = self.stream.clone();
         {
             let cfg = LaunchConfig {
                 grid_dim: ((v * d) as u32, 1, 1),
@@ -369,7 +479,13 @@ impl CudaDelta {
                 .arg(&vv);
             unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
-        // 4. Gated RMS norm per value head, in place.
+        Ok(())
+    }
+
+    /// 4. Gated RMS norm per value head, in place.
+    fn stage_gate(&mut self) -> Result<(), String> {
+        let (d, v, t, eps) = (self.d, self.v, self.t, self.eps);
+        let stream = self.stream.clone();
         {
             let cfg = LaunchConfig {
                 grid_dim: (v as u32, 1, 1),
@@ -388,10 +504,20 @@ impl CudaDelta {
                 .arg(&eps);
             unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
-        // 5. y = ssm_out @ value.
+        Ok(())
+    }
+
+    /// 5. `y = ssm_out @ value`.
+    fn stage_out(&mut self) -> Result<(), String> {
+        let (d, v) = (self.d, self.v);
+        let stream = self.stream.clone();
         {
             let cfg = LaunchConfig {
-                grid_dim: (self.out_rows.min(MAX_GRID as usize) as u32, 1, 1),
+                grid_dim: (
+                    (self.out_rows.div_ceil(WARPS)).min(MAX_GRID as usize) as u32,
+                    1,
+                    1,
+                ),
                 block_dim: (BLOCK, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -408,9 +534,13 @@ impl CudaDelta {
                 .arg(&rows);
             unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
+        Ok(())
+    }
 
+    /// Pull the block's output row back and reject a non-finite one.
+    fn readback(&mut self) -> Result<Vec<f32>, String> {
         let mut y = vec![0.; self.hidden];
-        stream
+        self.stream
             .memcpy_dtoh(&self.y, &mut y)
             .map_err(|e| format!("CUDA readback: {e}"))?;
         if y.iter().all(|v| v.is_finite()) {
@@ -800,6 +930,257 @@ mod tests {
             assert!(pmd < 0.01 * (1. + ps), "{label} proj diverges");
             assert!(fmd < 0.01 * (1. + fs), "{label} final diverges");
         }
+    }
+
+    /// The real checkpoint shape: hidden 2048, head width 128, 16 key heads, 32
+    /// value heads, conv kernel 4, as in blk0/blk1 of the Qwen4 checkpoint.
+    fn real_cfg() -> Qwen4Config {
+        let mut c = cfg();
+        c.hidden = 2048;
+        c.ssm_state = 128;
+        c.ssm_groups = 16;
+        c.ssm_dt_rank = 32;
+        c.ssm_inner = 4096;
+        c
+    }
+
+    /// Packed weights at the real shape with the checkpoint's mixed types: a
+    /// quantized `qkv_gate` projection (Q6_K or Q5_K) and a Q8_0 `ssm_out`.
+    /// Scales are pinned to a normal (non-subnormal) f16 so the bench measures
+    /// the same decode path real weights take, without NaN arithmetic.
+    fn real_weights(c: &Qwen4Config, qkv_ty: GgmlType) -> LinearAttn {
+        fn lcg(seed: &mut u32) -> u32 {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *seed >> 24
+        }
+        fn packed(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Qt {
+            let (_, bb) = ty.block();
+            let mut bytes = vec![0u8; ty.n_bytes_for(cols).unwrap() * rows];
+            let mut s = seed;
+            for b in bytes.iter_mut() {
+                *b = lcg(&mut s) as u8;
+            }
+            for blk in bytes.chunks_exact_mut(bb) {
+                match ty {
+                    GgmlType::Q8_0 => blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes()),
+                    GgmlType::Q6_K => {
+                        blk[208..210].copy_from_slice(&0x2400u16.to_le_bytes());
+                        for v in &mut blk[192..208] {
+                            *v %= 9;
+                        }
+                    }
+                    GgmlType::Q5_K => {
+                        blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                        blk[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+                        for v in &mut blk[4..16] {
+                            *v %= 33;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Qt::from_parts(ty, rows, cols, bytes).unwrap()
+        }
+        let d = c.ssm_state;
+        let chans = (2 * c.ssm_groups + c.ssm_dt_rank) * d;
+        let inner = c.ssm_dt_rank * d;
+        LinearAttn {
+            qkv_gate: packed(qkv_ty, chans + inner, c.hidden, 11),
+            conv1d: qt(chans, c.ssm_conv, &[0.1, -0.2, 0.3, 1.0].repeat(chans)),
+            a: (0..c.ssm_dt_rank).map(|i| -0.1 - i as f32 * 0.01).collect(),
+            beta_alpha: qt(
+                2 * c.ssm_dt_rank,
+                c.hidden,
+                &(0..2 * c.ssm_dt_rank * c.hidden)
+                    .map(|i| ((i % 13) as f32 - 6.) * 0.01)
+                    .collect::<Vec<_>>(),
+            ),
+            dt_bias: vec![0.1; c.ssm_dt_rank],
+            norm: vec![0.7; d],
+            out: packed(GgmlType::Q8_0, c.hidden, inner, 18),
+        }
+    }
+
+    /// Per-phase cost of one real-shape block, then the end-to-end step next to
+    /// the CPU `deltanet::forward` step at the same shape. Device stages are
+    /// timed by launching the same kernel back to back and syncing once, so the
+    /// number is device time, not launch latency.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn bench_real_shape() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 17) as f32 - 8.) * 0.01)
+            .collect();
+        let n = 20usize;
+        for qkv_ty in [GgmlType::Q6_K, GgmlType::Q5_K] {
+            let w = real_weights(&c, qkv_ty);
+            let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+            for _ in 0..5 {
+                gpu.run(&w, &x).unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let t = Instant::now();
+            for _ in 0..n {
+                gpu.run(&w, &x).unwrap();
+            }
+            let step = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!(
+                "== {qkv_ty:?}: CUDA step {step:.1} us/block, {:.1} ms/token @30 blocks",
+                step * 30. / 1e3
+            );
+
+            let m = 20usize;
+            macro_rules! stage {
+                ($name:expr, $it:expr, $body:stmt) => {{
+                    gpu.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..$it {
+                        $body
+                    }
+                    gpu.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / $it as f64;
+                    println!("   {:<10} {us:8.1} us", $name);
+                    us
+                }};
+            }
+            stage!("proj", m, {
+                let _ = gpu.stage_proj();
+            });
+            stage!("conv", m, {
+                let _ = gpu.stage_conv();
+            });
+            stage!("update", m, {
+                let _ = gpu.stage_update();
+            });
+            stage!("gate", m, {
+                let _ = gpu.stage_gate();
+            });
+            stage!("out", m, {
+                let _ = gpu.stage_out();
+            });
+            let mut y = vec![0f32; c.hidden];
+            let f = vec![0f32; 2 * c.ssm_dt_rank];
+            stage!("htod x", m, {
+                let _ = gpu.stream.memcpy_htod(&x, &mut gpu.x);
+            });
+            stage!("htod bits", m, {
+                let _ = gpu.stream.memcpy_htod(&f, &mut gpu.factors);
+            });
+            stage!("dtoh y", m, {
+                let _ = gpu.stream.memcpy_dtoh(&gpu.y, &mut y);
+            });
+            stage!("upload", m, {
+                let _ = gpu.upload(&w, &x);
+            });
+            stage!("readback", m, {
+                let _ = gpu.readback();
+            });
+
+            // The CPU step at the same shape, for the gate comparison.
+            let mut cpu = DeltaState::new(&c, 1);
+            for _ in 0..2 {
+                let _ = forward(&c, &w, &x, &mut cpu);
+            }
+            let t = Instant::now();
+            for _ in 0..n {
+                let _ = forward(&c, &w, &x, &mut cpu);
+            }
+            let cstep = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!(
+                "   CPU forward {cstep:8.1} us/block, {:.1} ms/token @30 blocks",
+                cstep * 30. / 1e3
+            );
+        }
+    }
+
+    /// Temporary: stage-by-stage dump for the width-128 fixture, to find the
+    /// first divergent kernel after a kernel change.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn diag_stages() {
+        let width = 128usize;
+        let mut c = cfg();
+        c.ssm_state = width;
+        c.ssm_inner = 4 * width;
+        let mut w = weights(&c);
+        w.norm = vec![0.7; width];
+        let rows = w.conv1d.rows();
+        w.conv1d = qt(rows, 4, &[0.1, -0.2, 0.3, 1.0].repeat(rows));
+        let mut gpu = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        let x = [0.0f32, 0.6];
+        let got = gpu.run(&w, &x).unwrap();
+
+        // factors
+        let v = c.ssm_dt_rank;
+        let mut f = vec![0f32; 2 * v];
+        gpu.stream.memcpy_dtoh(&gpu.factors, &mut f).unwrap();
+        let mut rf = vec![0f32; 2 * v];
+        w.beta_alpha.matvec(&x, &mut rf);
+        for h in 0..v {
+            rf[h] = 1. / (1. + (-rf[h]).exp());
+            let z = rf[v + h] + w.dt_bias[h];
+            rf[v + h] = (w.a[h] * if z > 20. { z } else { z.exp().ln_1p() }).exp();
+        }
+        println!("factors gpu {f:?}\nfactors cpu {rf:?}");
+
+        // proj
+        let mut proj = vec![0f32; gpu.proj.len()];
+        gpu.stream.memcpy_dtoh(&gpu.proj, &mut proj).unwrap();
+        let mut rp = vec![0f32; proj.len()];
+        w.qkv_gate.matvec(&x, &mut rp);
+        let pmd = proj
+            .iter()
+            .zip(&rp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        println!(
+            "proj maxabs={pmd:.3e} gpu[0..4] {:?} cpu[0..4] {:?}",
+            &proj[..4],
+            &rp[..4]
+        );
+
+        // qkv (conv + silu + norms)
+        let d = width;
+        let conv_dim = 2 * c.ssm_groups * d + c.ssm_inner;
+        let key_dim = c.ssm_groups * d;
+        let mut qkv = vec![0f32; gpu.qkv.len()];
+        gpu.stream.memcpy_dtoh(&gpu.qkv, &mut qkv).unwrap();
+        let mut rq = vec![0f32; conv_dim];
+        let mut taps = vec![0f32; 4];
+        for ch in 0..conv_dim {
+            w.conv1d.row(ch, &mut taps);
+            let a = taps[3] * rp[ch];
+            rq[ch] = a / (1. + (-a).exp());
+        }
+        for h in 0..2 * c.ssm_groups {
+            let s: f32 = rq[h * d..(h + 1) * d].iter().map(|v| v * v).sum();
+            let inv = (s + c.eps).sqrt().recip();
+            for v in &mut rq[h * d..(h + 1) * d] {
+                *v *= inv;
+            }
+        }
+        for v in &mut rq[..key_dim] {
+            *v *= (d as f32).sqrt().recip();
+        }
+        let qmd = qkv
+            .iter()
+            .zip(&rq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        println!(
+            "qkv maxabs={qmd:.3e} gpu[0..4] {:?} cpu[0..4] {:?}",
+            &qkv[..4],
+            &rq[..4]
+        );
+
+        // value after the delta rule, and the final row
+        let mut val = vec![0f32; gpu.value.len()];
+        gpu.stream.memcpy_dtoh(&gpu.value, &mut val).unwrap();
+        println!("value[0..4] {:?}", &val[..4]);
+        let expect = forward(&c, &w, &x, &mut DeltaState::new(&c, 0));
+        println!("y gpu {got:?}\ny cpu {expect:?}");
     }
 
     /// Refusals: an unsupported shape, an over-budget layer and a wrong-width

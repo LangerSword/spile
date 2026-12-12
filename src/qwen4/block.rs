@@ -397,6 +397,7 @@ impl ModelState {
             match l {
                 LayerState::Recurrent(s) => layers.push(LayerSnap::Recurrent(s.clone())),
                 LayerState::Attention(c) => layers.push(LayerSnap::Attention(c.snapshot_full())),
+                #[cfg(any(feature = "gpu", feature = "cuda"))]
                 _ => return None,
             }
         }

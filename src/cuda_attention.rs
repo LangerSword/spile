@@ -55,10 +55,27 @@ const BLOCK: u32 = 256;
 /// Grid is capped so a row count above the 2^31-1 block limit still runs; the
 /// kernel strides over rows.
 const MAX_GRID: u32 = 65535;
-/// The core kernel keeps one score per visible row in dynamic shared memory,
-/// plus the reduction tree. 48 KiB is the portable static limit, so a
-/// prototype with a single-pass softmax tops out here.
-const MAX_CTX: usize = 8192;
+/// The core kernel keeps one score per visible row, plus the reduction tree.
+/// The first [`SHARED_SCORES`] of them live in static shared memory (8192 + 256
+/// slots = 33 KiB, inside the portable 48 KiB static limit); past that the
+/// kernel reads and writes a per-head global scratch row instead, so the
+/// softmax stays single-pass and the arithmetic is identical. Only VRAM
+/// (`2 * ctx * kv_row * 4` bytes of K/V per layer) and the 32-bit token indices
+/// bound a plan now, not the scratch.
+const MAX_CTX: usize = 65536;
+/// Visible rows whose scores fit the core kernel's static shared array.
+const SHARED_SCORES: usize = 8192;
+
+/// The core kernel's global score scratch: `n_heads` rows of `ctx` floats once
+/// the visible rows outgrow the static array, otherwise a single placeholder
+/// float the kernel never touches (`len <= ctx <= SHARED_SCORES`).
+fn srow_len(c: &Qwen4Config, ctx: usize) -> usize {
+    if ctx > SHARED_SCORES {
+        c.n_heads * ctx
+    } else {
+        1
+    }
+}
 
 /// Which `spile_weight` arm the kernel should take.
 fn kind_of(t: GgmlType) -> Result<i32, String> {
@@ -187,6 +204,9 @@ pub struct CudaAttn {
     k_norm: CudaSlice<f32>,
     cos: CudaSlice<f32>,
     sin: CudaSlice<f32>,
+    /// The core kernel's score row when `len` outgrows the static shared array:
+    /// `n_heads` rows of `ctx` floats, one per query head.
+    srow: CudaSlice<f32>,
     hidden: usize,
     n_heads: usize,
     n_kv_heads: usize,
@@ -312,7 +332,7 @@ impl CudaAttn {
             + w.k.data().len().next_multiple_of(4)
             + w.v.data().len().next_multiple_of(4)
             + w.o.data().len().next_multiple_of(4);
-        // x + qraw + q + krow + vrow + kc + vc + attn + y + norms + rope
+        // x + qraw + q + krow + vrow + kc + vc + attn + y + norms + rope + srow
         let table = (c.rope_dim / 2).max(1);
         let mut floats = c.hidden
             + 2 * q_row
@@ -321,7 +341,8 @@ impl CudaAttn {
             + 2 * ctx * kv_row
             + 2 * q_row
             + 2 * hd
-            + 2 * table;
+            + 2 * table
+            + srow_len(c, ctx);
         if sparse {
             let idx_hd = c.indexer_key_dim;
             let blocks = ctx / ratio;
@@ -411,6 +432,7 @@ impl CudaAttn {
         let k_norm = floats(&w.k_norm)?;
         let cos = floats(&vec![0.; rope_table])?;
         let sin = floats(&vec![0.; rope_table])?;
+        let srow = zeros(srow_len(cfg, ctx))?;
 
         // The sparse indexer, only when some step can overflow its budget.
         let idx = if sparse {
@@ -496,6 +518,7 @@ impl CudaAttn {
             k_norm,
             cos,
             sin,
+            srow,
             hidden: cfg.hidden,
             n_heads: cfg.n_heads,
             n_kv_heads: cfg.n_kv_heads,
@@ -944,7 +967,8 @@ impl CudaAttn {
                         .arg(&kv_row)
                         .arg(&n)
                         .arg(&scale)
-                        .arg(&ix.tokens);
+                        .arg(&ix.tokens)
+                        .arg(&mut self.srow);
                     unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
                 }
                 _ => {
@@ -961,7 +985,8 @@ impl CudaAttn {
                         .arg(&hd)
                         .arg(&kv_row)
                         .arg(&n)
-                        .arg(&scale);
+                        .arg(&scale)
+                        .arg(&mut self.srow);
                     unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
                 }
             }
@@ -1708,5 +1733,364 @@ mod tests {
             c.ctx
         );
         assert!(g.is_finite() && g < cp);
+    }
+
+    /// Test hook: declare `len` positions held without stepping them, so one
+    /// step at a large `len` reads a cache of exactly that length. Only the
+    /// dense case uses this, after seeding the resident rows directly: 65536
+    /// real steps cost minutes, and the case under test is the length of the
+    /// score row, not the append.
+    impl CudaAttn {
+        fn prime_len(&mut self, len: usize) {
+            assert!(len <= self.ctx, "prime_len past ctx");
+            self.len = len;
+        }
+    }
+
+    /// Host f32 reference for one step of the core kernel, computed straight
+    /// off the resident cache: same max, exp, normalise, weighted sum and
+    /// sigmoid gate, over `rows` (dense: `0..len`; sparse: the device's own
+    /// selected token list). `O(len * hd)`, so it stays cheap at ctx 65536
+    /// where a full CPU pass would be `O(ctx^2)`.
+    fn core_reference(gpu: &CudaAttn, rows: &[usize], scale: f32) -> Vec<f32> {
+        let (nh, hd, kv_row, nkv) = (gpu.n_heads, gpu.head_dim, gpu.kv_row, gpu.n_kv_heads);
+        let stream = gpu.stream.clone();
+        let mut q = vec![0.0f32; nh * hd];
+        stream
+            .memcpy_dtoh(&gpu.q.slice(..nh * hd), &mut q)
+            .expect("q readback");
+        let hi = rows.iter().copied().max().map_or(1, |m| m + 1);
+        let mut kc = vec![0.0f32; hi * kv_row];
+        stream
+            .memcpy_dtoh(&gpu.kc.slice(..hi * kv_row), &mut kc)
+            .expect("kc readback");
+        let mut vc = vec![0.0f32; hi * kv_row];
+        stream
+            .memcpy_dtoh(&gpu.vc.slice(..hi * kv_row), &mut vc)
+            .expect("vc readback");
+        let has_gate = gpu.q_rows == 2 * nh * hd;
+        let mut graw = vec![0.0f32; gpu.q_rows];
+        stream
+            .memcpy_dtoh(&gpu.qraw.slice(..gpu.q_rows), &mut graw)
+            .expect("qraw readback");
+
+        let group = nh / nkv;
+        let mut out = vec![0.0f32; nh * hd];
+        for h in 0..nh {
+            let kb = (h / group) * hd;
+            let qh = &q[h * hd..][..hd];
+            let mut sc = Vec::with_capacity(rows.len());
+            let mut mx = -3.0e38f32;
+            for &r in rows {
+                let kp = &kc[r * kv_row + kb..][..hd];
+                let mut acc = 0.0f32;
+                for (a, b) in qh.iter().zip(kp) {
+                    acc += a * b;
+                }
+                acc *= scale;
+                mx = mx.max(acc);
+                sc.push(acc);
+            }
+            let mut sum = 0.0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            let inv = 1.0 / sum;
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for (i, &r) in rows.iter().enumerate() {
+                    acc += sc[i] * inv * vc[r * kv_row + kb + d];
+                }
+                if has_gate {
+                    acc *= 1.0 / (1.0 + (-graw[h * 2 * hd + hd + d]).exp());
+                }
+                out[h * hd + d] = acc;
+            }
+        }
+        out
+    }
+
+    /// The device's `attn` buffer after the last step, relative to `want`.
+    fn attn_error(gpu: &CudaAttn, want: &[f32]) -> (f64, f64) {
+        let n = gpu.n_heads * gpu.head_dim;
+        let mut got = vec![0.0f32; n];
+        gpu.stream
+            .memcpy_dtoh(&gpu.attn.slice(..n), &mut got)
+            .expect("attn readback");
+        let mut abs = 0.0f64;
+        let mut rel = 0.0f64;
+        for (a, b) in got.iter().zip(want) {
+            abs = abs.max((a - b).abs() as f64);
+            rel = rel.max(((a - b).abs() / (1.0 + b.abs())) as f64);
+        }
+        (abs, rel)
+    }
+
+    fn scale_of(c: &Qwen4Config) -> f32 {
+        1.0 / (c.head_dim as f32).sqrt()
+    }
+
+    /// ctx 16384, dense, every step against `attention::forward`. The last
+    /// 8192 of these steps read a score row longer than the kernel's static
+    /// shared array, so this is the crossing that used to be impossible.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_ctx16384_dense_matches_cpu() {
+        let ctx = 16384;
+        let c = cfg_at(128, 2, 1, 64, 8, ctx);
+        assert_eq!(c.indexer_top_k, ctx, "dense: top_k covers every block");
+        let w = weights(&c, true, 61);
+        assert!(
+            CudaAttn::bytes(&c, &w, ctx).is_some(),
+            "ctx 16384 must be placeable"
+        );
+        let mut gpu = CudaAttn::new(&c, &w, ctx, 1 << 30).expect("CudaAttn::new");
+        let mut cpu = AttnCache::new(&c, ctx);
+        let (mut abs, mut rel) = (0.0f64, 0.0f64);
+        let t = std::time::Instant::now();
+        for pos in 0..ctx {
+            let x = input(pos, c.hidden);
+            let want = attention::forward(&c, &w, &x, pos, &mut cpu);
+            let got = gpu.step(&x, pos).expect("step");
+            assert_eq!(got.len(), c.hidden);
+            for (a, b) in got.iter().zip(&want) {
+                abs = abs.max((a - b).abs() as f64);
+                rel = rel.max(((a - b).abs() / (1.0 + b.abs())) as f64);
+            }
+        }
+        println!(
+            "ctx {ctx} dense, {} steps vs attention::forward in {:.1}s: max abs {abs:.3e}, max rel/large {rel:.3e}",
+            ctx,
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(gpu.len(), ctx);
+        assert!(rel < 1e-4, "ctx {ctx} divergence {rel:.3e}");
+        assert!(abs < 1e-3, "ctx {ctx} absolute divergence {abs:.3e}");
+    }
+
+    /// ctx 16384, dense, at a serving width: the whole sequence on the device,
+    /// then the final step checked against the host reference over all 16384
+    /// resident rows (a full CPU pass would be `O(ctx^2)`).
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_ctx16384_wide_dense_vs_host() {
+        let ctx = 16384;
+        let c = cfg_at(512, 4, 2, 128, 16, ctx);
+        let w = weights(&c, true, 62);
+        let need = CudaAttn::bytes(&c, &w, ctx).expect("placeable");
+        println!(
+            "ctx {ctx} hidden {} 4q/2kv heads: {} MiB resident",
+            c.hidden,
+            need >> 20
+        );
+        let mut gpu = CudaAttn::new(&c, &w, ctx, 1 << 30).expect("CudaAttn::new");
+        let t = std::time::Instant::now();
+        for pos in 0..ctx {
+            let x = input(pos, c.hidden);
+            assert!(gpu.step(&x, pos).is_some(), "step {pos}");
+        }
+        let run = t.elapsed().as_secs_f64();
+        let rows: Vec<usize> = (0..ctx).collect();
+        let want = core_reference(&gpu, &rows, scale_of(&c));
+        let (abs, rel) = attn_error(&gpu, &want);
+        println!(
+            "ctx {ctx} dense: {run:.1}s for {ctx} steps ({:.3} ms/token), core vs host ref: max abs {abs:.3e}, rel/large {rel:.3e}",
+            run * 1e3 / ctx as f64
+        );
+        assert!(rel < 2e-4, "core divergence {rel:.3e}");
+        assert!(abs < 1e-3, "core absolute divergence {abs:.3e}");
+    }
+
+    /// ctx 65536 — the serve context. Sparse takes the whole sequence through
+    /// the block (cheap: ~2176 visible rows), then the last step is checked
+    /// against the host reference over the device's own selected token list.
+    /// Dense seeds the resident cache with a deterministic pattern, declares
+    /// 65535 positions held, and steps once: the core then reads all 65536
+    /// rows, which is the case the old score row could not hold.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_ctx65536_dense_and_sparse() {
+        let ctx = 65536usize;
+        let base = cfg_at(256, 2, 1, 128, 16, ctx);
+        let mut sparse = base.clone();
+        sparse.compress_ratios = vec![8];
+        sparse.indexer_top_k = 2048;
+
+        // --- sparse, end to end over the whole context ---------------------
+        {
+            let c = &sparse;
+            let w = weights(c, true, 71);
+            let need = CudaAttn::bytes(c, &w, ctx).expect("ctx 65536 sparse must be placeable");
+            println!(
+                "ctx {ctx} sparse r8 top_k 2048: {} MiB resident, hidden {}, {}q/{}kv heads",
+                need >> 20,
+                c.hidden,
+                c.n_heads,
+                c.n_kv_heads
+            );
+            let mut gpu = CudaAttn::new(c, &w, ctx, 1 << 31).expect("CudaAttn::new");
+            // Seed every row so the block keys and the core see varied data
+            // beyond the 2048 steps below: the selection scan and the core are
+            // what this checks, and the first 2048 rows get overwritten by the
+            // real steps either way.
+            let kv_row = gpu.kv_row;
+            let kfill: Vec<f32> = (0..ctx * kv_row)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            gpu.stream
+                .memcpy_htod(&kfill, &mut gpu.kc)
+                .expect("seed kc");
+            let vfill: Vec<f32> = (0..ctx * kv_row)
+                .map(|i| ((i as f32) * 0.011).cos() * 0.5)
+                .collect();
+            gpu.stream
+                .memcpy_htod(&vfill, &mut gpu.vc)
+                .expect("seed vc");
+
+            let mut cpu = AttnCache::new(c, 2048);
+            let (mut abs, mut rel) = (0.0f64, 0.0f64);
+            for pos in 0..2048 {
+                let x = input(pos, c.hidden);
+                let want = attention::forward(c, &w, &x, pos, &mut cpu);
+                let got = gpu.step(&x, pos).expect("step");
+                for (a, b) in got.iter().zip(&want) {
+                    abs = abs.max((a - b).abs() as f64);
+                    rel = rel.max(((a - b).abs() / (1.0 + b.abs())) as f64);
+                }
+            }
+            // Declare the context full and take one more step: 8192 pooled
+            // blocks to score, `budget` of them to keep, 2048 rows to attend.
+            gpu.prime_len(ctx - 1);
+            let t = std::time::Instant::now();
+            assert!(gpu.step(&input(ctx - 1, c.hidden), ctx - 1).is_some());
+            let step_ms = t.elapsed().as_secs_f64() * 1e3;
+            let n = 2048 + ctx % 8;
+            let ix = gpu.idx.as_ref().expect("indexer");
+            let mut toks = vec![0i32; n];
+            gpu.stream
+                .memcpy_dtoh(&ix.tokens.slice(..n), &mut toks)
+                .expect("tokens");
+            let rows: Vec<usize> = toks.iter().map(|&t| t as usize).collect();
+            let want = core_reference(&gpu, &rows, scale_of(c));
+            let (cabs, crel) = attn_error(&gpu, &want);
+            println!(
+                "  sparse: 2048 real steps then one step at len {ctx} ({step_ms:.2} ms); 2048-token CPU max abs {abs:.3e} rel {rel:.3e}; core vs host ref over {} selected rows: max abs {cabs:.3e}, rel/large {crel:.3e}",
+                rows.len()
+            );
+            assert!(rel < 1e-4, "sparse: cpu prefix divergence {rel:.3e}");
+            assert!(cabs < 1e-3, "sparse: core absolute divergence {cabs:.3e}");
+            assert!(crel < 2e-4, "sparse: core divergence {crel:.3e}");
+            assert_eq!(gpu.len(), ctx);
+        }
+
+        // --- dense, one step at the end of 65536 resident rows -------------
+        {
+            let c = &base;
+            let w = weights(c, true, 72);
+            let need = CudaAttn::bytes(c, &w, ctx).expect("ctx 65536 dense must be placeable");
+            println!(
+                "ctx {ctx} dense: {} MiB resident, hidden {}, {}q/{}kv heads",
+                need >> 20,
+                c.hidden,
+                c.n_heads,
+                c.n_kv_heads
+            );
+            let mut gpu = CudaAttn::new(c, &w, ctx, 1 << 31).expect("CudaAttn::new");
+            let kv_row = gpu.kv_row;
+            let kfill: Vec<f32> = (0..ctx * kv_row)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            gpu.stream
+                .memcpy_htod(&kfill, &mut gpu.kc)
+                .expect("seed kc");
+            let vfill: Vec<f32> = (0..ctx * kv_row)
+                .map(|i| ((i as f32) * 0.011).cos() * 0.5)
+                .collect();
+            gpu.stream
+                .memcpy_htod(&vfill, &mut gpu.vc)
+                .expect("seed vc");
+            gpu.prime_len(ctx - 1);
+            let t = std::time::Instant::now();
+            assert!(gpu.step(&input(ctx - 1, c.hidden), ctx - 1).is_some());
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let rows: Vec<usize> = (0..ctx).collect();
+            let want = core_reference(&gpu, &rows, scale_of(c));
+            let (cabs, crel) = attn_error(&gpu, &want);
+            println!(
+                "  dense: one step at len {ctx} ({ms:.2} ms) vs host ref over all {ctx} rows: max abs {cabs:.3e}, rel/large {crel:.3e}"
+            );
+            assert!(cabs < 1e-3, "dense: core absolute divergence {cabs:.3e}");
+            assert!(crel < 2e-4, "dense: core divergence {crel:.3e}");
+            assert_eq!(gpu.len(), ctx);
+        }
+    }
+
+    /// Step latency at ctx 8192 (dense and sparse) and ctx 32768 (sparse),
+    /// device against `attention::forward` on the same shape. Both paths run
+    /// the full sequence, so the timed window is the tail of a full cache.
+    ///
+    /// The shape here is deliberately narrow (one head, head_dim 32): it is a
+    /// latency probe for the *length* dependence, not a win/loss claim. One
+    /// 32-thread block cannot fill an SM, so the device loses to the CPU at
+    /// this width however long the context is; `cuda_attention_latency` at
+    /// hidden 2048 is the shape where the device wins.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_large_ctx_latency() {
+        for (ctx, dense) in [(8192usize, true), (8192, false), (32768, false)] {
+            let mut c = cfg_at(128, 1, 1, 32, 8, ctx);
+            if dense {
+                c.compress_ratios = vec![1];
+                c.indexer_top_k = ctx;
+            } else {
+                c.compress_ratios = vec![8];
+                c.indexer_top_k = 1024;
+            }
+            let w = weights(&c, true, 81);
+            let mut gpu = CudaAttn::new(&c, &w, ctx, 1 << 30).expect("CudaAttn::new");
+            gpu.set_sync_phases(true);
+            let mut ms = Vec::new();
+            for pos in 0..ctx {
+                let x = input(pos, c.hidden);
+                let t = std::time::Instant::now();
+                assert!(gpu.step(&x, pos).is_some());
+                if pos + 20 >= ctx {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let ph = gpu.phases();
+            let per: [f64; 6] = std::array::from_fn(|i| ph[i] / ctx as f64);
+            let g = medians(ms);
+
+            let mut cpu = AttnCache::new(&c, ctx);
+            let mut cms = Vec::new();
+            for pos in 0..ctx {
+                let x = input(pos, c.hidden);
+                let t = std::time::Instant::now();
+                let y = attention::forward(&c, &w, &x, pos, &mut cpu);
+                if pos + 20 >= ctx {
+                    cms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                assert!(y.iter().all(|v| v.is_finite()));
+            }
+            let cp = medians(cms);
+            println!(
+                "ctx {ctx} {}: GPU {g:.3} ms/token, CPU {cp:.3} ms/token, {:.2}x; phases (ms/token) proj {:.3} prep {:.3} kv+idx {:.3} core {:.3} o {:.3} bus {:.3}",
+                if dense { "dense" } else { "sparse r8 top_k 1024" },
+                cp / g,
+                per[0],
+                per[1],
+                per[2],
+                per[3],
+                per[4],
+                per[5]
+            );
+            assert!(g.is_finite() && cp.is_finite());
+            assert!(
+                per.iter().all(|v| v.is_finite()),
+                "ctx {ctx}: phase timings must be finite"
+            );
+        }
     }
 }

@@ -39,14 +39,36 @@ __device__ __forceinline__ float warp_sum(float v) {
 // ---------------------------------------------------------------------------
 // __TABLES__
 
+// The 32 activation values one sub-group consumes, as eight 16-byte loads.
+//
+// WHY THIS IS SAFE where the reverted round-6 decoder was not: the *weight*
+// stream is a 98-byte-stride byte stream, so a super-block base is only 2-byte
+// aligned and a vector load there faults (CUDA_ERROR_MISALIGNED_ADDRESS). The
+// activation stream is different: `x` comes from `cudaMalloc` (256 B aligned),
+// every caller passes `base = group * 32` floats and the decoders only ever
+// touch `base + 0 .. base + 31`, so `x + base` is always 128-byte aligned and
+// each float4 inside it 16-byte aligned *by construction* -- no runtime
+// alignment branch and no assumption about the packing.
+__device__ __forceinline__ void load_x32(const float * __restrict__ x, int base, float4 * v)
+{
+    const float4 * p = reinterpret_cast<const float4 *>(x + base);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = __ldg(p + i);
+}
+
 // One 32-value sub-group of an IQ3_XXS row: 8 grid bytes at b+2+grp*8, and the
 // 4-bit scale plus four 7-bit sign masks in the 4-byte aux at b+66+grp*4.
+// Weights stay byte-addressed on purpose (see `load_x32`); only `d` is a u16
+// load, which is safe because a block base is always 2-byte aligned.
 __device__ __forceinline__ float iq3_group(
     const unsigned char * __restrict__ w, long long blk, int grp,
     const float * __restrict__ x, int base)
 {
     const unsigned char * b = w + blk * 98;
-    const float d = h2f((unsigned int)b[0] | ((unsigned int)b[1] << 8));
+    float4 xv[8];
+    load_x32(x, base, xv);
+    const unsigned int dw = (unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b));
+    const float d = h2f(dw);
     const unsigned char * ap = b + 66 + 4 * grp;
     const unsigned int aux = (unsigned int)ap[0] | ((unsigned int)ap[1] << 8)
         | ((unsigned int)ap[2] << 16) | ((unsigned int)ap[3] << 24);
@@ -59,13 +81,17 @@ __device__ __forceinline__ float iq3_group(
         const unsigned int signs = (unsigned int)__ldg(IQ3_SIGNS + ((aux >> (7 * l)) & 127u));
         const unsigned int g1 = __ldg(IQ3_GRID + qs[2 * l]);
         const unsigned int g2 = __ldg(IQ3_GRID + qs[2 * l + 1]);
-        const int o = base + l * 8;
+        // Values `l*8 .. l*8+3` and `l*8+4 .. l*8+7` of the sub-group, which are
+        // float4 slots 2l and 2l+1 of the window.
+        const float4 va = xv[2 * l], vb = xv[2 * l + 1];
+        const float xa[4] = {va.x, va.y, va.z, va.w};
+        const float xb[4] = {vb.x, vb.y, vb.z, vb.w};
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float s1 = (signs & (1u << j)) ? -1.f : 1.f;
             const float s2 = (signs & (1u << (j + 4))) ? -1.f : 1.f;
-            a0 += db * (float)((g1 >> (8 * j)) & 0xFFu) * s1 * x[o + j];
-            a1 += db * (float)((g2 >> (8 * j)) & 0xFFu) * s2 * x[o + 4 + j];
+            a0 += db * (float)((g1 >> (8 * j)) & 0xFFu) * s1 * xa[j];
+            a1 += db * (float)((g2 >> (8 * j)) & 0xFFu) * s2 * xb[j];
         }
     }
     return a0 + a1;
@@ -73,13 +99,18 @@ __device__ __forceinline__ float iq3_group(
 
 // One 32-value sub-group of an IQ4_XS row: f16 d | u16 scales_h | 4 B scales_l |
 // 128 B nibbles; the 6-bit scale is a scales_l nibble plus 2 high bits.
+// The activation window is eight float4 loads; accumulation order per chain is
+// unchanged (j = 0..15 for `a0`, then the same for `a1`), so the row stays
+// bit-identical to the scalar version.
 __device__ __forceinline__ float iq4_group(
     const unsigned char * __restrict__ w, long long blk, int grp,
     const float * __restrict__ x, int base)
 {
     const unsigned char * b = w + blk * 136;
-    const float d = h2f((unsigned int)b[0] | ((unsigned int)b[1] << 8));
-    const unsigned int sh = (unsigned int)b[2] | ((unsigned int)b[3] << 8);
+    float4 xv[8];
+    load_x32(x, base, xv);
+    const float d = h2f((unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b)));
+    const unsigned int sh = (unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b + 2));
     const int ls = (int)(((unsigned int)b[4 + (grp >> 1)] >> (4 * (grp & 1))) & 0xFu)
         | (int)(((sh >> (2 * grp)) & 3u) << 4);
     const float dl = d * (float)(ls - 32);
@@ -87,9 +118,24 @@ __device__ __forceinline__ float iq4_group(
 
     float a0 = 0.f, a1 = 0.f;
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        a0 += dl * __ldg(KV_IQ4 + (q[j] & 0xF)) * x[base + j];
-        a1 += dl * __ldg(KV_IQ4 + (q[j] >> 4)) * x[base + 16 + j];
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = xv[i];
+        const float xa[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int oj = 4 * i + j;
+            a0 += dl * __ldg(KV_IQ4 + (q[oj] & 0xF)) * xa[j];
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = xv[4 + i];
+        const float xa[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int oj = 4 * i + j;
+            a1 += dl * __ldg(KV_IQ4 + (q[oj] >> 4)) * xa[j];
+        }
     }
     return a0 + a1;
 }

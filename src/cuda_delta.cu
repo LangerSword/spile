@@ -80,46 +80,93 @@ __device__ __forceinline__ float spile_weight(const unsigned char* p, int i, int
     return spile_half_at(p, (int)b + 208) * (float)sc * (float)(q - 32);
 }
 
-// Same projection kernel as cuda_matvec.cu: one block per output row, striding
-// over rows so a row count past the block limit still runs.
+// Same projection kernel as cuda_matvec.cu, one warp per output row: a warp
+// walks its row in 32-element strides so every lane load is coalesced, keeps
+// four independent accumulators so the dequant FMA chain is not serial, and
+// finishes with shuffles instead of a shared-memory tree (no __syncthreads in
+// the row loop at all). Blocks carry eight rows and stride over the grid.
 extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,
                                              float* __restrict__ y, int cols,
                                              long long row_bytes, int kind, int rows) {
-    __shared__ float warp_sums[8];
     const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int lanes = blockDim.x >> 5;
-    for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
         const unsigned char* rowp = w + (long long)row * row_bytes;
-        float sum = 0.0f;
-        for (int j = threadIdx.x; j < cols; j += blockDim.x) {
-            sum += spile_weight(rowp, j, kind) * x[j];
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (; j + 96 < cols; j += 128) {
+            s0 += spile_weight(rowp, j, kind) * x[j];
+            s1 += spile_weight(rowp, j + 32, kind) * x[j + 32];
+            s2 += spile_weight(rowp, j + 64, kind) * x[j + 64];
+            s3 += spile_weight(rowp, j + 96, kind) * x[j + 96];
         }
+        for (; j < cols; j += 32) s0 += spile_weight(rowp, j, kind) * x[j];
+        float sum = (s0 + s1) + (s2 + s3);
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
-        if (lane == 0) warp_sums[wid] = sum;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < lanes) ? warp_sums[lane] : 0.0f;
-            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-            if (lane == 0) y[row] = v;
-        }
-        __syncthreads();
+        if (lane == 0) y[row] = sum;
     }
 }
 
-// The workgroup tree from delta.wgsl's `reduce`, barrier for barrier, so the
-// summation order matches the Vulkan backend instead of drifting by a few ulp.
-__device__ __forceinline__ float spile_reduce(float* tmp, int i, float val, int D) {
-    tmp[i] = val;
-    for (int n = D / 2; n > 0; n >>= 1) {
+// The block-wide sum from delta.wgsl's `reduce`, but as a warp shuffle plus one
+// shared hand-off per warp: two barriers instead of the log-tree's eight, and
+// every thread leaves with the total (no broadcast). Widths at or below one
+// warp keep the exact shared tree the Vulkan backend uses.
+__device__ __forceinline__ float spile_sum(float* tmp, int i, float val, int D) {
+    if (D <= 32) {
+        tmp[i] = val;
+        for (int n = D / 2; n > 0; n >>= 1) {
+            __syncthreads();
+            if (i < n) tmp[i] += tmp[i + n];
+        }
         __syncthreads();
-        if (i < n) tmp[i] += tmp[i + n];
+        const float total = tmp[0];
+        __syncthreads();
+        return total;
     }
+    const int lane = threadIdx.x & 31;
+    const int nw = (D + 31) >> 5;
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
     __syncthreads();
-    const float total = tmp[0];
+    if (lane == 0) tmp[threadIdx.x >> 5] = val;
     __syncthreads();
-    return total;
+    float total = (lane < nw) ? tmp[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) total += __shfl_down_sync(0xffffffffu, total, off);
+    // shfl_down leaves the full sum only in lane 0; every other lane is missing
+    // a term, so hand lane 0's answer to the warp (each warp sums the same
+    // per-warp partials, so no cross-warp traffic is needed).
+    return __shfl_sync(0xffffffffu, total, 0);
+}
+
+// beta/alpha per value head, on the device: the 2V x hidden matvec used to run
+// on the CPU every token and cost more than every kernel below combined. Rows
+// are [beta logits | alpha logits]; one block per head computes both dots and
+// writes the sigmoid/softplus pair straight into `factors`.
+extern "C" __global__ void spile_delta_beta(const unsigned char* __restrict__ w,
+                                            const float* __restrict__ x,
+                                            const float* __restrict__ params,
+                                            float* __restrict__ factors, int cols,
+                                            long long row_bytes, int kind, int v) {
+    __shared__ float tmp[8];
+    const int h = blockIdx.x;
+    const int i = threadIdx.x;
+    const unsigned char* rb = w + (long long)h * row_bytes;
+    const unsigned char* ra = w + (long long)(v + h) * row_bytes;
+    float b = 0.0f, g = 0.0f;
+    for (int j = i; j < cols; j += blockDim.x) {
+        b += spile_weight(rb, j, kind) * x[j];
+        g += spile_weight(ra, j, kind) * x[j];
+    }
+    b = spile_sum(tmp, i, b, blockDim.x);
+    g = spile_sum(tmp, i, g, blockDim.x);
+    if (i == 0) {
+        // softplus exactly as the CPU reads it: z above 20 is the identity.
+        const float z = g + params[v + h];
+        const float sp = (z > 20.0f) ? z : log1pf(expf(z));
+        factors[h] = 1.0f / (1.0f + expf(-b));
+        factors[v + h] = expf(params[h] * sp);
+    }
 }
 
 // Causal depthwise conv + SiLU. One block per D-wide slice of [q|k|v]; the
@@ -142,7 +189,7 @@ extern "C" __global__ void spile_delta_conv(const float* __restrict__ proj,
     a += proj[c] * params[c * T + T - 1];
     history[b + T - 2] = proj[c];
     float val = a / (1.0f + expf(-a));
-    const float norm = spile_reduce(tmp, i, val * val, D);
+    const float norm = spile_sum(tmp, i, val * val, D);
     if (g < 2 * K) val *= rsqrtf(norm + eps);
     if (g < K) val *= rsqrtf((float)D);
     qkv[c] = val;
@@ -163,10 +210,10 @@ extern "C" __global__ void spile_delta_update(const float* __restrict__ qkv,
     const int idx = g * D + i;
     const float key = qkv[K * D + j];
     const float old = state[idx] * factors[V + h];
-    const float prediction = spile_reduce(tmp, i, old * key, D);
+    const float prediction = spile_sum(tmp, i, old * key, D);
     const float next = old + (qkv[2 * K * D + g] - prediction) * factors[h] * key;
     state[idx] = next;
-    const float value = spile_reduce(tmp, i, next * qkv[j], D);
+    const float value = spile_sum(tmp, i, next * qkv[j], D);
     if (i == 0) out[g] = value;
 }
 
@@ -180,6 +227,6 @@ extern "C" __global__ void spile_delta_gate(float* __restrict__ out,
     const int g = blockIdx.x;
     const int j = g * D + i;
     const float a = out[j];
-    const float inv = rsqrtf(spile_reduce(tmp, i, a * a, D) / (float)D + eps);
+    const float inv = rsqrtf(spile_sum(tmp, i, a * a, D) / (float)D + eps);
     out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
 }

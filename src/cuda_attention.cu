@@ -24,6 +24,11 @@
 //   8. spile_attn_core_sel - `spile_attn_core` over that token list instead of
 //      the contiguous prefix `0..len`.
 
+// Scores kept in static shared memory before the host hands over a global
+// scratch row instead: 8192 floats plus the 256-slot reduction tree is 33 KiB,
+// inside the 48 KiB static limit on every architecture this runs on.
+#define SPILE_ATTN_SH_LEN 8192
+
 __device__ __forceinline__ float spile_h2f(unsigned short h) {
     unsigned int s = (unsigned int)(h & 0x8000u) << 16;
     unsigned int e = (unsigned int)((h >> 10) & 0x1fu);
@@ -174,15 +179,24 @@ extern "C" __global__ void spile_attn_append(const float* __restrict__ krow,
 // are the contiguous prefix `0..len`; otherwise `idx[j]` names the cache row of
 // the j-th visible token (the sparse indexer's selection, ascending).
 // `gate_off` < 0 means the q projection has no gate rows.
+//
+// The score row is `SPILE_ATTN_SH_LEN` floats of shared memory while `len` fits
+// it, and the host's per-head `srow` (one `ctx`-long global row per head)
+// beyond that, so a `ctx` past 8192 costs bandwidth, not scratch space. Only
+// where the scores live changes: the arithmetic below is the same either way.
 __device__ __forceinline__ void spile_attn_core_body(
     const float* __restrict__ q, const float* __restrict__ kc,
     const float* __restrict__ vc, const float* __restrict__ gate, int gate_off,
     int gate_stride, float* __restrict__ out, int n_heads, int n_kv, int hd,
-    int kv_row, int len, float scale, const int* __restrict__ idx) {
-    __shared__ float sh[8448];  // len scores, then the reduction tree
-    float* red = sh + len;
+    int kv_row, int len, float scale, const int* __restrict__ idx,
+    float* __restrict__ srow) {
+    __shared__ float sh[SPILE_ATTN_SH_LEN + 256];  // len scores, then the tree
     const int tid = threadIdx.x;
     const int h = blockIdx.x;
+    // Past the shared array the row is the host's `n_heads * ctx` scratch, one
+    // `len`-long slot per head: the heads run concurrently and must not share.
+    float* sc = (srow != 0 && len > SPILE_ATTN_SH_LEN) ? (srow + (long long)h * len) : sh;
+    float* red = sh + SPILE_ATTN_SH_LEN;
     const int group = n_heads / n_kv;
     const int kb = (h / group) * hd;
     const float* qh = q + (long long)h * hd;
@@ -194,7 +208,7 @@ __device__ __forceinline__ void spile_attn_core_body(
         float acc = 0.0f;
         for (int d = 0; d < hd; ++d) acc += qh[d] * kp[d];
         acc *= scale;
-        sh[j] = acc;
+        sc[j] = acc;
         lmax = fmaxf(lmax, acc);
     }
     red[tid] = lmax;
@@ -208,8 +222,8 @@ __device__ __forceinline__ void spile_attn_core_body(
 
     float lsum = 0.0f;
     for (int j = tid; j < len; j += blockDim.x) {
-        const float e = expf(sh[j] - mx);
-        sh[j] = e;
+        const float e = expf(sc[j] - mx);
+        sc[j] = e;
         lsum += e;
     }
     red[tid] = lsum;
@@ -220,7 +234,7 @@ __device__ __forceinline__ void spile_attn_core_body(
     }
     const float inv = 1.0f / red[0];
     __syncthreads();
-    for (int j = tid; j < len; j += blockDim.x) sh[j] *= inv;
+    for (int j = tid; j < len; j += blockDim.x) sc[j] *= inv;
     __syncthreads();
 
     const float* gp = (gate_off >= 0) ? (gate + gate_off) : 0;
@@ -229,7 +243,7 @@ __device__ __forceinline__ void spile_attn_core_body(
         const float* vp = vc + kb + d;
         for (int j = 0; j < len; ++j) {
             const int row = (idx != 0) ? idx[j] : j;
-            acc += sh[j] * vp[(long long)row * kv_row];
+            acc += sc[j] * vp[(long long)row * kv_row];
         }
         if (gp != 0) acc *= 1.0f / (1.0f + expf(-gp[(long long)h * gate_stride + d]));
         out[(long long)h * hd + d] = acc;
@@ -243,9 +257,9 @@ extern "C" __global__ void spile_attn_core(const float* __restrict__ q,
                                            int gate_off, int gate_stride,
                                            float* __restrict__ out, int n_heads,
                                            int n_kv, int hd, int kv_row, int len,
-                                           float scale) {
+                                           float scale, float* srow) {
     spile_attn_core_body(q, kc, vc, gate, gate_off, gate_stride, out, n_heads, n_kv, hd,
-                         kv_row, len, scale, 0);
+                         kv_row, len, scale, 0, srow);
 }
 
 extern "C" __global__ void spile_attn_core_sel(const float* __restrict__ q,
@@ -255,9 +269,10 @@ extern "C" __global__ void spile_attn_core_sel(const float* __restrict__ q,
                                                int gate_off, int gate_stride,
                                                float* __restrict__ out, int n_heads,
                                                int n_kv, int hd, int kv_row, int len,
-                                               float scale, const int* __restrict__ idx) {
+                                               float scale, const int* __restrict__ idx,
+                                               float* srow) {
     spile_attn_core_body(q, kc, vc, gate, gate_off, gate_stride, out, n_heads, n_kv, hd,
-                         kv_row, len, scale, idx);
+                         kv_row, len, scale, idx, srow);
 }
 
 // pending += the raw indexer key of one token.
