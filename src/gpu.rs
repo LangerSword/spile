@@ -34,6 +34,10 @@ pub(crate) struct Head {
     /// The map armed by `run_async`, consumed by `finish`. `None` means no
     /// submission is outstanding on `read`.
     pending: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Set by `stage_prefix`: the first `n` chunks have been submitted and
+    /// `run_rest` still owes chunks `[n..]` plus the readback. `None` means no
+    /// half-submitted plan is in flight.
+    pending_from: Option<usize>,
     /// Phase timings for the async split, only compiled into test builds so
     /// the shipped path pays nothing for the instrumentation.
     #[cfg(test)]
@@ -170,6 +174,7 @@ impl Head {
             chunks,
             failed: false,
             pending: None,
+            pending_from: None,
             #[cfg(test)]
             split: Split::default(),
         })
@@ -204,14 +209,7 @@ impl Head {
         #[cfg(test)]
         let t = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            for (pipe, group, n) in &self.chunks {
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(*n, 1, 1);
-            }
-        }
+        self.encode(&mut enc, 0, self.chunks.len());
         enc.copy_buffer_to_buffer(&self.output, 0, &self.read, 0, self.read.size());
         #[cfg(test)]
         {
@@ -244,6 +242,66 @@ impl Head {
             self.split.arm_ns += split.arm_ns;
             self.split.calls += 1;
         }
+        true
+    }
+
+    /// Record chunks `[from..to]` into `enc`, one dispatch per chunk.
+    fn encode(&self, enc: &mut wgpu::CommandEncoder, from: usize, to: usize) {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        for (pipe, group, n) in &self.chunks[from..to] {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(*n, 1, 1);
+        }
+    }
+
+    /// Phase 1 of a two-phase submission: upload the activations and submit
+    /// only the first `upto` chunks, without arming the readback map.
+    ///
+    /// This exists so the GPU can start on work that does not depend on the
+    /// CPU's factor computation while that computation runs. Anything the CPU
+    /// writes to the queue in between is ordered after this submission and
+    /// before `run_rest`'s, so phase 2 always sees the fresh data.
+    pub fn stage_prefix(&mut self, x: &[f32], upto: usize) -> bool {
+        if self.failed {
+            return false;
+        }
+        self.reap();
+        let upto = upto.min(self.chunks.len());
+        self.queue
+            .write_buffer(&self.input, 0, bytemuck::cast_slice(x));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode(&mut enc, 0, upto);
+        self.queue.submit([enc.finish()]);
+        self.pending_from = Some(upto);
+        true
+    }
+
+    /// Phase 2 of a two-phase submission: record the chunks `stage_prefix`
+    /// left, copy the rows to the readback buffer, submit, and arm the map.
+    /// Pair it with `stage_prefix` and `finish`, in that order.
+    pub fn run_rest(&mut self) -> bool {
+        if self.failed {
+            self.reap();
+            return false;
+        }
+        let Some(from) = self.pending_from.take() else {
+            // Nothing was staged in two phases: refuse rather than submit a
+            // stream whose prefix never ran.
+            return false;
+        };
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode(&mut enc, from.min(self.chunks.len()), self.chunks.len());
+        enc.copy_buffer_to_buffer(&self.output, 0, &self.read, 0, self.read.size());
+        self.queue.submit([enc.finish()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.read
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+        self.pending = Some(rx);
         true
     }
 
@@ -305,6 +363,10 @@ impl Head {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             let _ = rx.recv();
             self.read.unmap();
+        } else if self.pending_from.take().is_some() {
+            // A phase-1 submission that never got its `run_rest`: let it
+            // retire before the buffers are rewritten under it.
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
 

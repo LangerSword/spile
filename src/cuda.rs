@@ -319,3 +319,43 @@ fn contract() {
     };
     assert!(err.contains("unsupported output type"), "{err}");
 }
+
+/// Regression: f16 subnormal scales (the common case for real Q6_K block
+/// scales) must decode exactly, not at half value. The hand-rolled h2f in
+/// the .cu sources once shipped an off-by-one exponent on the subnormal
+/// path; fixtures with normal scales (0x2400) never caught it.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn subnormal_scales_match_cpu() {
+    use GgmlType::*;
+    for ty in [Q8_0, Q6_K] {
+        let (n, cols) = (3, 512);
+        let mut bytes = vec![0u8; ty.n_bytes_for(cols).unwrap() * n];
+        let mut seed = 7u32;
+        for b in bytes.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 24) as u8;
+        }
+        let (_, bb) = ty.block();
+        for blk in bytes.chunks_exact_mut(bb) {
+            match ty {
+                Q8_0 => blk[0..2].copy_from_slice(&0x0200u16.to_le_bytes()),
+                _ => blk[208..210].copy_from_slice(&0x0200u16.to_le_bytes()),
+            }
+        }
+        let w = Qt::from_parts(ty, n, cols, bytes).unwrap();
+        let mut head = CudaHead::new(&w, 64 << 20).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.) / 16.).collect();
+        let mut y = vec![0.; n];
+        assert!(head.run(&x, &mut y), "{ty:?} run refused");
+        let mut row = vec![0.; cols];
+        for (r, v) in y.iter().enumerate() {
+            w.row(r, &mut row);
+            let expected: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert!(
+                (v - expected).abs() < 1e-4 * (1. + expected.abs()),
+                "{ty:?} row {r}: gpu {v} cpu {expected}"
+            );
+        }
+    }
+}

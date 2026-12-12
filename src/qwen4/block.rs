@@ -73,6 +73,8 @@ pub struct ModelState {
 enum LayerState {
     #[cfg(feature = "gpu")]
     Vulkan(Box<crate::gpu::Delta>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<crate::cuda_delta::CudaDelta>),
     Recurrent(deltanet::DeltaState),
     Attention(attention::AttnCache),
 }
@@ -182,6 +184,48 @@ impl ModelState {
         }
         for (i, plan) in plans {
             self.layers[i] = LayerState::Vulkan(Box::new(plan));
+        }
+        Ok(n)
+    }
+
+    /// Place whole recurrent blocks on CUDA before the first token. Weights
+    /// and history share one device; placement is partial on failure, like
+    /// the Vulkan path.
+    #[cfg(feature = "cuda")]
+    pub fn offload_cuda_delta(
+        &mut self,
+        model: &Qwen4Model,
+        mut budget: usize,
+    ) -> Result<usize, String> {
+        if !self.tokens.is_empty() {
+            return Err("cannot migrate a live sequence".into());
+        }
+        let mut plans = vec![];
+        for (i, layer) in model.layers.iter().take(self.layers.len()).enumerate() {
+            let Some(w) = &layer.linear else { continue };
+            let Some(bytes) = crate::cuda_delta::CudaDelta::bytes(&model.cfg, w) else {
+                continue;
+            };
+            if bytes > budget {
+                continue;
+            }
+            match crate::cuda_delta::CudaDelta::new(&model.cfg, w, budget) {
+                Ok(plan) => {
+                    plans.push((i, plan));
+                    budget -= bytes;
+                }
+                Err(e) => {
+                    eprintln!("CUDA DeltaNet placement stopped at layer {i}: {e}");
+                    break;
+                }
+            }
+        }
+        let n = plans.len();
+        if n == 0 {
+            return Err("no recurrent block fits on CUDA".into());
+        }
+        for (i, plan) in plans {
+            self.layers[i] = LayerState::Cuda(Box::new(plan));
         }
         Ok(n)
     }
@@ -435,6 +479,14 @@ fn step(
         let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
             #[cfg(feature = "gpu")]
             (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
+                let Some(y) = plan.run(layer.linear.as_ref().unwrap(), &x) else {
+                    st.failed = true;
+                    return Vec::new();
+                };
+                y
+            }
+            #[cfg(feature = "cuda")]
+            (LayerState::Cuda(plan), LayerKind::Recurrent) => {
                 let Some(y) = plan.run(layer.linear.as_ref().unwrap(), &x) else {
                     st.failed = true;
                     return Vec::new();

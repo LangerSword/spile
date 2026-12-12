@@ -21,7 +21,9 @@ use cudarc::driver::{
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
 use spile::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use spile::ops::silu;
 use spile::quant::{dot_row, GgmlType};
+use spile::tensor::Qt;
 
 const COLS: usize = 2048;
 const ROWS_DEFAULT: usize = 512;
@@ -196,6 +198,114 @@ extern "C" __global__ void __launch_bounds__(64) iq4_dot(
         a1 += dl * (float)KV_IQ4[q[j] >> 4] * x[base + 16 + j];
     }
     row_reduce(a0 + a1, out, row);
+}
+
+// --- End-to-end expert path: gate(IQ3_XXS) + up(IQ4_XS), silu*mul, down ---
+
+// One expert's gate/up row is 512 cols = 2 super-blocks, so a 64-thread block
+// covers 4 rows: 16 lanes per row, each lane one 32-value subgroup. Gate and up
+// are dotted in the same pass and silu(gate)*up lands on the device; `e` is
+// blockIdx.y so a grid of (rows/4, experts) handles a whole top-k batch.
+extern "C" __global__ void __launch_bounds__(64) gu_fused(
+    const unsigned char * __restrict__ gw,
+    const unsigned char * __restrict__ uw,
+    const float * __restrict__ x,
+    float * __restrict__ act,
+    long long g_stride, long long u_stride, int rows)
+{
+    const int lane = (int)threadIdx.x & 15;
+    const int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 4);
+    const int e = (int)blockIdx.y;
+    const int blk = lane >> 3;
+    const int grp = lane & 7;
+    const int base = blk * 256 + grp * 32;
+
+    const unsigned char * b = gw + e * g_stride + ((long long)row * 2 + blk) * 98;
+    const float d = h2f((unsigned int)b[0] | ((unsigned int)b[1] << 8));
+    const unsigned char * ap = b + 66 + 4 * grp;
+    const unsigned int aux = (unsigned int)ap[0] | ((unsigned int)ap[1] << 8)
+        | ((unsigned int)ap[2] << 16) | ((unsigned int)ap[3] << 24);
+    const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    const unsigned char * qs = b + 2 + grp * 8;
+
+    float a0 = 0.f, a1 = 0.f;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned int signs = (unsigned int)IQ3_SIGNS[(aux >> (7 * l)) & 127u];
+        const unsigned int g1 = IQ3_GRID[qs[2 * l]];
+        const unsigned int g2 = IQ3_GRID[qs[2 * l + 1]];
+        const int o = base + l * 8;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float s1 = (signs & (1u << j)) ? -1.f : 1.f;
+            const float s2 = (signs & (1u << (j + 4))) ? -1.f : 1.f;
+            a0 += db * (float)((g1 >> (8 * j)) & 0xFFu) * s1 * x[o + j];
+            a1 += db * (float)((g2 >> (8 * j)) & 0xFFu) * s2 * x[o + 4 + j];
+        }
+    }
+
+    const unsigned char * bu = uw + e * u_stride + ((long long)row * 2 + blk) * 136;
+    const float du = h2f((unsigned int)bu[0] | ((unsigned int)bu[1] << 8));
+    const unsigned int sh = (unsigned int)bu[2] | ((unsigned int)bu[3] << 8);
+    const int ls = (int)(((unsigned int)bu[4 + (grp >> 1)] >> (4 * (grp & 1))) & 0xFu)
+        | (int)(((sh >> (2 * grp)) & 3u) << 4);
+    const float dl = du * (float)(ls - 32);
+    const unsigned char * q = bu + 8 + grp * 16;
+
+    float c0 = 0.f, c1 = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        c0 += dl * (float)KV_IQ4[q[j] & 0xF] * x[base + j];
+        c1 += dl * (float)KV_IQ4[q[j] >> 4] * x[base + 16 + j];
+    }
+
+    float wg = a0 + a1;
+    float wu = c0 + c1;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        wg += __shfl_down_sync(0xffffffffu, wg, off, 16);
+        wu += __shfl_down_sync(0xffffffffu, wu, off, 16);
+    }
+    if (lane == 0) {
+        act[(long long)e * rows + row] = wg / (1.f + expf(-wg)) * wu;
+    }
+}
+
+// Down projection: IQ4_XS, same per-row dot as iq4_dot but indexed by expert
+// with a per-expert activation segment, so one launch covers a top-k batch.
+extern "C" __global__ void __launch_bounds__(64) iq4_dot_batch(
+    const unsigned char * __restrict__ w,
+    const float * __restrict__ x,
+    float * __restrict__ out,
+    long long w_stride, int x_stride, int rows)
+{
+    const int row = (int)blockIdx.x;
+    const int e = (int)blockIdx.y;
+    const int t = (int)threadIdx.x;
+    const int blk = t >> 3;
+    const int grp = t & 7;
+    const unsigned char * b = w + e * w_stride + ((long long)row * 8 + blk) * 136;
+    const float d = h2f((unsigned int)b[0] | ((unsigned int)b[1] << 8));
+    const unsigned int sh = (unsigned int)b[2] | ((unsigned int)b[3] << 8);
+    const int ls = (int)(((unsigned int)b[4 + (grp >> 1)] >> (4 * (grp & 1))) & 0xFu)
+        | (int)(((sh >> (2 * grp)) & 3u) << 4);
+    const float dl = d * (float)(ls - 32);
+    const unsigned char * q = b + 8 + grp * 16;
+    const int base = blk * 256 + grp * 32;
+    const float * xe = x + (long long)e * x_stride;
+
+    float a0 = 0.f, a1 = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        a0 += dl * (float)KV_IQ4[q[j] & 0xF] * xe[base + j];
+        a1 += dl * (float)KV_IQ4[q[j] >> 4] * xe[base + 16 + j];
+    }
+
+    __shared__ float rd[2];
+    const float wsum = warp_sum(a0 + a1);
+    if ((t & 31) == 0) rd[t >> 5] = wsum;
+    __syncthreads();
+    if (t == 0) out[(long long)e * rows + row] = rd[0] + rd[1];
 }
 "#,
     );
@@ -488,16 +598,454 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(REPS_DEFAULT);
-    let types: Vec<GgmlType> = match which.as_str() {
-        "iq3" => vec![GgmlType::IQ3_XXS],
-        "iq4" => vec![GgmlType::IQ4_XS],
-        _ => vec![GgmlType::IQ3_XXS, GgmlType::IQ4_XS],
-    };
+    let experts = std::env::var("EXPERTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|e| *e > 0)
+        .unwrap_or(8);
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "?".into());
-    println!("host {host} | rows {rows} | reps {reps} | threads/row {THREADS}");
-    for ty in types {
-        probe(ty, rows, reps);
+    println!("host {host} | rows {rows} | reps {reps} | threads/row {THREADS} | experts {experts}");
+    match which.as_str() {
+        "iq3" => probe(GgmlType::IQ3_XXS, rows, reps),
+        "iq4" => probe(GgmlType::IQ4_XS, rows, reps),
+        "swiglu" => swiglu_single(reps),
+        "batch" | "batched" => batch_e2e(experts, reps),
+        _ => {
+            probe(GgmlType::IQ3_XXS, rows, reps);
+            probe(GgmlType::IQ4_XS, rows, reps);
+            swiglu_single(reps);
+            batch_e2e(experts, reps);
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end expert path: resident weights, fused gate+up+silu on device, then
+// the down projection. CPU reference is the same fixtures as `spile::Qt`
+// tensors going through `matvec_rows` + a silu loop (rayon, default threads).
+// ---------------------------------------------------------------------------
+
+const HIDDEN: usize = 512;
+/// Intermediate width: gate/up rows and down columns.
+const FFN: usize = COLS;
+
+/// Minimum wall time of `reps` runs of `f`, in seconds.
+fn time_best<F: FnMut() -> Result<(), String>>(reps: usize, mut f: F) -> Result<f64, String> {
+    let mut t = f64::INFINITY;
+    for _ in 0..reps {
+        let now = Instant::now();
+        f()?;
+        t = t.min(now.elapsed().as_secs_f64());
+    }
+    Ok(t)
+}
+
+/// The three expert projections, resident in device memory.
+struct ExpertGpu {
+    stream: Arc<CudaStream>,
+    gu: CudaFunction,
+    down: CudaFunction,
+    x_dev: CudaSlice<f32>,
+    act_dev: CudaSlice<f32>,
+    out_dev: CudaSlice<f32>,
+    gate_dev: CudaSlice<u8>,
+    up_dev: CudaSlice<u8>,
+    down_dev: CudaSlice<u8>,
+    gate_stride: i64,
+    up_stride: i64,
+    down_stride: i64,
+    experts: usize,
+}
+
+impl ExpertGpu {
+    fn new(gate: &[u8], up: &[u8], down: &[u8], experts: usize) -> Result<Self, String> {
+        let gate_stride = (gate.len() / experts) as i64;
+        let up_stride = (up.len() / experts) as i64;
+        let down_stride = (down.len() / experts) as i64;
+        let ctx = CudaContext::new(0).map_err(|e| format!("CudaContext::new: {e}"))?;
+        let major = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(|e| format!("attr major: {e}"))?;
+        let minor = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(|e| format!("attr minor: {e}"))?;
+        let mut opts = CompileOptions {
+            ftz: Some(true),
+            prec_div: Some(true),
+            prec_sqrt: Some(true),
+            fmad: Some(true),
+            ..Default::default()
+        };
+        if let Some(a) = arch_flag(major, minor) {
+            opts.options.push(a);
+        }
+        let ptx = compile_ptx_with_opts(cuda_source(), opts).map_err(|e| format!("nvrtc: {e}"))?;
+        let module = ctx
+            .load_module(ptx)
+            .map_err(|e| format!("load_module: {e}"))?;
+        let gu = module
+            .load_function("gu_fused")
+            .map_err(|e| format!("load_function(gu_fused): {e}"))?;
+        let down_k = module
+            .load_function("iq4_dot_batch")
+            .map_err(|e| format!("load_function(iq4_dot_batch): {e}"))?;
+        let stream = ctx.default_stream();
+        let n_act = experts * FFN;
+        let n_out = experts * HIDDEN;
+        let x_dev = stream
+            .alloc_zeros::<f32>(HIDDEN)
+            .map_err(|e| format!("alloc x: {e}"))?;
+        let act_dev = stream
+            .alloc_zeros::<f32>(n_act)
+            .map_err(|e| format!("alloc act: {e}"))?;
+        let out_dev = stream
+            .alloc_zeros::<f32>(n_out)
+            .map_err(|e| format!("alloc out: {e}"))?;
+        let gate_dev = stream
+            .clone_htod(gate)
+            .map_err(|e| format!("clone_htod(gate): {e}"))?;
+        let up_dev = stream
+            .clone_htod(up)
+            .map_err(|e| format!("clone_htod(up): {e}"))?;
+        let down_dev = stream
+            .clone_htod(down)
+            .map_err(|e| format!("clone_htod(down): {e}"))?;
+        Ok(Self {
+            stream,
+            gu,
+            down: down_k,
+            x_dev,
+            act_dev,
+            out_dev,
+            gate_dev,
+            up_dev,
+            down_dev,
+            gate_stride,
+            up_stride,
+            down_stride,
+            experts,
+        })
+    }
+
+    fn cfg_gu(&self) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: ((FFN / 4) as u32, self.experts as u32, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+
+    fn cfg_down(&self) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (HIDDEN as u32, self.experts as u32, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
+
+    fn launch_gu(&self) -> Result<(), String> {
+        let mut la = self.stream.launch_builder(&self.gu);
+        la.arg(&self.gate_dev);
+        la.arg(&self.up_dev);
+        la.arg(&self.x_dev);
+        la.arg(&self.act_dev);
+        la.arg(&self.gate_stride);
+        la.arg(&self.up_stride);
+        la.arg(&(FFN as i32));
+        unsafe { la.launch(self.cfg_gu()) }.map_err(|e| format!("launch gu_fused: {e}"))?;
+        Ok(())
+    }
+
+    fn launch_down(&self) -> Result<(), String> {
+        let mut la = self.stream.launch_builder(&self.down);
+        la.arg(&self.down_dev);
+        la.arg(&self.act_dev);
+        la.arg(&self.out_dev);
+        la.arg(&self.down_stride);
+        la.arg(&(FFN as i32));
+        la.arg(&(HIDDEN as i32));
+        unsafe { la.launch(self.cfg_down()) }.map_err(|e| format!("launch iq4_dot_batch: {e}"))?;
+        Ok(())
+    }
+
+    fn upload_x(&mut self, x: &[f32]) -> Result<(), String> {
+        self.stream
+            .memcpy_htod(x, &mut self.x_dev)
+            .map_err(|e| format!("htod x: {e}"))
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        self.stream.synchronize().map_err(|e| format!("sync: {e}"))
+    }
+
+    /// One full expert pass with the stream synchronized once at the end.
+    fn run(&mut self, x: &[f32]) -> Result<(), String> {
+        self.upload_x(x)?;
+        self.launch_gu()?;
+        self.launch_down()?;
+        self.sync()
+    }
+
+    fn read_act(&self) -> Result<Vec<f32>, String> {
+        self.stream
+            .clone_dtoh(&self.act_dev)
+            .map_err(|e| format!("dtoh act: {e}"))
+    }
+
+    fn read_out(&self) -> Result<Vec<f32>, String> {
+        self.stream
+            .clone_dtoh(&self.out_dev)
+            .map_err(|e| format!("dtoh out: {e}"))
+    }
+}
+
+/// CPU reference: the same fixtures as `Qt` tensors, `matvec_rows` + silu loop.
+struct CpuExpert {
+    gate: Qt,
+    up: Qt,
+    down: Qt,
+}
+
+impl CpuExpert {
+    fn new(gate: &[u8], up: &[u8], down: &[u8], experts: usize) -> Result<Self, String> {
+        let mk = |ty: GgmlType, rows: usize, cols: usize, bytes: &[u8]| {
+            Qt::from_parts(ty, rows * experts, cols, bytes.to_vec())
+                .ok_or_else(|| "Qt::from_parts rejected fixture".to_string())
+        };
+        Ok(Self {
+            gate: mk(GgmlType::IQ3_XXS, FFN, HIDDEN, gate)?,
+            up: mk(GgmlType::IQ4_XS, FFN, HIDDEN, up)?,
+            down: mk(GgmlType::IQ4_XS, HIDDEN, FFN, down)?,
+        })
+    }
+
+    fn forward_into(&self, e: usize, x: &[f32], up: &mut [f32], act: &mut [f32], out: &mut [f32]) {
+        self.gate.matvec_rows(e * FFN, x, act);
+        self.up.matvec_rows(e * FFN, x, up);
+        for (g, u) in act.iter_mut().zip(up.iter()) {
+            *g = silu(*g) * u;
+        }
+        self.down.matvec_rows(e * HIDDEN, act, out);
+    }
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn per_expert_fixtures(experts: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut gate = Vec::new();
+    let mut up = Vec::new();
+    let mut down = Vec::new();
+    for e in 0..experts {
+        let seed = 0xE1A7_0000 + e as u64;
+        gate.extend(fixture(GgmlType::IQ3_XXS, FFN, HIDDEN, seed * 3 + 1));
+        up.extend(fixture(GgmlType::IQ4_XS, FFN, HIDDEN, seed * 3 + 2));
+        down.extend(fixture(GgmlType::IQ4_XS, HIDDEN, FFN, seed * 3 + 3));
+    }
+    (gate, up, down)
+}
+
+fn swiglu_single(reps: usize) {
+    println!(
+        "\n=== single expert e2e: gate IQ3_XXS {FFN}x{HIDDEN} + up IQ4_XS {FFN}x{HIDDEN} -> silu*mul -> down IQ4_XS {HIDDEN}x{FFN} ==="
+    );
+    let (gate, up, down) = per_expert_fixtures(1);
+    let x = activation(3, HIDDEN);
+    println!(
+        "resident weights: gate {:.3} MiB, up {:.3} MiB, down {:.3} MiB (uploaded once, outside timing)",
+        gate.len() as f64 / (1 << 20) as f64,
+        up.len() as f64 / (1 << 20) as f64,
+        down.len() as f64 / (1 << 20) as f64
+    );
+
+    let cpu = match CpuExpert::new(&gate, &up, &down, 1) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("cpu setup failed: {e}");
+            return;
+        }
+    };
+    let mut c_up = vec![0.0f32; FFN];
+    let mut c_act = vec![0.0f32; FFN];
+    let mut c_out = vec![0.0f32; HIDDEN];
+    cpu.forward_into(0, &x, &mut c_up, &mut c_act, &mut c_out);
+    let t_cpu = time_best(reps, || {
+        cpu.forward_into(0, &x, &mut c_up, &mut c_act, &mut c_out);
+        Ok(())
+    })
+    .unwrap_or(f64::NAN);
+
+    let mut gpu = match ExpertGpu::new(&gate, &up, &down, 1) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("gpu setup failed: {e}");
+            println!("cpu e2e: {:.1}us", t_cpu * 1e6);
+            return;
+        }
+    };
+    if let Err(e) = gpu.run(&x) {
+        println!("gpu warmup failed: {e}");
+        return;
+    }
+    let t_gu = time_best(reps, || gpu.launch_gu().and_then(|()| gpu.sync()));
+    let t_dn = time_best(reps, || gpu.launch_down().and_then(|()| gpu.sync()));
+    let t_x = time_best(reps, || gpu.upload_x(&x));
+    let t_out = time_best(reps, || gpu.read_out().map(|_| ()));
+    let t_full = time_best(reps, || gpu.run(&x));
+    let (t_gu, t_dn, t_x, t_out, t_full) = match (t_gu, t_dn, t_x, t_out, t_full) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        _ => {
+            println!("gpu timing failed");
+            return;
+        }
+    };
+
+    let got_act = gpu.read_act().unwrap_or_default();
+    let got_out = gpu.read_out().unwrap_or_default();
+    let act_err = max_abs_diff(&got_act, &c_act);
+    let out_err = max_abs_diff(&got_out, &c_out);
+    let act_norm = c_act.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let out_norm = c_out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let out_rel = got_out
+        .iter()
+        .zip(c_out.iter())
+        .map(|(g, c)| (g - c).abs() / c.abs().max(1e-6))
+        .fold(0.0f32, f32::max);
+
+    println!(
+        "gpu: htod_x {:.2}us | gu_fused (1 launch) {:.2}us | down (1 launch) {:.2}us | dtoh_out {:.2}us | launch+copy total {:.2}us | e2e {:.2}us",
+        t_x * 1e6,
+        t_gu * 1e6,
+        t_dn * 1e6,
+        t_out * 1e6,
+        (t_x + t_gu + t_dn + t_out) * 1e6,
+        t_full * 1e6
+    );
+    println!("cpu rayon e2e (gate+up+silu+down): {:.1}us", t_cpu * 1e6);
+    println!(
+        "correctness vs cpu: act max_abs {act_err:.3e} (max|act| {act_norm:.3e}) | out max_abs {out_err:.3e} (max|out| {out_norm:.3e}, max_rel {out_rel:.3e})"
+    );
+    println!(
+        "per-expert e2e: gpu {:.2}us vs cpu {:.1}us -> {:.2}x",
+        t_full * 1e6,
+        t_cpu * 1e6,
+        t_cpu / t_full
+    );
+    println!(
+        "equiv ns/row (gate+up only): gpu {:.1} vs wgpu baseline 128.8/143.0",
+        t_gu * 1e9 / FFN as f64
+    );
+}
+
+fn batch_e2e(experts: usize, reps: usize) {
+    println!("\n=== batched top-{experts} experts: grid over (rows, experts) ===");
+    let (gate, up, down) = per_expert_fixtures(experts);
+    let x = activation(3, HIDDEN);
+    println!(
+        "resident weights: gate+up+down {:.2} MiB across {experts} experts",
+        (gate.len() + up.len() + down.len()) as f64 / (1 << 20) as f64
+    );
+
+    let cpu = match CpuExpert::new(&gate, &up, &down, experts) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("cpu setup failed: {e}");
+            return;
+        }
+    };
+    let mut c_up = vec![0.0f32; FFN];
+    let mut c_act = vec![0.0f32; FFN];
+    let mut c_out = vec![0.0f32; experts * HIDDEN];
+    let mut c_ref = vec![0.0f32; experts * HIDDEN];
+    let mut c_ref_act = vec![0.0f32; experts * FFN];
+    for e in 0..experts {
+        cpu.forward_into(
+            e,
+            &x,
+            &mut c_up,
+            &mut c_act,
+            &mut c_out[e * HIDDEN..(e + 1) * HIDDEN],
+        );
+        c_ref[e * HIDDEN..(e + 1) * HIDDEN].copy_from_slice(&c_out[e * HIDDEN..(e + 1) * HIDDEN]);
+        c_ref_act[e * FFN..(e + 1) * FFN].copy_from_slice(&c_act);
+    }
+    let t_cpu = time_best(reps, || {
+        for e in 0..experts {
+            cpu.forward_into(
+                e,
+                &x,
+                &mut c_up,
+                &mut c_act,
+                &mut c_out[e * HIDDEN..(e + 1) * HIDDEN],
+            );
+        }
+        Ok(())
+    })
+    .unwrap_or(f64::NAN);
+
+    let mut gpu = match ExpertGpu::new(&gate, &up, &down, experts) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("gpu setup failed: {e}");
+            println!("cpu top-{experts} e2e: {:.1}us", t_cpu * 1e6);
+            return;
+        }
+    };
+    if let Err(e) = gpu.run(&x) {
+        println!("gpu warmup failed: {e}");
+        return;
+    }
+    let t_gu = time_best(reps, || gpu.launch_gu().and_then(|()| gpu.sync()));
+    let t_dn = time_best(reps, || gpu.launch_down().and_then(|()| gpu.sync()));
+    let t_x = time_best(reps, || gpu.upload_x(&x));
+    let t_out = time_best(reps, || gpu.read_out().map(|_| ()));
+    let t_full = time_best(reps, || gpu.run(&x));
+    let (t_gu, t_dn, t_x, t_out, t_full) = match (t_gu, t_dn, t_x, t_out, t_full) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        _ => {
+            println!("gpu timing failed");
+            return;
+        }
+    };
+
+    let got_out = gpu.read_out().unwrap_or_default();
+    let got_act = gpu.read_act().unwrap_or_default();
+    let mut out_err = 0.0f32;
+    let mut act_err = 0.0f32;
+    for e in 0..experts {
+        let o = &got_out[e * HIDDEN..(e + 1) * HIDDEN];
+        let r = &c_ref[e * HIDDEN..(e + 1) * HIDDEN];
+        out_err = out_err.max(max_abs_diff(o, r));
+        let a = &got_act[e * FFN..(e + 1) * FFN];
+        let ra = &c_ref_act[e * FFN..(e + 1) * FFN];
+        act_err = act_err.max(max_abs_diff(a, ra));
+    }
+
+    println!(
+        "gpu: htod_x {:.2}us | gu_fused {experts} experts/1 launch {:.2}us | down {experts} experts/1 launch {:.2}us | dtoh_out {:.2}us | e2e {:.2}us",
+        t_x * 1e6,
+        t_gu * 1e6,
+        t_dn * 1e6,
+        t_out * 1e6,
+        t_full * 1e6
+    );
+    println!(
+        "cpu rayon top-{experts} sequential: {:.1}us ({:.1}us/expert)",
+        t_cpu * 1e6,
+        t_cpu * 1e6 / experts as f64
+    );
+    println!("correctness vs cpu: act max_abs {act_err:.3e} | out max_abs {out_err:.3e}");
+    println!(
+        "top-{experts}-per-token: gpu {:.2}us vs cpu {:.1}us -> {:.2}x ({:.2}us/expert gpu amortized)",
+        t_full * 1e6,
+        t_cpu * 1e6,
+        t_cpu / t_full,
+        t_full * 1e6 / experts as f64
+    );
 }

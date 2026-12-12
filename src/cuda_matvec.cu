@@ -17,7 +17,7 @@ __device__ __forceinline__ float spile_h2f(unsigned short h) {
                 ++sh;
             }
             m &= 0x3ffu;
-            f = s | ((unsigned int)(127 - 15 - sh) << 23) | (m << 13);
+            f = s | ((unsigned int)(113 - sh) << 23) | (m << 13);
         }
     } else if (e == 31u) {
         f = s | 0x7f800000u | (m << 13);

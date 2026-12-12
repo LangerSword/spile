@@ -2,6 +2,8 @@ pub mod batch;
 pub mod cache;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+#[cfg(feature = "cuda")]
+pub mod cuda_delta;
 pub mod gguf;
 #[cfg(feature = "gpu")]
 mod gpu;

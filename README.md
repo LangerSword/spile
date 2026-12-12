@@ -182,7 +182,15 @@ kernel time locally. But the resident CUDA *head* alone does not beat the
 rayon CPU head end-to-end on the RTX 3050 laptop (20.0 vs 14.9 ms/token,
 identical ids) — its value is as the foundation for device-resident
 DeltaNet/expert work. Green clocks matter: idle-clock 3050 numbers are
-lower bounds.
+lower bounds. Recurrent blocks can also reside on CUDA
+(`SPILE_CUDA_DELTA_MB=1024`, all 30 placed on the test checkpoint): correct
+after fixing an f16-subnormal scale decode bug the real Q6_K weights exposed
+(95% of those block scales are subnormal; fixtures with normal scales passed
+while real data halved every projection). It predicts the same tokens but
+still trails warm CPU on the 3050 (4.18 vs ~5.0 tok/s) — per-layer launch
+and copy overhead at idle clocks. The Vulkan Delta got the same two-phase
+submission split (`run_overlapped`); measured overlap there is zero — the
+CPU factor matvec starves the submission path instead of hiding under it.
 
 ## Roadmap
 

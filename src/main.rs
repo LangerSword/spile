@@ -437,6 +437,21 @@ fn load_qwen4(
             eprintln!("DeltaNet on CPU: build with --features gpu");
         }
     }
+    if let Ok(value) = std::env::var("SPILE_CUDA_DELTA_MB") {
+        let bytes = value
+            .parse::<usize>()?
+            .checked_mul(1 << 20)
+            .ok_or("CUDA DeltaNet budget overflow")?;
+        if bytes > 0 {
+            #[cfg(feature = "cuda")]
+            match st.offload_cuda_delta(&model, bytes) {
+                Ok(n) => eprintln!("CUDA DeltaNet: {n} resident layers"),
+                Err(e) => eprintln!("DeltaNet on CPU: {e}"),
+            }
+            #[cfg(not(feature = "cuda"))]
+            eprintln!("DeltaNet on CPU: build with --features cuda");
+        }
+    }
     spile::qwen4::block::take_times();
     let started = std::time::Instant::now();
     let mut pos = 0usize;
