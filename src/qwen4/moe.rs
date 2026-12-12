@@ -295,6 +295,178 @@ pub fn forward_cached(
     out
 }
 
+/// Router logits for a chunk: `logits[t * n_experts + e]`.
+///
+/// One matmul over the chunk reads `gate_inp` once instead of once per token.
+pub fn route_logits(cfg: &Qwen4Config, w: &Moe, xs: &[f32], tokens: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; tokens * cfg.n_experts];
+    w.gate_inp.matmul(xs, tokens, &mut out);
+    out
+}
+
+/// The top-k pick for one router-logit row, renormalised like [`route`].
+pub fn picked(cfg: &Qwen4Config, logits: &[f32]) -> Vec<(usize, f32)> {
+    assert_eq!(
+        logits.len(),
+        cfg.n_experts,
+        "router row has the wrong length"
+    );
+    let mut probs = logits.to_vec();
+    softmax(&mut probs);
+    let mut order: Vec<usize> = (0..cfg.n_experts).collect();
+    order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+    let picked = &order[..cfg.n_experts_used.min(cfg.n_experts)];
+    let total: f32 = picked.iter().map(|&e| probs[e]).sum();
+    picked.iter().map(|&e| (e, probs[e] / total)).collect()
+}
+
+/// The routed experts of one token from the stacked tensors, added into `out`.
+fn routed_uncached(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    x: &[f32],
+    picked: &[(usize, f32)],
+    out: &mut [f32],
+) {
+    let f = cfg.ffn_expert;
+    let hidden = cfg.hidden;
+    let dot = |t: &Qt, r: usize, input: &[f32]| {
+        let stride = t.ty().n_bytes_for(t.cols()).unwrap();
+        dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
+    };
+    let mut activated = vec![0.; picked.len() * f];
+    activated
+        .par_iter_mut()
+        .with_min_len(32)
+        .enumerate()
+        .for_each(|(i, y)| {
+            let row = picked[i / f].0 * f + i % f;
+            *y = silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x);
+        });
+    let mut outputs = vec![0.; picked.len() * hidden];
+    outputs
+        .par_iter_mut()
+        .with_min_len(64)
+        .enumerate()
+        .for_each(|(i, y)| {
+            let slot = i / hidden;
+            *y = dot(
+                &w.down_exps,
+                picked[slot].0 * hidden + i % hidden,
+                &activated[slot * f..(slot + 1) * f],
+            );
+        });
+    for ((_, weight), values) in picked.iter().zip(outputs.chunks_exact(hidden)) {
+        for (o, d) in out.iter_mut().zip(values) {
+            *o += weight * d;
+        }
+    }
+}
+
+/// The routed experts of one token, served from `cache` (the shared expert is
+/// not included; see [`shared_batch`]).
+pub fn routed_cached(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    x: &[f32],
+    picked: &[(usize, f32)],
+    cache: &mut ExpertCache,
+    block: u16,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; cfg.hidden];
+    if !cache.fits(1) {
+        cache.streamed(cfg.n_experts_used.min(cfg.n_experts));
+        routed_uncached(cfg, w, x, picked, &mut out);
+        return out;
+    }
+    let mut src = ExpertSource {
+        cfg,
+        w,
+        layout: ExpertLayout::of(w),
+        cache,
+        block,
+    };
+    src.cache.record(block, picked);
+    let mut gate = vec![0.0f32; cfg.ffn_expert];
+    let mut up = vec![0.0f32; cfg.ffn_expert];
+    let mut down = vec![0.0f32; cfg.hidden];
+    for &(e, weight) in picked {
+        src.ffn(e, x, &mut gate, &mut up, &mut down);
+        for (o, d) in out.iter_mut().zip(down.iter()) {
+            *o += weight * d;
+        }
+    }
+    out
+}
+
+/// The always-on shared expert over a chunk: `tokens` hidden rows, already
+/// scaled by their sigmoid gates.
+pub fn shared_batch(cfg: &Qwen4Config, w: &Moe, xs: &[f32], tokens: usize) -> Vec<f32> {
+    let f = cfg.ffn_shared;
+    let hidden = cfg.hidden;
+    assert_eq!(
+        xs.len(),
+        tokens * hidden,
+        "shared chunk has the wrong length"
+    );
+    let mut gate = vec![0.0f32; tokens * f];
+    let mut up = vec![0.0f32; tokens * f];
+    w.gate_sh.matmul(xs, tokens, &mut gate);
+    w.up_sh.matmul(xs, tokens, &mut up);
+    for (g, u) in gate.iter_mut().zip(up.iter()) {
+        *g = silu(*g) * u;
+    }
+    let mut down = vec![0.0f32; tokens * hidden];
+    w.down_sh.matmul(&gate, tokens, &mut down);
+    for (t, row) in down.chunks_exact_mut(hidden).enumerate() {
+        let x = &xs[t * hidden..(t + 1) * hidden];
+        let gate_val: f32 = w
+            .gate_inp_shexp
+            .iter()
+            .zip(x.iter())
+            .map(|(a, b)| a * b)
+            .sum();
+        let scale = sigmoid(gate_val);
+        for v in row.iter_mut() {
+            *v *= scale;
+        }
+    }
+    down
+}
+
+/// One MoE layer over a chunk of tokens: the router and the shared expert run
+/// as matmuls over the chunk, while each token's routed experts still loop per
+/// token (different tokens pick different experts, so their rows cannot share).
+///
+/// Every projection is the same `dot_row` the per-token path runs, and the
+/// shared branch is added to the routed sum in the same order as
+/// [`forward_cached`], so the rows are bit-identical to a per-token loop.
+pub fn forward_chunk(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    xs: &[f32],
+    tokens: usize,
+    cache: &mut ExpertCache,
+    block: u16,
+) -> Vec<f32> {
+    assert_eq!(
+        xs.len(),
+        tokens * cfg.hidden,
+        "moe chunk has the wrong length"
+    );
+    let logits = route_logits(cfg, w, xs, tokens);
+    let mut out = shared_batch(cfg, w, xs, tokens);
+    for (t, row) in out.chunks_exact_mut(cfg.hidden).enumerate() {
+        let x = &xs[t * cfg.hidden..(t + 1) * cfg.hidden];
+        let picked = picked(cfg, &logits[t * cfg.n_experts..(t + 1) * cfg.n_experts]);
+        let routed = routed_cached(cfg, w, x, &picked, cache, block);
+        for (o, v) in row.iter_mut().zip(routed) {
+            *o += v;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

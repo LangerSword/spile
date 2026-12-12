@@ -281,6 +281,17 @@ fn generate(
     if env_mb("SPILE_CUDA_DELTA_MB").is_some() {
         eprintln!("DeltaNet on CPU: build with --features cuda");
     }
+    #[cfg(feature = "cuda")]
+    if let Some(bytes) = env_mb("SPILE_CUDA_ATTN_MB") {
+        match st.offload_cuda_attention(model, bytes) {
+            Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
+            Err(e) => eprintln!("attention on CPU: {e}"),
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    if env_mb("SPILE_CUDA_ATTN_MB").is_some() {
+        eprintln!("attention on CPU: build with --features cuda");
+    }
     let started = Instant::now();
     let mut pos = 0usize;
     let mut logits: Vec<f32> = Vec::new();

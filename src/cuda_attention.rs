@@ -25,13 +25,21 @@
 //! per step, so paying the upload removes a whole class of divergence from the
 //! CPU reference.
 //!
-//! Out of scope: the sparse indexer / QSA path. This is dense attention over
-//! every visible row. Callers must use `compress_ratios = [1]` with an
-//! `indexer_top_k` at least the context length for `qwen4::attention::forward`
-//! to agree, since the CPU path otherwise drops keys.
+//! Out of scope: nothing. Two paths, chosen per step exactly where the CPU
+//! reference chooses between them:
+//!
+//! - **Dense** when the indexer's budget covers every complete block
+//!   (`visible / ratio <= indexer_top_k / ratio`), which is every step of a
+//!   `compress_ratios = [1]` config with `indexer_top_k >= ctx`: the core reads
+//!   the contiguous rows `0..len`, as it always did.
+//! - **Sparse** otherwise: the pooled block keys live on the device, the scores
+//!   and the top-block selection run on the device, and the core reads the
+//!   selected cache rows through an index list (no gather, no copy). The
+//!   indexer query is only projected on the steps that need it, mirroring
+//!   `qwen4/attention.rs`'s lazy `q_idx`.
 
 use crate::quant::GgmlType;
-use crate::qwen4::{FullAttn, Qwen4Config};
+use crate::qwen4::{FullAttn, LayerKind, Qwen4Config};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -69,6 +77,83 @@ fn kind_of(t: GgmlType) -> Result<i32, String> {
 /// 0 projections, 1 norm+rope, 2 KV append, 3 attention core, 4 o_proj,
 /// 5 transfers (upload + readback).
 pub type Phases = [f64; 6];
+
+/// The resident sparse indexer of one attention block: the two indexer
+/// projections, the pooled block keys, the scoring scratch and the selection
+/// scratch.
+///
+/// Present only when the shape can actually go sparse, i.e. when some step's
+/// complete-block count exceeds `indexer_top_k / ratio`. A dense config builds
+/// none of it and pays nothing.
+struct Indexer {
+    w_q: CudaSlice<u8>,
+    w_k: CudaSlice<u8>,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    /// The raw indexer key of the current token, then the running block sum.
+    key_raw: CudaSlice<f32>,
+    pending: CudaSlice<f32>,
+    /// One pooled key per complete block: `blocks * hd` floats.
+    pooled: CudaSlice<f32>,
+    /// Block-start rotary table (the pooled key turns at `len - ratio`).
+    bcos: CudaSlice<f32>,
+    bsin: CudaSlice<f32>,
+    /// The current indexer query, raw then normed and rotated.
+    q_raw: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    /// Per-block scores, the selection bitmap, the ascending token list.
+    scores: CudaSlice<f32>,
+    mark: CudaSlice<i32>,
+    tokens: CudaSlice<i32>,
+    add: CudaFunction,
+    pool: CudaFunction,
+    score: CudaFunction,
+    select: CudaFunction,
+    core_sel: CudaFunction,
+    q_row_bytes: i64,
+    q_kind: i32,
+    k_row_bytes: i64,
+    k_kind: i32,
+    heads: usize,
+    hd: usize,
+    /// `min(rope_dim/2, hd/2)`: how many indexer values the rotary turns.
+    rope_half: usize,
+    /// `indexer_top_k / ratio` complete blocks may be kept.
+    budget: usize,
+}
+
+/// The compress ratio a resident plan must serve, and whether its indexer can
+/// ever bite, from the config alone.
+///
+/// One plan serves one full-attention layer but `new` is not told which, so
+/// every attention layer must agree on the ratio (a mixed model falls back to
+/// CPU placement rather than running one layer with another's pooling).
+/// `None` when the layers disagree or an indexer dimension is unusable.
+fn index_ratio(c: &Qwen4Config) -> Option<usize> {
+    if c.n_layers == 0 || c.indexer_key_dim == 0 || c.indexer_heads == 0 {
+        return None;
+    }
+    let mut ratio = None;
+    for i in 0..c.n_layers.saturating_sub(c.n_nextn) {
+        if c.layer_kind(i) != LayerKind::Attention {
+            continue;
+        }
+        let r = c.compress_ratios.get(i).copied().unwrap_or(0) as usize;
+        match ratio {
+            None => ratio = Some(r),
+            Some(p) if p == r => {}
+            Some(_) => return None,
+        }
+    }
+    ratio
+}
+
+/// Does a plan with this ratio ever leave the dense path? The CPU keeps every
+/// token while `visible / ratio <= indexer_top_k / ratio`, so the indexer only
+/// matters when the *context* can exceed that budget.
+fn needs_index(c: &Qwen4Config, ratio: usize, ctx: usize) -> bool {
+    ratio != 0 && ctx / ratio > c.indexer_top_k / ratio
+}
 
 /// One full-attention layer resident on the device.
 pub struct CudaAttn {
@@ -109,7 +194,11 @@ pub struct CudaAttn {
     kv_row: usize,
     ctx: usize,
     len: usize,
+    /// Pairs of values the rotary actually turns: `min(rope_dim, head_dim)/2`.
     rope_half: usize,
+    /// Length of the rotary table the reference builds: `rope_dim / 2`. The
+    /// frequency denominator is this, never the (possibly smaller) pair count.
+    rope_table: usize,
     eps: f32,
     theta: f32,
     q_rows: usize,
@@ -125,6 +214,10 @@ pub struct CudaAttn {
     v_kind: i32,
     o_kind: i32,
     block_dim: u32,
+    /// The compress ratio this plan pools with (0 = no indexer at all).
+    ratio: usize,
+    /// `None` when the shape stays dense for every step: no indexer memory.
+    idx: Option<Indexer>,
     /// Accumulated per-phase milliseconds; see [`Phases`].
     phases: Phases,
     /// When set, `step` synchronizes at every phase boundary so the phase
@@ -181,12 +274,26 @@ impl CudaAttn {
         {
             return None;
         }
-        // Dense only. A sparse indexer config makes `attention::forward` drop
-        // keys that the device would still attend to, so the two paths would
-        // disagree without either one erroring: reject it here instead.
-        let dense_ratio = c.compress_ratios.iter().all(|&r| r <= 1);
-        if !dense_ratio || (c.compress_ratios.contains(&1) && c.indexer_top_k < ctx) {
-            return None;
+        // Sparse indexer / QSA: a config that pools blocks or keeps fewer than
+        // `ctx` tokens is supported as long as the indexer is representable and
+        // every attention layer agrees on the ratio, because the device now
+        // reproduces `select_tokens` instead of attending densely.
+        let ratio = index_ratio(c)?;
+        let sparse = needs_index(c, ratio, ctx);
+        if sparse {
+            let idx_hd = c.indexer_key_dim;
+            if idx_hd > 4096
+                || c.indexer_heads == 0
+                || w.idx_q.rows() != c.indexer_heads * idx_hd
+                || w.idx_k.rows() != idx_hd
+                || w.idx_q.cols() != c.hidden
+                || w.idx_k.cols() != c.hidden
+                || w.idx_q_norm.len() != idx_hd
+                || w.idx_k_norm.len() != idx_hd
+                || ratio == 0
+            {
+                return None;
+            }
         }
         if w.q.cols() != c.hidden
             || w.k.cols() != c.hidden
@@ -201,13 +308,35 @@ impl CudaAttn {
         {
             return None;
         }
-        let weights = w.q.data().len().next_multiple_of(4)
+        let mut weights = w.q.data().len().next_multiple_of(4)
             + w.k.data().len().next_multiple_of(4)
             + w.v.data().len().next_multiple_of(4)
             + w.o.data().len().next_multiple_of(4);
         // x + qraw + q + krow + vrow + kc + vc + attn + y + norms + rope
-        let floats =
-            c.hidden + 2 * q_row + 2 * kv_row + kv_row + 2 * ctx * kv_row + 2 * q_row + 2 * hd + hd;
+        let table = (c.rope_dim / 2).max(1);
+        let mut floats = c.hidden
+            + 2 * q_row
+            + 2 * kv_row
+            + kv_row
+            + 2 * ctx * kv_row
+            + 2 * q_row
+            + 2 * hd
+            + 2 * table;
+        if sparse {
+            let idx_hd = c.indexer_key_dim;
+            let blocks = ctx / ratio;
+            weights +=
+                w.idx_q.data().len().next_multiple_of(4) + w.idx_k.data().len().next_multiple_of(4);
+            // key_raw + pending + pooled + bcos + bsin + q_raw + q + scores
+            floats += idx_hd
+                + idx_hd
+                + blocks * idx_hd
+                + 2 * table
+                + 2 * c.indexer_heads * idx_hd
+                + blocks;
+            // mark (blocks i32) + tokens (ctx + 1 i32)
+            floats += blocks + ctx + 1;
+        }
         (4 * floats).checked_add(weights)
     }
 
@@ -222,6 +351,7 @@ impl CudaAttn {
         let q_rows = w.q.rows();
         let block_dim = hd.next_power_of_two().clamp(32, BLOCK as usize) as u32;
         let rope_half = (cfg.rope_dim / 2).min(hd / 2);
+        let rope_table = (cfg.rope_dim / 2).max(1);
         let (q_kind, k_kind, v_kind, o_kind) = (
             kind_of(w.q.ty())?,
             kind_of(w.k.ty())?,
@@ -245,6 +375,8 @@ impl CudaAttn {
         let prep = func("spile_attn_prep")?;
         let append = func("spile_attn_append")?;
         let core = func("spile_attn_core")?;
+        let ratio = index_ratio(cfg).ok_or("unsupported indexer shape")?;
+        let sparse = needs_index(cfg, ratio, ctx);
 
         let upload = |bytes: &[u8]| {
             stream
@@ -277,8 +409,54 @@ impl CudaAttn {
         let y = zeros(cfg.hidden)?;
         let q_norm = floats(&w.q_norm)?;
         let k_norm = floats(&w.k_norm)?;
-        let cos = floats(&vec![0.; rope_half.max(1)])?;
-        let sin = floats(&vec![0.; rope_half.max(1)])?;
+        let cos = floats(&vec![0.; rope_table])?;
+        let sin = floats(&vec![0.; rope_table])?;
+
+        // The sparse indexer, only when some step can overflow its budget.
+        let idx = if sparse {
+            let ihd = cfg.indexer_key_dim;
+            let heads = cfg.indexer_heads;
+            let blocks = ctx / ratio;
+            let rh = (cfg.rope_dim / 2).min(ihd / 2);
+            let (iq, ik) = (&w.idx_q, &w.idx_k);
+            let izeros = |n: usize| {
+                stream
+                    .clone()
+                    .alloc_zeros::<i32>(n)
+                    .map_err(|e| format!("CUDA buffer: {e}"))
+            };
+            Some(Indexer {
+                w_q: upload(iq.data())?,
+                w_k: upload(ik.data())?,
+                q_norm: floats(&w.idx_q_norm)?,
+                k_norm: floats(&w.idx_k_norm)?,
+                key_raw: zeros(ihd)?,
+                pending: zeros(ihd)?,
+                pooled: zeros(blocks * ihd)?,
+                bcos: zeros(rope_table)?,
+                bsin: zeros(rope_table)?,
+                q_raw: zeros(heads * ihd)?,
+                q: zeros(heads * ihd)?,
+                scores: zeros(blocks)?,
+                mark: izeros(blocks)?,
+                tokens: izeros(ctx + 1)?,
+                add: func("spile_attn_idx_add")?,
+                pool: func("spile_attn_idx_pool")?,
+                score: func("spile_attn_idx_score")?,
+                select: func("spile_attn_idx_select")?,
+                core_sel: func("spile_attn_core_sel")?,
+                q_row_bytes: (iq.data().len() / iq.rows()) as i64,
+                q_kind: kind_of(iq.ty())?,
+                k_row_bytes: (ik.data().len() / ik.rows()) as i64,
+                k_kind: kind_of(ik.ty())?,
+                heads,
+                hd: ihd,
+                rope_half: rh,
+                budget: cfg.indexer_top_k / ratio,
+            })
+        } else {
+            None
+        };
 
         if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let name = dev.name().unwrap_or_else(|_| "unknown CUDA device".into());
@@ -326,6 +504,7 @@ impl CudaAttn {
             ctx,
             len: 0,
             rope_half,
+            rope_table,
             eps: cfg.eps,
             theta: cfg.theta,
             q_rows,
@@ -341,6 +520,8 @@ impl CudaAttn {
             v_kind,
             o_kind,
             block_dim,
+            ratio,
+            idx,
             phases: [0.; 6],
             sync_phases: false,
             failed: false,
@@ -373,6 +554,12 @@ impl CudaAttn {
     /// overwritten before they are read, exactly as the CPU cache's are.
     pub fn reset(&mut self) {
         self.len = 0;
+        // The pooled rows past the rewound length are overwritten before they
+        // are read, but the running block sum is not: clear it so the first
+        // block of the new sequence is the mean of its own keys only.
+        if let Some(ix) = &mut self.idx {
+            let _ = self.stream.memset_zeros(&mut ix.pending);
+        }
     }
 
     /// One token through the block. `None` on a CUDA error, a non-finite row,
@@ -471,16 +658,18 @@ impl CudaAttn {
         now = std::time::Instant::now();
 
         // 1. Host-owned rotary table for this position, then the device-side
-        //    per-head norm and rotation of q and k.
+        //    per-head norm and rotation of q and k. The table is `rope_dim / 2`
+        //    entries; `rope_half` of them turn (`min(rope_dim, head_dim) / 2`).
+        let table = self.rope_table;
         let half = self.rope_half;
-        let (mut cos, mut sin) = (Vec::with_capacity(half), Vec::with_capacity(half));
-        for i in 0..half {
-            let freq = self.theta.powf(-(i as f32) / half as f32);
+        let (mut cos, mut sin) = (Vec::with_capacity(table), Vec::with_capacity(table));
+        for i in 0..table {
+            let freq = self.theta.powf(-(i as f32) / table as f32);
             let angle = pos as f32 * freq;
             cos.push(angle.cos());
             sin.push(angle.sin());
         }
-        if half > 0 {
+        if table > 0 {
             stream
                 .memcpy_htod(&cos, &mut self.cos)
                 .map_err(|e| format!("CUDA upload: {e}"))?;
@@ -561,6 +750,151 @@ impl CudaAttn {
                 .arg(&kv_row);
             unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         }
+        // 2b. Sparse indexer. Pool the block key when this token completes a block,
+        //     and project the indexer query only when the visible blocks exceed
+        //     the budget - the CPU reference's lazy `q_idx`.
+        let mut sparse = false;
+        let mut n_sel = len;
+        if let Some(ix) = self.idx.as_mut() {
+            let matvec = self.matvec.clone();
+            let prep = self.prep.clone();
+            let cols = self.hidden as i32;
+            let ihd = ix.hd as i32;
+            {
+                let rows = ix.hd as i32;
+                let mut l = stream.launch_builder(&matvec);
+                l.arg(&ix.w_k)
+                    .arg(&self.x)
+                    .arg(&mut ix.key_raw)
+                    .arg(&cols)
+                    .arg(&ix.k_row_bytes)
+                    .arg(&ix.k_kind)
+                    .arg(&rows);
+                unsafe { l.launch(cfg_for(rows)) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            }
+            {
+                let cfg = LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut l = stream.launch_builder(&ix.add);
+                l.arg(&mut ix.pending).arg(&ix.key_raw).arg(&ihd);
+                unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            }
+            if len.is_multiple_of(self.ratio) {
+                // The pooled key turns at the block-start position, not at this
+                // token's: a second, tiny host-built table.
+                let half = ix.rope_half;
+                if half > 0 {
+                    let start = (len - self.ratio) as f32;
+                    let (mut bc, mut bs) = (Vec::with_capacity(table), Vec::with_capacity(table));
+                    for i in 0..table {
+                        let freq = self.theta.powf(-(i as f32) / table as f32);
+                        let angle = start * freq;
+                        bc.push(angle.cos());
+                        bs.push(angle.sin());
+                    }
+                    stream
+                        .memcpy_htod(&bc, &mut ix.bcos)
+                        .map_err(|e| format!("CUDA upload: {e}"))?;
+                    stream
+                        .memcpy_htod(&bs, &mut ix.bsin)
+                        .map_err(|e| format!("CUDA upload: {e}"))?;
+                }
+                let cfg = LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let block = (len / self.ratio - 1) as i64;
+                let rh = half as i32;
+                let ratio = self.ratio as f32;
+                let eps = self.eps;
+                let mut l = stream.launch_builder(&ix.pool);
+                l.arg(&mut ix.pending)
+                    .arg(&ix.k_norm)
+                    .arg(&ix.bcos)
+                    .arg(&ix.bsin)
+                    .arg(&mut ix.pooled)
+                    .arg(&block)
+                    .arg(&ihd)
+                    .arg(&rh)
+                    .arg(&ratio)
+                    .arg(&eps);
+                unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            }
+            let blocks = len / self.ratio;
+            sparse = blocks > ix.budget;
+            if sparse {
+                let rows = (ix.heads * ix.hd) as i32;
+                let mut l = stream.launch_builder(&matvec);
+                l.arg(&ix.w_q)
+                    .arg(&self.x)
+                    .arg(&mut ix.q_raw)
+                    .arg(&cols)
+                    .arg(&ix.q_row_bytes)
+                    .arg(&ix.q_kind)
+                    .arg(&rows);
+                unsafe { l.launch(cfg_for(rows)) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                let qcfg = LaunchConfig {
+                    grid_dim: (ix.heads as u32, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let rh = ix.rope_half as i32;
+                let eps = self.eps;
+                let mut l = stream.launch_builder(&prep);
+                l.arg(&ix.q_raw)
+                    .arg(&ihd)
+                    .arg(&ix.q_norm)
+                    .arg(&self.cos)
+                    .arg(&self.sin)
+                    .arg(&mut ix.q)
+                    .arg(&ihd)
+                    .arg(&ihd)
+                    .arg(&rh)
+                    .arg(&eps);
+                unsafe { l.launch(qcfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+
+                // The selection always keeps exactly `budget` blocks plus the
+                // incomplete tail, so the visible count is known here; only the
+                // identity of the blocks is decided on the device.
+                n_sel = ix.budget * self.ratio + len % self.ratio;
+                let nb = blocks as i32;
+                let scfg = LaunchConfig {
+                    grid_dim: (blocks.div_ceil(256) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let heads = ix.heads as i32;
+                let mut l = stream.launch_builder(&ix.score);
+                l.arg(&ix.q)
+                    .arg(&ix.pooled)
+                    .arg(&mut ix.scores)
+                    .arg(&nb)
+                    .arg(&ihd)
+                    .arg(&heads);
+                unsafe { l.launch(scfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                let sel_cfg = LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let budget = ix.budget as i32;
+                let ratio = self.ratio as i32;
+                let visible = len as i32;
+                let mut l = stream.launch_builder(&ix.select);
+                l.arg(&mut ix.scores)
+                    .arg(&mut ix.mark)
+                    .arg(&mut ix.tokens)
+                    .arg(&nb)
+                    .arg(&budget)
+                    .arg(&ratio)
+                    .arg(&visible);
+                unsafe { l.launch(sel_cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            }
+        }
         if self.sync_phases {
             stream
                 .synchronize()
@@ -569,8 +903,11 @@ impl CudaAttn {
         self.phases[2] += now.elapsed().as_secs_f64() * 1e3;
         now = std::time::Instant::now();
 
-        // 3. GQA softmax over the visible rows, value sum, sigmoid gate.
+        // 3. GQA softmax over the visible rows, value sum, sigmoid gate. Sparse
+        //    steps read the rows named by the device-built token list; dense
+        //    steps read the contiguous prefix, as before.
         {
+            let n = if sparse { n_sel } else { len };
             let cfg = LaunchConfig {
                 grid_dim: (self.n_heads as u32, 1, 1),
                 block_dim: (self.block_dim, 1, 1),
@@ -589,23 +926,45 @@ impl CudaAttn {
                 self.head_dim as i32,
             );
             let kv_row = self.kv_row as i32;
-            let n = len as i32;
+            let n = n as i32;
             let scale = 1.0 / (self.head_dim as f32).sqrt();
-            let mut l = stream.launch_builder(&self.core);
-            l.arg(&self.q)
-                .arg(&self.kc)
-                .arg(&self.vc)
-                .arg(&self.qraw)
-                .arg(&gate_off)
-                .arg(&gate_stride)
-                .arg(&mut self.attn)
-                .arg(&nh)
-                .arg(&nk)
-                .arg(&hd)
-                .arg(&kv_row)
-                .arg(&n)
-                .arg(&scale);
-            unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            match &self.idx {
+                Some(ix) if sparse => {
+                    let mut l = stream.launch_builder(&ix.core_sel);
+                    l.arg(&self.q)
+                        .arg(&self.kc)
+                        .arg(&self.vc)
+                        .arg(&self.qraw)
+                        .arg(&gate_off)
+                        .arg(&gate_stride)
+                        .arg(&mut self.attn)
+                        .arg(&nh)
+                        .arg(&nk)
+                        .arg(&hd)
+                        .arg(&kv_row)
+                        .arg(&n)
+                        .arg(&scale)
+                        .arg(&ix.tokens);
+                    unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                }
+                _ => {
+                    let mut l = stream.launch_builder(&self.core);
+                    l.arg(&self.q)
+                        .arg(&self.kc)
+                        .arg(&self.vc)
+                        .arg(&self.qraw)
+                        .arg(&gate_off)
+                        .arg(&gate_stride)
+                        .arg(&mut self.attn)
+                        .arg(&nh)
+                        .arg(&nk)
+                        .arg(&hd)
+                        .arg(&kv_row)
+                        .arg(&n)
+                        .arg(&scale);
+                    unsafe { l.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                }
+            }
         }
         if self.sync_phases {
             stream
@@ -926,18 +1285,340 @@ mod tests {
         assert!(worst < 1e-4, "divergence {worst:.3e}");
     }
 
-    /// A sparse indexer config would make the CPU path drop keys the device
-    /// attends to, so the shape gate must refuse it rather than mis-agree.
+    /// The shape gate now admits the sparse indexer and still refuses what the
+    /// kernels cannot run: shapes outside the bounds, a mixed-ratio model (one
+    /// resident plan serves one pooling ratio), and indexer weights that do not
+    /// match the config.
     #[test]
-    fn sparse_indexer_config_is_rejected() {
+    fn sparse_indexer_shapes_are_supported() {
         let mut c = cfg_at(128, 4, 2, 32, 8, 64);
         let w = weights(&c, true, 13);
-        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_some());
+        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_some(), "dense");
+        for (ratio, top_k) in [(8u32, 16usize), (4, 8), (2, 4), (1, 16)] {
+            c.compress_ratios = vec![ratio];
+            c.indexer_top_k = top_k;
+            assert!(
+                CudaAttn::bytes(&c, &w, c.ctx).is_some(),
+                "ratio {ratio} top_k {top_k} must be placeable"
+            );
+        }
+        // A budget that still covers every block stays the dense fast path.
         c.compress_ratios = vec![8];
-        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_none(), "ratio 8");
-        c.compress_ratios = vec![1];
-        c.indexer_top_k = c.ctx - 1;
-        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_none(), "top_k < ctx");
+        c.indexer_top_k = c.ctx;
+        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_some(), "dense ratio 8");
+
+        // Mixed ratios: one plan cannot serve two pooling ratios.
+        c.indexer_top_k = 8;
+        c.n_layers = 2;
+        c.recurrent = vec![false, false];
+        c.compress_ratios = vec![4, 8];
+        assert!(CudaAttn::bytes(&c, &w, c.ctx).is_none(), "mixed ratios");
+        c.n_layers = 1;
+        c.recurrent = vec![false];
+        c.compress_ratios = vec![8];
+
+        // Indexer weights that disagree with the config.
+        let mut bad = weights(&c, true, 13);
+        bad.idx_q = qt(4, c.hidden, fill(4 * c.hidden, 5));
+        assert!(CudaAttn::bytes(&c, &bad, c.ctx).is_none(), "idx_q rows");
+
+        // The dense-path bounds still apply.
+        c.compress_ratios = vec![8];
+        assert!(
+            CudaAttn::bytes(&c, &w, 48).is_none(),
+            "non-power-of-two ctx"
+        );
+        assert!(CudaAttn::bytes(&c, &w, 2 * MAX_CTX).is_none(), "ctx bound");
+    }
+
+    /// Host mirror of the device indexer internals: pooled keys, scores, and the
+    /// selected token list must agree before the attention outputs can.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn sparse_indexer_internals_match_host() {
+        fn sdot(a: &[f32], b: &[f32]) -> f32 {
+            a.iter().zip(b).map(|(x, y)| x * y).sum()
+        }
+        fn norm(x: &mut [f32], w: &[f32], eps: f32) {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            for (v, wi) in x.iter_mut().zip(w) {
+                *v = *v * inv * (1.0 + wi);
+            }
+        }
+        fn rot(x: &mut [f32], hd: usize, cos: &[f32], sin: &[f32]) {
+            let half = cos.len().min(hd / 2);
+            for head in x.chunks_exact_mut(hd) {
+                let (lo, hi) = head.split_at_mut(half);
+                for ((c, s), (x0, x1)) in cos.iter().zip(sin).zip(lo.iter_mut().zip(hi)) {
+                    let (a, b) = (*x0, *x1);
+                    *x0 = a * c - b * s;
+                    *x1 = b * c + a * s;
+                }
+            }
+        }
+        fn tables(rot_n: usize, theta: f32, pos: usize) -> (Vec<f32>, Vec<f32>) {
+            let half = rot_n / 2;
+            (0..half)
+                .map(|i| {
+                    let f = theta.powf(-(i as f32) / half as f32);
+                    (pos as f32 * f).cos()
+                })
+                .zip((0..half).map(|i| {
+                    let f = theta.powf(-(i as f32) / half as f32);
+                    (pos as f32 * f).sin()
+                }))
+                .unzip()
+        }
+
+        let ratio = 4usize;
+        let top_k = 8usize;
+        let mut c = cfg_at(128, 4, 2, 32, 8, 64);
+        c.compress_ratios = vec![ratio as u32];
+        c.indexer_top_k = top_k;
+        let w = weights(&c, true, 45);
+        let ihd = c.indexer_key_dim;
+        let mut gpu = CudaAttn::new(&c, &w, c.ctx, 64 << 20).expect("CudaAttn::new");
+
+        let mut pending = vec![0.0f32; ihd];
+        let mut pooled: Vec<f32> = Vec::new();
+        let steps = 12;
+        for pos in 0..steps {
+            let x = input(pos, c.hidden);
+            gpu.step(&x, pos).expect("step");
+            let mut key = vec![0.0f32; ihd];
+            w.idx_k.matvec(&x, &mut key);
+            for (p, k) in pending.iter_mut().zip(&key) {
+                *p += k;
+            }
+            let len = pos + 1;
+            if len % ratio == 0 {
+                for v in &mut pending {
+                    *v /= ratio as f32;
+                }
+                norm(&mut pending, &w.idx_k_norm, c.eps);
+                let (bc, bs) = tables(c.rope_dim, c.theta, len - ratio);
+                rot(&mut pending, ihd, &bc, &bs);
+                pooled.extend_from_slice(&pending);
+                pending.fill(0.0);
+            }
+            let blocks = len / ratio;
+            let budget = top_k / ratio;
+            if blocks <= budget {
+                continue;
+            }
+            let mut q_idx = vec![0.0f32; c.indexer_heads * ihd];
+            w.idx_q.matvec(&x, &mut q_idx);
+            for h in q_idx.chunks_exact_mut(ihd) {
+                norm(h, &w.idx_q_norm, c.eps);
+            }
+            let (qc, qs) = tables(c.rope_dim, c.theta, pos);
+            rot(&mut q_idx, ihd, &qc, &qs);
+
+            let mut scores = vec![0.0f32; blocks];
+            for (b, s) in scores.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for qh in q_idx.chunks_exact(ihd) {
+                    acc += sdot(qh, &pooled[b * ihd..(b + 1) * ihd]).max(0.0);
+                }
+                *s = acc / (ihd as f32).sqrt();
+            }
+            let mut order: Vec<usize> = (0..blocks).collect();
+            let (kept, _, _) = order.select_nth_unstable_by(budget, |&a, &b| {
+                scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+            });
+            let mut want: Vec<usize> = kept
+                .iter()
+                .flat_map(|&b| b * ratio..(b + 1) * ratio)
+                .collect();
+            want.extend(blocks * ratio..len);
+
+            // The device's own view of the same step.
+            let ix = gpu.idx.as_ref().expect("indexer");
+            let mut dtok = vec![0i32; want.len()];
+            let mut dsc = vec![0.0f32; blocks];
+            let mut dpool = vec![0.0f32; blocks * ihd];
+            let stream = gpu.stream.clone();
+            stream
+                .memcpy_dtoh(&ix.tokens.slice(..want.len()), &mut dtok)
+                .expect("tokens");
+            {
+                let src = ix.scores.slice(..blocks);
+                stream.memcpy_dtoh(&src, &mut dsc).expect("scores");
+            }
+            let src = ix.pooled.slice(..blocks * ihd);
+            stream.memcpy_dtoh(&src, &mut dpool).expect("pooled");
+            let mut dq = vec![0.0f32; c.indexer_heads * ihd];
+            let src = ix.q.slice(..c.indexer_heads * ihd);
+            stream.memcpy_dtoh(&src, &mut dq).expect("q");
+
+            let d: Vec<usize> = dtok.iter().map(|&t| t as usize).collect();
+            println!("pos {pos} len {len} blocks {blocks} budget {budget}");
+            println!("  host tokens {want:?}\n  dev  tokens {d:?}");
+            println!(
+                "  host pooled {:?}\n  dev  pooled {:?}",
+                &pooled[..blocks * ihd],
+                &dpool[..blocks * ihd]
+            );
+            println!("  host scores {scores:?}\n  dev  scores {dsc:?}");
+            println!(
+                "  host q[0..4] {:?}\n  dev  q[0..4] {:?}",
+                &q_idx[..4],
+                &dq[..4]
+            );
+            assert_eq!(d, want, "pos {pos}: selected token list");
+        }
+    }
+
+    /// Sparse indexer against the CPU reference: pooled block keys, the top-block
+    /// budget and the incomplete tail. `ratio` 4 and 8, budgets that bite after
+    /// one block and after several, and runs long enough to cross many blocks
+    /// and end inside a partial one.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_sparse_matches_cpu() {
+        for (ratio, top_k, ctx, steps) in [
+            (4u32, 8usize, 64usize, 50usize),
+            (4, 4, 64, 40),
+            (8, 16, 64, 50),
+            (8, 4, 32, 30),
+        ] {
+            let mut c = cfg_at(128, 4, 2, 32, 8, ctx);
+            c.compress_ratios = vec![ratio];
+            c.indexer_top_k = top_k;
+            let w = weights(&c, true, 41 + ratio);
+            assert!(
+                CudaAttn::bytes(&c, &w, ctx).is_some(),
+                "ratio {ratio} top_k {top_k} must be placeable"
+            );
+            let mut gpu = CudaAttn::new(&c, &w, ctx, 64 << 20).expect("CudaAttn::new");
+            let mut cpu = AttnCache::new(&c, ctx);
+            let mut worst = 0.0f64;
+            let mut worst_abs = 0.0f64;
+            let mut sparse_from = None;
+            for pos in 0..steps {
+                let x = input(pos, c.hidden);
+                let want = attention::forward(&c, &w, &x, pos, &mut cpu);
+                let got = gpu.step(&x, pos).expect("step");
+                assert_eq!(got.len(), c.hidden);
+                if sparse_from.is_none() && (pos + 1) / ratio as usize > top_k / ratio as usize {
+                    sparse_from = Some(pos + 1);
+                }
+                for (a, b) in got.iter().zip(&want) {
+                    worst_abs = worst_abs.max((a - b).abs() as f64);
+                    worst = worst.max(((a - b).abs() / (1.0 + b.abs())) as f64);
+                }
+            }
+            println!(
+                "sparse ratio {ratio} top_k {top_k} ctx {ctx}: {steps} tokens, sparse from len {sparse_from:?}, max abs {worst_abs:.3e}, max rel/large {worst:.3e}"
+            );
+            assert!(
+                sparse_from.is_some(),
+                "ratio {ratio} top_k {top_k} never left the dense path"
+            );
+            assert!(worst < 1e-3, "ratio {ratio} divergence {worst:.3e}");
+            assert!(
+                worst_abs < 1e-3,
+                "ratio {ratio} absolute divergence {worst_abs:.3e}"
+            );
+        }
+    }
+
+    /// A reset must rewind the indexer too: the running block sum and the pooled
+    /// rows. Replaying the first tokens after a reset must reproduce the first
+    /// pass exactly, and still match the CPU.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_sparse_reset_replays() {
+        let ratio = 4u32;
+        let mut c = cfg_at(128, 4, 2, 32, 8, 64);
+        c.compress_ratios = vec![ratio];
+        c.indexer_top_k = 8;
+        let w = weights(&c, true, 47);
+        let mut gpu = CudaAttn::new(&c, &w, c.ctx, 64 << 20).expect("CudaAttn::new");
+        let mut cpu = AttnCache::new(&c, c.ctx);
+        let mut first = Vec::new();
+        for pos in 0..12 {
+            let x = input(pos, c.hidden);
+            let want = attention::forward(&c, &w, &x, pos, &mut cpu);
+            let got = gpu.step(&x, pos).expect("step");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "pos {pos} diverged by {:.3e}",
+                    (a - b).abs()
+                );
+            }
+            first.push(got);
+        }
+        gpu.reset();
+        assert!(gpu.is_empty());
+        for (pos, want) in first.iter().enumerate() {
+            let got = gpu
+                .step(&input(pos, c.hidden), pos)
+                .expect("step after reset");
+            assert_eq!(&got, want, "reset must reproduce position {pos}");
+        }
+    }
+
+    /// Sparse step latency against the dense path and the CPU reference, at a
+    /// realistic width. Both device runs are the same shape and weights; only
+    /// the indexer config differs, so the delta is the indexer's cost plus the
+    /// cores' different visible-row counts.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn cuda_attention_sparse_vs_dense_latency() {
+        let ctx = 2048;
+        let base = cfg_at(2048, 8, 4, 128, 32, ctx);
+        let w = weights(&base, true, 21);
+        let mut dense = base.clone();
+        dense.compress_ratios = vec![1];
+        dense.indexer_top_k = ctx;
+        let mut sparse = base.clone();
+        sparse.compress_ratios = vec![8];
+        sparse.indexer_top_k = 512;
+        assert!(CudaAttn::bytes(&dense, &w, ctx).is_some());
+        assert!(CudaAttn::bytes(&sparse, &w, ctx).is_some());
+
+        let run = |c: &Qwen4Config| -> (f64, [f64; 6]) {
+            let mut gpu = CudaAttn::new(c, &w, ctx, 512 << 20).expect("CudaAttn::new");
+            gpu.set_sync_phases(true);
+            let mut ms = Vec::new();
+            for pos in 0..ctx {
+                let x = input(pos, c.hidden);
+                let t = std::time::Instant::now();
+                assert!(gpu.step(&x, pos).is_some());
+                if pos + 20 >= ctx {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let p = gpu.phases();
+            let per = std::array::from_fn(|i| p[i] / ctx as f64);
+            (medians(ms), per)
+        };
+        let (d_ms, d_ph) = run(&dense);
+        let (s_ms, s_ph) = run(&sparse);
+
+        let mut cpu = AttnCache::new(&sparse, ctx);
+        let mut cpu_ms = Vec::new();
+        for pos in 0..ctx {
+            let x = input(pos, sparse.hidden);
+            let t = std::time::Instant::now();
+            assert!(attention::forward(&sparse, &w, &x, pos, &mut cpu)
+                .iter()
+                .all(|v| v.is_finite()));
+            if pos + 10 >= ctx {
+                cpu_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let c_ms = medians(cpu_ms);
+        println!(
+            "ctx {ctx} hidden {}: dense {d_ms:.3} ms/token, sparse(ratio 8, top_k 512) {s_ms:.3} ms/token, CPU sparse {c_ms:.3} ms/token",
+            base.hidden
+        );
+        println!("dense phases (ms/token): {d_ph:?}\nsparse phases (ms/token): {s_ph:?}");
+        assert!(d_ms.is_finite() && s_ms.is_finite());
+        assert!(s_ms < c_ms, "sparse device must beat the CPU reference");
     }
 
     /// Median latency of one token step at a realistic shape, plus the phase

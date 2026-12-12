@@ -1,8 +1,14 @@
-// Resident single-expert SwiGLU: one fused gate+up launch, silu*mul left on the
-// device, one down launch, and only the activation in / output row out cross
-// the bus. Arithmetic and block layout mirror the proven
-// `examples/cuda_expert_probe.rs` kernels; the lookup tables are emitted from
-// `spile::iq_tables` at compile time by `cuda_expert::source()`.
+// Resident batched SwiGLU on CUDA. One launch decodes gate+up for every picked
+// expert of a layer (grid.y selects the expert), `silu(g)*u` stays on the
+// device, a second launch does the down projection for every expert, and a
+// third weights and sums the per-expert rows into one hidden vector. Only the
+// activation in and one hidden row out cross the bus, once per call.
+//
+// Weights live in ONE packed slab; per-expert byte offsets arrive as a device
+// array, so a batch of experts needs no per-expert context, module or stream.
+// Arithmetic and block layout mirror the proven `examples/cuda_expert_probe.rs`
+// kernels; the lookup tables are emitted from `spile::iq_tables` at compile
+// time by `cuda_expert::source()`.
 //
 // KIND: 0 = IQ3_XXS (98 B / 256 values), 1 = IQ4_XS (136 B / 256 values).
 // Every width is a whole number of 256-value super-blocks, and one row is
@@ -88,66 +94,96 @@ __device__ __forceinline__ float iq4_group(
     return a0 + a1;
 }
 
-// Gate and up dotted in the same pass, reduced over 16 lanes, and
-// silu(gate) * up written straight to the activation buffer. Four rows per
-// 64-thread block: 16 lanes per row, each lane one sub-group at a time.
-// `rows` must be a multiple of 4 (callers enforce 256-value blocks).
-extern "C" __global__ void __launch_bounds__(64) expert_gu(
-    const unsigned char * __restrict__ gw,
-    const unsigned char * __restrict__ uw,
+// Gate and up for every picked expert in one launch. `blockIdx.y` is the
+// expert, `blockIdx.x * 4` its first row; all experts of a layer share the
+// activation `x`, so it is uploaded once per call. `act` is expert-major:
+// act[e * rows + row]. `rows` must be a multiple of 4 (callers enforce
+// 256-value blocks).
+extern "C" __global__ void __launch_bounds__(64) expert_gu_batch(
+    const unsigned char * __restrict__ w,
     const float * __restrict__ x,
     float * __restrict__ act,
-    int rows, int groups, int g_kind, int u_kind)
+    const long long * __restrict__ meta,
+    int rows, int groups)
 {
+    const int e = (int)blockIdx.y;
     const int lane = (int)threadIdx.x & 15;
     const int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 4);
     const int blocks = groups >> 3;
     const long long rbase = (long long)row * blocks;
+
+    // Per expert: gate offset, up offset, down offset, packed kinds.
+    const long long * m = meta + (long long)e * 4;
+    const unsigned char * gw = w + m[0];
+    const unsigned char * uw = w + m[1];
+    const int kg = (int)(m[3] & 0xFF);
+    const int ku = (int)((m[3] >> 16) & 0xFF);
 
     float wg = 0.f, wu = 0.f;
     for (int g = lane; g < groups; g += 16) {
         const long long bi = rbase + (g >> 3);
         const int grp = g & 7;
         const int base = g * 32;
-        wg += (g_kind == 0) ? iq3_group(gw, bi, grp, x, base)
-                            : iq4_group(gw, bi, grp, x, base);
-        wu += (u_kind == 0) ? iq3_group(uw, bi, grp, x, base)
-                            : iq4_group(uw, bi, grp, x, base);
+        wg += (kg == 0) ? iq3_group(gw, bi, grp, x, base)
+                        : iq4_group(gw, bi, grp, x, base);
+        wu += (ku == 0) ? iq3_group(uw, bi, grp, x, base)
+                        : iq4_group(uw, bi, grp, x, base);
     }
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
         wg += __shfl_down_sync(0xffffffffu, wg, off, 16);
         wu += __shfl_down_sync(0xffffffffu, wu, off, 16);
     }
-    if (lane == 0) act[row] = wg / (1.f + expf(-wg)) * wu;
+    if (lane == 0) act[(long long)e * rows + row] = wg / (1.f + expf(-wg)) * wu;
 }
 
-// Down projection: one 64-thread block per output row, two warps reduced
-// through shared memory. Each thread takes one sub-group per pass over
-// `groups` (64 for a 2048-wide activation).
-extern "C" __global__ void __launch_bounds__(64) expert_down(
+// Down projection for every picked expert. One 64-thread block per (row,
+// expert); the activation window is that expert's `groups * 32` floats.
+// Two warps reduced through shared memory, one output row per block.
+extern "C" __global__ void __launch_bounds__(64) expert_down_batch(
     const unsigned char * __restrict__ w,
-    const float * __restrict__ x,
-    float * __restrict__ out,
-    int rows, int groups, int kind)
+    const float * __restrict__ act,
+    float * __restrict__ y,
+    const long long * __restrict__ meta,
+    int rows, int groups)
 {
+    const int e = (int)blockIdx.y;
     const int row = (int)blockIdx.x;
     const int t = (int)threadIdx.x;
     const int blocks = groups >> 3;
     const long long rbase = (long long)row * blocks;
+
+    const long long * m = meta + (long long)e * 4;
+    const unsigned char * dw = w + m[2];
+    const float * ax = act + (long long)e * (long long)(groups * 32);
+    const int k = (int)((m[3] >> 32) & 0xFF);
 
     float acc = 0.f;
     for (int g = t; g < groups; g += 64) {
         const long long bi = rbase + (g >> 3);
         const int grp = g & 7;
         const int base = g * 32;
-        acc += (kind == 0) ? iq3_group(w, bi, grp, x, base)
-                           : iq4_group(w, bi, grp, x, base);
+        acc += (k == 0) ? iq3_group(dw, bi, grp, ax, base)
+                        : iq4_group(dw, bi, grp, ax, base);
     }
 
     __shared__ float rd[2];
     const float wsum = warp_sum(acc);
     if ((t & 31) == 0) rd[t >> 5] = wsum;
     __syncthreads();
-    if (t == 0) out[row] = rd[0] + rd[1];
+    if (t == 0) y[(long long)e * rows + row] = rd[0] + rd[1];
+}
+
+// Router weights applied on the device: out = sum_e wts[e] * y[e].
+extern "C" __global__ void __launch_bounds__(256) expert_wsum(
+    const float * __restrict__ y,
+    const float * __restrict__ wts,
+    float * __restrict__ out,
+    long long hidden, int experts)
+{
+    const long long j = (long long)blockIdx.x * 256 + (long long)threadIdx.x;
+    if (j >= hidden) return;
+    float acc = 0.f;
+    for (int e = 0; e < experts; ++e) acc += wts[e] * y[(long long)e * hidden + j];
+    out[j] = acc;
 }

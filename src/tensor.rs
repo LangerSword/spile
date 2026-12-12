@@ -236,6 +236,74 @@ impl Qt {
             }
         }
     }
+
+    /// Batched matvec: `out[t * rows + r] = dot(row start + r, xs[t])` for every
+    /// chunk row `t`.
+    ///
+    /// This is chunked prefill's whole point: each weight row is dequantized
+    /// once and dotted against every token of the chunk, so the projection's
+    /// bytes are read from the page cache once per chunk instead of once per
+    /// token. Every value is still a `dot_row` in the same order as
+    /// [`Qt::matvec_rows`], so the result is bit-identical to looping the
+    /// matvec over the chunk's rows.
+    pub fn matmul_rows(
+        &self,
+        start: usize,
+        rows: usize,
+        xs: &[f32],
+        tokens: usize,
+        out: &mut [f32],
+    ) {
+        assert!(tokens > 0, "matmul needs at least one row");
+        assert_eq!(
+            xs.len(),
+            tokens * self.cols,
+            "matmul input has the wrong length"
+        );
+        assert_eq!(
+            out.len(),
+            tokens * rows,
+            "matmul output has the wrong length"
+        );
+        assert!(start + rows <= self.rows, "matmul row window out of range");
+        let (block_elems, block_bytes) = self.ty.block();
+        let blocks_per_row = self.cols / block_elems;
+        let row_bytes = blocks_per_row * block_bytes;
+        let data = self.data.as_slice();
+        let ty = self.ty;
+        let cols = self.cols;
+        let window = &data[start * row_bytes..(start + rows) * row_bytes];
+        // Row-major scratch: one weight row's dots for the whole chunk are
+        // contiguous, so the parallel worker owns a whole row's output and the
+        // row's bytes are read once for every token in the chunk.
+        let mut tmp = vec![0.0f32; rows * tokens];
+        let run = |r: usize, slot: &mut [f32]| {
+            let row = &window[r * row_bytes..(r + 1) * row_bytes];
+            for (t, o) in slot.iter_mut().enumerate() {
+                *o = dot_row(ty, row, &xs[t * cols..(t + 1) * cols]);
+            }
+        };
+        if rows * tokens >= 4096 {
+            tmp.par_chunks_mut(tokens)
+                .enumerate()
+                .for_each(|(r, slot)| run(r, slot));
+        } else {
+            for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
+                run(r, slot);
+            }
+        }
+        // Transpose into the token-major layout the callers read.
+        for (t, row) in out.chunks_exact_mut(rows).enumerate() {
+            for (r, o) in row.iter_mut().enumerate() {
+                *o = tmp[r * tokens + t];
+            }
+        }
+    }
+
+    /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).
+    pub fn matmul(&self, xs: &[f32], tokens: usize, out: &mut [f32]) {
+        self.matmul_rows(0, self.rows, xs, tokens, out);
+    }
 }
 
 #[cfg(test)]
@@ -337,8 +405,109 @@ mod tests {
         assert_eq!(out, [7.0, 11.0]);
     }
 
+    /// The batched projection must be the per-row matvec, row for row: chunked
+    /// prefill relies on that being exact, not approximate.
+    #[test]
+    fn matmul_matches_a_loop_of_matvecs() {
+        let w = Qt::from_parts(
+            GgmlType::F32,
+            3,
+            2,
+            f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        )
+        .unwrap();
+        let xs = [1.0f32, 1.0, 2.0, 0.0, 0.0, 3.0];
+        let mut batched = [0.0f32; 9];
+        w.matmul(&xs, 3, &mut batched);
+        let mut one = [0.0f32; 3];
+        for t in 0..3 {
+            w.matvec(&xs[2 * t..2 * t + 2], &mut one);
+            for r in 0..3 {
+                assert_eq!(batched[t * 3 + r], one[r], "row {r} of token {t}");
+            }
+        }
+    }
+
+    /// A row window of the batched projection matches the same window of the
+    /// per-row matvec (the expert-stacked layout reads through it).
+    #[test]
+    fn matmul_rows_window_matches_matvec_rows() {
+        let w = Qt::from_parts(
+            GgmlType::F32,
+            3,
+            2,
+            f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        )
+        .unwrap();
+        let xs = [1.0f32, 1.0, 0.0, 2.0];
+        let mut batched = [0.0f32; 4];
+        w.matmul_rows(1, 2, &xs, 2, &mut batched);
+        let mut one = [0.0f32; 2];
+        for t in 0..2 {
+            w.matvec_rows(1, &xs[2 * t..2 * t + 2], &mut one);
+            assert_eq!(&batched[2 * t..2 * t + 2], &one[..]);
+        }
+    }
+
     #[test]
     fn rejects_data_of_the_wrong_size() {
         assert!(Qt::from_parts(GgmlType::Q8_0, 1, 32, vec![0; 33]).is_none());
+    }
+
+    /// Kernel-level check that the batched projection really shares the weight
+    /// row across the chunk: time one matvec per chunk row versus one matmul
+    /// over the chunk, on the same tensor.
+    ///
+    /// ```text
+    /// cargo test --release --lib matmul_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "timing probe, not a correctness gate"]
+    fn matmul_bench() {
+        // 4096 x 4096 Q8_0: 16 MiB of weights, the size of a small projection.
+        let rows = 4096;
+        let cols = 4096;
+        let blocks = cols / 32;
+        let mut data = Vec::with_capacity(rows * blocks * 34);
+        for r in 0..rows {
+            for b in 0..blocks {
+                let d = f16::from_f32(0.01 + (r % 7) as f32 * 0.001);
+                data.extend_from_slice(&d.to_bits().to_le_bytes());
+                for i in 0..32u8 {
+                    data.push((i as i32 - 16 + (b % 5) as i32) as u8);
+                }
+            }
+        }
+        let w = Qt::from_parts(GgmlType::Q8_0, rows, cols, data).unwrap();
+        let tokens = 64;
+        let xs: Vec<f32> = (0..tokens * cols)
+            .map(|i| ((i * 37) % 19) as f32 * 0.01)
+            .collect();
+
+        let mut out = vec![0.0f32; tokens * rows];
+        let t0 = std::time::Instant::now();
+        for t in 0..tokens {
+            w.matvec_rows(
+                0,
+                &xs[t * cols..(t + 1) * cols],
+                &mut out[t * rows..(t + 1) * rows],
+            );
+        }
+        let looped = t0.elapsed().as_secs_f64();
+
+        let mut batched = vec![0.0f32; tokens * rows];
+        let t1 = std::time::Instant::now();
+        w.matmul(&xs, tokens, &mut batched);
+        let one = t1.elapsed().as_secs_f64();
+
+        assert_eq!(out, batched, "the two paths must agree exactly");
+        println!(
+            "{tokens} rows x {rows}x{cols} Q8_0: {} matvecs {looped:.3}s ({:.1} MB/s), \
+             one matmul {one:.3}s ({:.1} MB/s), speedup {:.2}x",
+            tokens,
+            tokens as f64 * 16.0 / looped,
+            tokens as f64 * 16.0 / one,
+            looped / one
+        );
     }
 }

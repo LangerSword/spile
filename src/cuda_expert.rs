@@ -1,18 +1,37 @@
-//! Resident single-expert SwiGLU on CUDA (feature `cuda`).
+//! Batched SwiGLU for routed experts on CUDA (feature `cuda`).
 //!
-//! Gate, up and down are packed formats that never leave the device after
-//! construction: one activation vector in, one fused gate+up launch, `silu(g) *
-//! u` computed on the device, one down launch, and a single output row back.
-//! Mirrors `cuda::CudaHead`'s contract — weighted budget accounting,
-//! `catch_unwind` around the driver calls, and a failure latch — so a bad
-//! launch degrades to the CPU expert rather than failing generation.
+//! The wave-5 wiring built one [`CudaContext`] per resident expert and paid a
+//! host->device copy, two launches, a full `synchronize` and a fresh dial
+//! vector per expert per token. On a 4 GB part that was 15-30% slower than the
+//! CPU experts even though it was numerically identical. This module replaces
+//! that shape:
 //!
-//! The kernels live in `cuda_expert.cu` and are compiled by NVRTC at
-//! construction, with the `spile::iq_tables` lookup tables emitted into the
-//! source, so no `nvcc` is needed at build time. The arithmetic is the one
-//! proven in `examples/cuda_expert_probe.rs`: IQ3_XXS gate, IQ4_XS up/down,
-//! 32-value sub-groups decoded per lane, and the exact 2^-24 f16 subnormal
-//! path.
+//! 1. **One device, one context, one stream, one module.** Everything lives
+//!    behind a process-wide [`OnceLock`] ([`Shared`]), created on first use.
+//!    Expert weights are packed into a single grow-only device slab and are
+//!    addressed by byte offset, so a batch of experts needs no per-expert
+//!    context, module, stream or allocation.
+//! 2. **[`CudaExpertRegistry`]** keeps `(block, expert)` entries resident,
+//!    uploading each expert lazily on first use, charging [`CudaExpert::bytes`]
+//!    against a byte budget and evicting least-recently-used entries exactly
+//!    like [`crate::cache::ExpertCache`]. Refusals (shape, budget, a failed
+//!    launch) are remembered per `(block, expert)` so a doomed expert is never
+//!    re-sliced and re-uploaded every token.
+//! 3. **Batched kernels.** `run_topk` uploads the activation once, launches
+//!    gate+up for every picked expert in one grid (`blockIdx.y` = expert), does
+//!    `silu(g) * u` on the device, launches the down projection for the whole
+//!    batch, applies the router weights in a third tiny kernel and copies back
+//!    one hidden row — one synchronisation and one dial per call, not per
+//!    expert.
+//!
+//! Correctness first: `run_topk` returns `None` for the *whole* call if any
+//! picked expert is missing, unsupported, over budget, unrepresentable or
+//! whose device run failed, and the caller serves that block on the CPU
+//! instead. A device path that is half-right is worse than no device path.
+//!
+//! The kernels live in `cuda_expert.cu` and are compiled by NVRTC at first
+//! use, with the `spile::iq_tables` lookup tables emitted into the source, so
+//! no `nvcc` is needed at build time.
 
 use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use crate::quant::GgmlType;
@@ -21,7 +40,8 @@ use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The kernel source, embedded so the binary is self-contained.
 const SOURCE: &str = include_str!("cuda_expert.cu");
@@ -29,12 +49,18 @@ const SOURCE: &str = include_str!("cuda_expert.cu");
 /// Where the generated lookup tables are spliced into [`SOURCE`].
 const TABLES: &str = "// __TABLES__";
 
-/// Threads per launch: four rows of 16 lanes for gate/up, two warps for down.
+/// Threads per gate/up and down launch: four rows of 16 lanes for gate/up,
+/// 64 threads for a down row. The weighted-sum kernel uses [`WSUM`].
 const BLOCK: u32 = 64;
+/// Threads for the device-side router weighting.
+const WSUM: u32 = 256;
 /// One row is `cols / 32` sub-groups; the kernels index them as i32.
 const GROUP: usize = 32;
 /// A row of packed weights is a whole number of 256-value super-blocks.
 const SUPER: usize = 256;
+/// Largest batch a single call will dispatch: a routed top-k of a 64-expert
+/// layer is the widest thing this is expected to serve.
+pub const MAX_BATCH: usize = 64;
 
 /// Kernel arm for a packed type: 0 = IQ3_XXS, 1 = IQ4_XS.
 fn kind_of(t: GgmlType) -> Option<i32> {
@@ -70,23 +96,361 @@ fn dims(gate: &Qt, up: &Qt, down: &Qt) -> Option<(usize, usize)> {
     Some((ff, hidden))
 }
 
-/// A single expert resident on CUDA: three packed projections, the activation,
-/// the intermediate buffer and the output row.
-pub struct CudaExpert {
+/// The three packed tensors of one expert, padded to 4 bytes each so every
+/// slab region starts word-aligned.
+struct Packed {
+    glen: usize,
+    ulen: usize,
+    dlen: usize,
+}
+
+impl Packed {
+    fn of(gate: &Qt, up: &Qt, down: &Qt) -> Self {
+        Self {
+            glen: gate.data().len().next_multiple_of(4),
+            ulen: up.data().len().next_multiple_of(4),
+            dlen: down.data().len().next_multiple_of(4),
+        }
+    }
+    fn len(&self) -> usize {
+        self.glen + self.ulen + self.dlen
+    }
+}
+
+/// Per-expert offsets and kernel arms, the three small device arrays a batched
+/// launch needs on top of the packed slab.
+#[derive(Debug, Clone, Copy)]
+struct Meta {
+    goff: i64,
+    uoff: i64,
+    doff: i64,
+    gk: i32,
+    uk: i32,
+    dk: i32,
+}
+
+impl Meta {
+    /// The three kernel arms packed into the fourth metadata word, matching
+    /// `expert_gu_batch` (`gk` low byte, `uk` next) and `expert_down_batch`
+    /// (`dk` at bit 32).
+    fn kinds(&self) -> i64 {
+        let k = |v: i32| i64::from(v & 0xFF);
+        k(self.gk) | (k(self.uk) << 16) | (k(self.dk) << 32)
+    }
+}
+
+/// Device scratch, reused across every call and every registry.
+///
+/// `slab` is the packed weight arena: grow-only, and its contents survive a
+/// grow (the old buffer is copied into the larger one), which is what makes
+/// byte offsets stable for resident entries.
+struct Buffers {
+    slab: CudaSlice<u8>,
+    /// Bump cursor into `slab`, in bytes.
+    high: usize,
+    x: CudaSlice<f32>,
+    act: CudaSlice<f32>,
+    y: CudaSlice<f32>,
+    out: CudaSlice<f32>,
+    /// Four `i64` per expert: gate offset, up offset, down offset, packed
+    /// kinds (`gk | uk << 16 | dk << 32`). One upload per call.
+    meta: CudaSlice<i64>,
+    wts: CudaSlice<f32>,
+    /// Readback window: exactly `hidden` floats after every reserve.
+    host: Vec<f32>,
+}
+
+impl Buffers {
+    /// Smallest interesting slab: one 1.5 MB expert fits without a grow.
+    const SLAB_MIN: usize = 1 << 21;
+
+    fn new(stream: &Arc<CudaStream>) -> Result<Self, String> {
+        let f32s = |n: usize| {
+            stream
+                .alloc_zeros::<f32>(n)
+                .map_err(|e| format!("CUDA buffers: {e}"))
+        };
+        let i64s = |n: usize| {
+            stream
+                .alloc_zeros::<i64>(n)
+                .map_err(|e| format!("CUDA buffers: {e}"))
+        };
+        // SAFETY: `alloc` returns uninitialised device memory; every element is
+        // written before it is read (the slab by `memcpy_htod`, the rest by
+        // `reserve` before any launch touches them).
+        let slab =
+            unsafe { stream.alloc::<u8>(Self::SLAB_MIN) }.map_err(|e| format!("CUDA slab: {e}"))?;
+        Ok(Self {
+            slab,
+            high: 0,
+            x: f32s(1)?,
+            act: f32s(1)?,
+            y: f32s(1)?,
+            out: f32s(1)?,
+            meta: i64s(4 * MAX_BATCH)?,
+            wts: f32s(MAX_BATCH)?,
+            host: Vec::new(),
+        })
+    }
+
+    /// A fresh slab region of `len` bytes, growing the slab if the tail is
+    /// short. Regions are never reused here; the registry keeps the free list.
+    fn bump(&mut self, stream: &Arc<CudaStream>, len: usize) -> Result<usize, String> {
+        let need = self.high.checked_add(len).ok_or("CUDA slab overflow")?;
+        if need > self.slab.len() {
+            let cap = need.next_multiple_of(1 << 20).max(self.slab.len() * 2);
+            // SAFETY: uninitialised device memory, filled by the copy below (or
+            // by the caller before any kernel reads it).
+            let mut bigger =
+                unsafe { stream.alloc::<u8>(cap) }.map_err(|e| format!("CUDA slab grow: {e}"))?;
+            if self.high > 0 {
+                stream
+                    .memcpy_dtod(&self.slab, &mut bigger)
+                    .map_err(|e| format!("CUDA slab copy: {e}"))?;
+            }
+            self.slab = bigger;
+        }
+        let off = self.high;
+        self.high = need;
+        Ok(off)
+    }
+
+    /// Size the scratch for one call: `hidden` activation, `n * ff` silu*mul
+    /// values, `n * hidden` per-expert rows and one `hidden` output row.
+    fn reserve(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        hidden: usize,
+        ff: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let zeros = |k: usize| {
+            stream
+                .alloc_zeros::<f32>(k)
+                .map_err(|e| format!("CUDA buffers: {e}"))
+        };
+        if self.x.len() < hidden {
+            self.x = zeros(hidden)?;
+        }
+        if self.act.len() < n * ff {
+            self.act = zeros(n * ff)?;
+        }
+        if self.y.len() < n * hidden {
+            self.y = zeros(n * hidden)?;
+        }
+        if self.out.len() < hidden {
+            self.out = zeros(hidden)?;
+        }
+        self.host.resize(hidden, 0.0);
+        Ok(())
+    }
+}
+
+/// Everything that must exist exactly once per process.
+struct Shared {
     stream: Arc<CudaStream>,
     gu: CudaFunction,
     down: CudaFunction,
-    gate_w: CudaSlice<u8>,
-    up_w: CudaSlice<u8>,
-    down_w: CudaSlice<u8>,
-    x: CudaSlice<f32>,
-    act: CudaSlice<f32>,
-    out: CudaSlice<f32>,
+    wsum: CudaFunction,
+    buf: Mutex<Buffers>,
+}
+
+impl Shared {
+    fn new() -> Result<Self, String> {
+        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
+        let stream = ctx.default_stream();
+        let (maj, min) = capability(&ctx);
+        let (image, compiled) = ptx_image(maj, min)?;
+        let module = ctx
+            .load_module(Ptx::from_binary(image))
+            .map_err(|e| format!("CUDA load: {e}"))?;
+        let load = |name: &str| {
+            module
+                .load_function(name)
+                .map_err(|e| format!("CUDA symbol {name}: {e}"))
+        };
+        let gu = load("expert_gu_batch")?;
+        let down = load("expert_down_batch")?;
+        let wsum = load("expert_wsum")?;
+
+        let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
+        match compiled {
+            Some(ms) => eprintln!(
+                "CUDA expert: {name} (sm_{maj}{min}), NVRTC {ms:.0} ms, shared context + batched kernels"
+            ),
+            None => eprintln!(
+                "CUDA expert: {name} (sm_{maj}{min}), PTX cached, shared context + batched kernels"
+            ),
+        }
+
+        Ok(Self {
+            stream: stream.clone(),
+            gu,
+            down,
+            wsum,
+            buf: Mutex::new(Buffers::new(&stream)?),
+        })
+    }
+}
+
+/// The one shared device state, or the reason it could not be created. A
+/// failure is sticky: a broken driver does not heal mid-generation, and every
+/// call would otherwise pay the same failing context creation.
+static SHARED: OnceLock<Result<Arc<Shared>, String>> = OnceLock::new();
+
+fn shared() -> Result<Arc<Shared>, String> {
+    SHARED.get_or_init(|| Shared::new().map(Arc::new)).clone()
+}
+
+/// One batched expert pass: gate+up for every meta, silu*mul on device, down
+/// for every meta, router weights applied on device, one hidden row back.
+fn dispatch(
+    shared: &Shared,
+    metas: &[Meta],
+    weights: &[f32],
     hidden: usize,
     ff: usize,
-    g_kind: i32,
-    u_kind: i32,
-    d_kind: i32,
+    x: &[f32],
+) -> Result<Vec<f32>, String> {
+    let n = metas.len();
+    if n == 0 || n > MAX_BATCH {
+        return Err(format!("batch of {n} experts outside 1..={MAX_BATCH}"));
+    }
+    if weights.len() != n || x.len() != hidden {
+        return Err("batch weights or activation length mismatch".into());
+    }
+    let stream = shared.stream.clone();
+    let mut guard = shared
+        .buf
+        .lock()
+        .map_err(|_| "CUDA buffer lock poisoned".to_string())?;
+    guard.reserve(&stream, hidden, ff, n)?;
+
+    let Buffers {
+        slab,
+        x: dx,
+        act: d_act,
+        y: d_y,
+        out: d_out,
+        meta: d_meta,
+        wts: d_wts,
+        host,
+        ..
+    } = &mut *guard;
+
+    stream
+        .memcpy_htod(x, &mut *dx)
+        .map_err(|e| format!("CUDA upload x: {e}"))?;
+    // One metadata upload for the whole batch: four i64 per expert.
+    let mut meta = Vec::with_capacity(4 * n);
+    for m in metas {
+        meta.extend_from_slice(&[m.goff, m.uoff, m.doff, m.kinds()]);
+    }
+    stream
+        .memcpy_htod(&meta, &mut d_meta.slice_mut(0..4 * n))
+        .map_err(|e| format!("CUDA upload meta: {e}"))?;
+    stream
+        .memcpy_htod(weights, &mut d_wts.slice_mut(0..n))
+        .map_err(|e| format!("CUDA upload weights: {e}"))?;
+
+    let ff_i = ff as i32;
+    let hidden_i = hidden as i32;
+    let hidden_ll = hidden as i64;
+    let n_i = n as i32;
+    let g_groups = (hidden / GROUP) as i32;
+    let d_groups = (ff / GROUP) as i32;
+    {
+        // ff rows per expert, four rows per block, one grid slice per expert.
+        let cfg = LaunchConfig {
+            grid_dim: ((ff / 4) as u32, n as u32, 1),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&shared.gu);
+        launch
+            .arg(&*slab)
+            .arg(&*dx)
+            .arg(&mut *d_act)
+            .arg(&*d_meta)
+            .arg(&ff_i)
+            .arg(&g_groups);
+        // SAFETY: the grid covers every (row, expert) of the batch, `act` holds
+        // n * ff floats and `x` holds `hidden`, exactly what the arguments say.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_gu_batch: {e}"))?;
+    }
+    {
+        let cfg = LaunchConfig {
+            grid_dim: (hidden as u32, n as u32, 1),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&shared.down);
+        launch
+            .arg(&*slab)
+            .arg(&*d_act)
+            .arg(&mut *d_y)
+            .arg(&*d_meta)
+            .arg(&hidden_i)
+            .arg(&d_groups);
+        // SAFETY: one block per (down row, expert); `act` holds n * ff floats,
+        // `y` holds n * hidden.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_down_batch: {e}"))?;
+    }
+    // A one-expert batch with weight 1 is the single-expert `run`: the down
+    // row is already the answer, so skip the weighting launch.
+    let trivial = n == 1 && weights[0] == 1.0;
+    if !trivial {
+        let blocks = hidden.div_ceil(WSUM as usize) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (WSUM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&shared.wsum);
+        launch
+            .arg(&*d_y)
+            .arg(&*d_wts)
+            .arg(&mut *d_out)
+            .arg(&hidden_ll)
+            .arg(&n_i);
+        // SAFETY: one thread per hidden element, reading n complete rows.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_wsum: {e}"))?;
+    }
+    stream
+        .synchronize()
+        .map_err(|e| format!("CUDA sync: {e}"))?;
+
+    // Exactly one copy back per call.
+    let src = if trivial {
+        d_y.slice(0..hidden)
+    } else {
+        d_out.slice(0..hidden)
+    };
+    stream
+        .memcpy_dtoh(&src, host)
+        .map_err(|e| format!("CUDA readback: {e}"))?;
+    if !host.iter().all(|v| v.is_finite()) {
+        return Err("non-finite output".into());
+    }
+    Ok(host.clone())
+}
+
+/// A single expert resident on CUDA, kept for callers that own one expert
+/// rather than a routed batch.
+///
+/// This is now a thin view over the shared context: it reserves one region of
+/// the shared slab and dispatches a one-expert batch, so an expert costs one
+/// activation upload, two launches, one sync and one readback -- the shape the
+/// probe measured at ~49 us. Regions are not returned to the registry's free
+/// list on drop; the routed path ([`CudaExpertRegistry`]) is the one that
+/// recycles.
+pub struct CudaExpert {
+    shared: Arc<Shared>,
+    off: usize,
+    len: usize,
+    meta: Meta,
+    hidden: usize,
+    ff: usize,
     failed: bool,
 }
 
@@ -95,18 +459,11 @@ impl std::fmt::Debug for CudaExpert {
         f.debug_struct("CudaExpert")
             .field("hidden", &self.hidden)
             .field("ff", &self.ff)
+            .field("off", &self.off)
             .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
-
-/// Printed once per process: device identity and how long NVRTC took.
-static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// One PTX image per architecture: a model builds one expert per layer, and
-/// NVRTC is the expensive half, so later experts reuse the first image.
-type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
-static PTX: PtxCache = std::sync::Mutex::new(None);
 
 impl CudaExpert {
     /// The bytes this expert would own: the three packed projections (padded to
@@ -114,13 +471,13 @@ impl CudaExpert {
     /// host readback window. `None` on a shape or type mismatch.
     pub fn bytes(gate: &Qt, up: &Qt, down: &Qt) -> Option<usize> {
         let (ff, hidden) = dims(gate, up, down)?;
-        // x (hidden) + act (ff) + out (hidden) + readback (hidden) floats.
+        let packed = Packed::of(gate, up, down).len();
+        // x (hidden) + act (ff) + out (hidden) + readback (hidden) floats. The
+        // scratch is shared by the whole registry, so this figure is a
+        // conservative per-entry charge that keeps callers' budget maths
+        // meaningful.
         let floats = 3 * hidden + ff;
-        (floats)
-            .checked_mul(4)?
-            .checked_add(gate.data().len().next_multiple_of(4))?
-            .checked_add(up.data().len().next_multiple_of(4))?
-            .checked_add(down.data().len().next_multiple_of(4))
+        floats.checked_mul(4)?.checked_add(packed)
     }
 
     pub fn new(gate: &Qt, up: &Qt, down: &Qt, budget: usize) -> Result<Self, String> {
@@ -129,70 +486,24 @@ impl CudaExpert {
         if need > budget {
             return Err("expert exceeds CUDA budget".into());
         }
-        let g_kind = kind_of(gate.ty()).ok_or("unsupported gate type")?;
-        let u_kind = kind_of(up.ty()).ok_or("unsupported up type")?;
-        let d_kind = kind_of(down.ty()).ok_or("unsupported down type")?;
-
-        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        let stream = ctx.default_stream();
-        let (maj, min) = capability(&ctx);
-        let (image, compiled) = ptx_image(maj, min)?;
-        let module = ctx
-            .load_module(Ptx::from_binary(image))
-            .map_err(|e| format!("CUDA load: {e}"))?;
-        let gu = module
-            .load_function("expert_gu")
-            .map_err(|e| format!("CUDA symbol expert_gu: {e}"))?;
-        let down_k = module
-            .load_function("expert_down")
-            .map_err(|e| format!("CUDA symbol expert_down: {e}"))?;
-
-        let upload = |bytes: &[u8]| {
-            stream
-                .clone_htod(bytes)
-                .map_err(|e| format!("CUDA weights: {e}"))
+        let shared = shared()?;
+        let packed = Packed::of(gate, up, down);
+        let stream = shared.stream.clone();
+        let off = {
+            let mut buf = shared
+                .buf
+                .lock()
+                .map_err(|_| "CUDA buffer lock poisoned".to_string())?;
+            buf.bump(&stream, packed.len())?
         };
-        let zeros = |n: usize| {
-            stream
-                .alloc_zeros::<f32>(n)
-                .map_err(|e| format!("CUDA buffer: {e}"))
-        };
-        let gate_w = upload(gate.data())?;
-        let up_w = upload(up.data())?;
-        let down_w = upload(down.data())?;
-        let x = zeros(hidden)?;
-        let act = zeros(ff)?;
-        let out = zeros(hidden)?;
-
-        if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
-            match compiled {
-                Some(ms) => eprintln!(
-                    "CUDA expert: {name} (sm_{maj}{min}), NVRTC {ms:.0} ms, {hidden} -> {ff} -> {hidden}, {} packed bytes",
-                    gate.data().len() + up.data().len() + down.data().len()
-                ),
-                None => eprintln!(
-                    "CUDA expert: {name} (sm_{maj}{min}), PTX cached, {hidden} -> {ff} -> {hidden}, {} packed bytes",
-                    gate.data().len() + up.data().len() + down.data().len()
-                ),
-            }
-        }
-
+        let meta = upload(&shared, gate, up, down, off, &packed)?;
         Ok(Self {
-            stream,
-            gu,
-            down: down_k,
-            gate_w,
-            up_w,
-            down_w,
-            x,
-            act,
-            out,
+            shared,
+            off,
+            len: packed.len(),
+            meta,
             hidden,
             ff,
-            g_kind,
-            u_kind,
-            d_kind,
             failed: false,
         })
     }
@@ -203,8 +514,13 @@ impl CudaExpert {
         if self.failed || x.len() != self.hidden {
             return None;
         }
+        let meta = self.meta;
+        let (hidden, ff) = (self.hidden, self.ff);
+        let shared = Arc::clone(&self.shared);
         // A driver-level panic must not take the generation loop down with it.
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt(x)));
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dispatch(&shared, &[meta], &[1.0], hidden, ff, x)
+        }));
         match attempt {
             Ok(Ok(y)) => Some(y),
             Ok(Err(e)) => {
@@ -220,68 +536,403 @@ impl CudaExpert {
         }
     }
 
-    fn attempt(&mut self, x: &[f32]) -> Result<Vec<f32>, String> {
-        let stream = self.stream.clone();
-        stream
-            .memcpy_htod(x, &mut self.x)
-            .map_err(|e| format!("CUDA upload: {e}"))?;
+    /// Slab bytes this expert occupies (packed weights only).
+    pub fn packed_bytes(&self) -> usize {
+        self.len
+    }
 
-        let ff = self.ff as i32;
-        let hidden = self.hidden as i32;
-        let g_groups = (self.hidden / GROUP) as i32;
-        let d_groups = (self.ff / GROUP) as i32;
-        let (g_kind, u_kind, d_kind) = (self.g_kind, self.u_kind, self.d_kind);
+    /// Slab offset of this expert's gate rows, for diagnostics.
+    pub fn offset(&self) -> usize {
+        self.off
+    }
+}
 
-        {
-            // ff rows, four rows per block: exact, because ff % 256 == 0.
-            let cfg = LaunchConfig {
-                grid_dim: (self.ff as u32 / 4, 1, 1),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
+/// Upload one expert's three packed tensors into the slab at `off`.
+fn upload(
+    shared: &Shared,
+    gate: &Qt,
+    up: &Qt,
+    down: &Qt,
+    off: usize,
+    packed: &Packed,
+) -> Result<Meta, String> {
+    let stream = shared.stream.clone();
+    let gk = kind_of(gate.ty()).ok_or("unsupported gate type")?;
+    let uk = kind_of(up.ty()).ok_or("unsupported up type")?;
+    let dk = kind_of(down.ty()).ok_or("unsupported down type")?;
+    let mut buf = shared
+        .buf
+        .lock()
+        .map_err(|_| "CUDA buffer lock poisoned".to_string())?;
+    let slab = &mut buf.slab;
+    stream
+        .memcpy_htod(gate.data(), &mut slab.slice_mut(off..off + packed.glen))
+        .map_err(|e| format!("CUDA gate upload: {e}"))?;
+    stream
+        .memcpy_htod(
+            up.data(),
+            &mut slab.slice_mut(off + packed.glen..off + packed.glen + packed.ulen),
+        )
+        .map_err(|e| format!("CUDA up upload: {e}"))?;
+    stream
+        .memcpy_htod(
+            down.data(),
+            &mut slab.slice_mut(off + packed.glen + packed.ulen..off + packed.len()),
+        )
+        .map_err(|e| format!("CUDA down upload: {e}"))?;
+    stream
+        .synchronize()
+        .map_err(|e| format!("CUDA sync: {e}"))?;
+    Ok(Meta {
+        goff: off as i64,
+        uoff: (off + packed.glen) as i64,
+        doff: (off + packed.glen + packed.ulen) as i64,
+        gk,
+        uk,
+        dk,
+    })
+}
+
+/// Counters for one [`CudaExpertRegistry`], mirroring
+/// [`crate::cache::CacheStats`] plus the device-specific halves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegistryStats {
+    /// Picks served from residency.
+    pub hits: u64,
+    /// Experts uploaded into the slab.
+    pub uploads: u64,
+    /// Entries dropped to make room.
+    pub evictions: u64,
+    /// `(block, expert)` pairs the registry will never try again.
+    pub refuses: u64,
+    /// Batched dispatches that reached the device and returned a row.
+    pub batches: u64,
+    /// Slab bytes currently charged to the budget.
+    pub bytes_used: usize,
+}
+
+struct Entry {
+    meta: Meta,
+    /// Slab region this entry owns: `(offset, length)` handed back to the free
+    /// list on eviction.
+    off: usize,
+    len: usize,
+    /// Budget charge, i.e. [`CudaExpert::bytes`].
+    need: usize,
+    /// Recency stamp; larger is more recent.
+    last: u64,
+}
+
+/// Why a pick could not be served. Everything except `Device` and `Budget-full`
+/// is permanent for that `(block, expert)` and is remembered.
+enum Refusal {
+    /// Already known to be unservable.
+    Remembered,
+    /// Shape or type the kernels cannot express.
+    Shape,
+    /// Bigger than the whole budget: never becomes resident.
+    TooBig,
+    /// No room right now; transient, not remembered.
+    Full,
+    /// The device rejected an upload or the buffers are unusable.
+    Device(String),
+}
+
+/// Every routed expert of a model, resident on one CUDA context.
+///
+/// Construct with a byte budget, then call [`run_topk`](Self::run_topk) once
+/// per MoE layer per token. Experts upload lazily on first use, are charged
+/// [`CudaExpert::bytes`] against the budget and are evicted least-recently-used
+/// when an admission would exceed it (the same policy as
+/// [`crate::cache::ExpertCache`]). Evicted or refused `(block, expert)` pairs
+/// fall back to the caller's CPU path for the whole call.
+pub struct CudaExpertRegistry {
+    shared: Arc<Shared>,
+    budget: usize,
+    used: usize,
+    clock: u64,
+    entries: HashMap<(u16, usize), Entry>,
+    /// Recency stamp -> key, so eviction is the first entry of a sorted map.
+    lru: BTreeMap<u64, (u16, usize)>,
+    /// `(offset, length)` regions returned by eviction, reused first-fit.
+    free: Vec<(usize, usize)>,
+    /// `(block, expert)` pairs that will never reach the device again.
+    refused: HashSet<(u16, usize)>,
+    stats: RegistryStats,
+}
+
+impl std::fmt::Debug for CudaExpertRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaExpertRegistry")
+            .field("budget", &self.budget)
+            .field("used", &self.used)
+            .field("entries", &self.entries.len())
+            .field("refused", &self.refused.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CudaExpertRegistry {
+    /// A registry bound to `budget` bytes of device weights, on the shared
+    /// context (which is created here on first use).
+    pub fn new(budget: usize) -> Result<Self, String> {
+        Ok(Self {
+            shared: shared()?,
+            budget,
+            used: 0,
+            clock: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            free: Vec::new(),
+            refused: HashSet::new(),
+            stats: RegistryStats::default(),
+        })
+    }
+
+    /// Registered experts.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `(block, expert)` is resident (does not change recency).
+    pub fn is_resident(&self, block: u16, expert: usize) -> bool {
+        self.entries.contains_key(&(block, expert))
+    }
+
+    /// Whether `(block, expert)` was refused and will not be retried.
+    pub fn is_refused(&self, block: u16, expert: usize) -> bool {
+        self.refused.contains(&(block, expert))
+    }
+
+    pub fn stats(&self) -> RegistryStats {
+        RegistryStats {
+            bytes_used: self.used,
+            ..self.stats
+        }
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Serve one routed MoE block: `x` is the block activation, `picks` the
+    /// router's `(expert, weight)` list in router order, and `expert_weights`
+    /// resolves a pick to its three packed projections.
+    ///
+    /// Returns one `hidden`-wide row with `sum_e weight_e * expert_e(x)`, or
+    /// `None` if *any* pick cannot be served — missing tensor, unsupported
+    /// shape, over budget, an earlier failure, or a device error — in which
+    /// case the caller must serve the whole block on the CPU. The closure
+    /// returns `None` for an expert the caller cannot supply; that is not
+    /// remembered (it is a lookup miss, not a device verdict).
+    ///
+    /// All picks must share one `(ff, hidden)` shape: `x` is uploaded once and
+    /// reused by every expert in the batch.
+    #[allow(clippy::type_complexity)]
+    pub fn run_topk<'t>(
+        &mut self,
+        block: u16,
+        picks: &[(usize, f32)],
+        expert_weights: &dyn Fn(u16, usize) -> Option<(&'t Qt, &'t Qt, &'t Qt)>,
+        x: &[f32],
+    ) -> Option<Vec<f32>> {
+        if picks.is_empty() || picks.len() > MAX_BATCH {
+            return None;
+        }
+        // A weight the device would turn into NaN is a caller error: refuse the
+        // call rather than poison the row silently.
+        if picks.iter().any(|p| !p.1.is_finite()) {
+            return None;
+        }
+        let mut tensors = Vec::with_capacity(picks.len());
+        for (expert, _) in picks {
+            if self.refused.contains(&(block, *expert)) {
+                return None;
+            }
+            tensors.push((*expert, expert_weights(block, *expert)?));
+        }
+        // One shape for the batch, checked before anything is uploaded.
+        let mut shape: Option<(usize, usize)> = None;
+        for (expert, (gate, up, down)) in &tensors {
+            let Some(dim) = dims(gate, up, down) else {
+                self.refuse(block, *expert);
+                return None;
             };
-            let mut launch = stream.launch_builder(&self.gu);
-            launch
-                .arg(&self.gate_w)
-                .arg(&self.up_w)
-                .arg(&self.x)
-                .arg(&mut self.act)
-                .arg(&ff)
-                .arg(&g_groups)
-                .arg(&g_kind)
-                .arg(&u_kind);
-            // SAFETY: the grid covers every gate/up row, and the buffers were
-            // sized from the same hidden/ff the arguments describe.
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_gu: {e}"))?;
+            match shape {
+                None => shape = Some(dim),
+                Some(s) if s == dim => {}
+                // Mixed shapes are a caller bug, not a device verdict.
+                Some(_) => return None,
+            }
         }
-        {
-            let cfg = LaunchConfig {
-                grid_dim: (self.hidden as u32, 1, 1),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
+        let (ff, hidden) = shape?;
+        if x.len() != hidden {
+            return None;
+        }
+        let mut metas = Vec::with_capacity(picks.len());
+        for (expert, (gate, up, down)) in &tensors {
+            let meta = match self.ensure(block, *expert, gate, up, down) {
+                Ok(meta) => meta,
+                Err(Refusal::Remembered | Refusal::Shape | Refusal::TooBig | Refusal::Full) => {
+                    return None
+                }
+                Err(Refusal::Device(msg)) => {
+                    eprintln!("CUDA expert failed: {msg}");
+                    self.refuse(block, *expert);
+                    return None;
+                }
             };
-            let mut launch = stream.launch_builder(&self.down);
-            launch
-                .arg(&self.down_w)
-                .arg(&self.act)
-                .arg(&mut self.out)
-                .arg(&hidden)
-                .arg(&d_groups)
-                .arg(&d_kind);
-            // SAFETY: one block per down row; `act` holds exactly ff values.
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_down: {e}"))?;
+            metas.push(meta);
         }
-        stream
-            .synchronize()
-            .map_err(|e| format!("CUDA sync: {e}"))?;
+        let weights: Vec<f32> = picks.iter().map(|p| p.1).collect();
+        match dispatch(&self.shared, &metas, &weights, hidden, ff, x) {
+            Ok(y) if y.len() == hidden => {
+                self.stats.batches += 1;
+                Some(y)
+            }
+            Ok(short) => {
+                eprintln!(
+                    "CUDA expert batch returned {} of {hidden} floats; falling back",
+                    short.len()
+                );
+                for (expert, _) in picks {
+                    self.refuse(block, *expert);
+                }
+                None
+            }
+            Err(msg) => {
+                eprintln!("CUDA expert batch failed: {msg}");
+                for (expert, _) in picks {
+                    self.refuse(block, *expert);
+                }
+                None
+            }
+        }
+    }
 
-        let y: Vec<f32> = stream
-            .clone_dtoh(&self.out)
-            .map_err(|e| format!("CUDA readback: {e}"))?;
-        if y.iter().all(|v| v.is_finite()) {
-            Ok(y)
-        } else {
-            Err("non-finite output".into())
+    /// Remember a `(block, expert)` pair as unservable. Decrements residency if
+    /// the entry was already uploaded.
+    fn refuse(&mut self, block: u16, expert: usize) {
+        let key = (block, expert);
+        if self.refused.insert(key) {
+            self.stats.refuses += 1;
         }
+        if let Some(e) = self.entries.remove(&key) {
+            self.lru.remove(&e.last);
+            self.used -= e.need;
+            self.free.push((e.off, e.len));
+        }
+    }
+
+    fn touch(&mut self, key: (u16, usize)) {
+        self.clock += 1;
+        let stamp = self.clock;
+        if let Some(e) = self.entries.get_mut(&key) {
+            self.lru.remove(&e.last);
+            e.last = stamp;
+            self.lru.insert(stamp, key);
+        }
+    }
+
+    /// Make `extra` bytes of budget room by evicting least-recently-used
+    /// entries, exactly like `ExpertCache::insert`.
+    fn make_room(&mut self, extra: usize) -> Result<(), Refusal> {
+        while self.used.saturating_add(extra) > self.budget {
+            let Some((_, key)) = self.lru.pop_first() else {
+                return Err(Refusal::Full);
+            };
+            let e = self
+                .entries
+                .remove(&key)
+                .expect("lru index mirrors entries");
+            self.used -= e.need;
+            self.free.push((e.off, e.len));
+            self.stats.evictions += 1;
+        }
+        Ok(())
+    }
+
+    /// A slab region of `len` bytes: a returned eviction first, then the bump
+    /// tail (which may grow the arena).
+    fn region(&mut self, len: usize) -> Result<usize, String> {
+        if let Some(i) = self.free.iter().position(|f| f.1 >= len) {
+            let f = &mut self.free[i];
+            let off = f.0;
+            f.0 += len;
+            f.1 -= len;
+            if f.1 == 0 {
+                self.free.remove(i);
+            }
+            return Ok(off);
+        }
+        let stream = self.shared.stream.clone();
+        let mut buf = self
+            .shared
+            .buf
+            .lock()
+            .map_err(|_| "CUDA buffer lock poisoned".to_string())?;
+        buf.bump(&stream, len)
+    }
+
+    /// Admit `(block, expert)`, uploading its weights on first use.
+    fn ensure(
+        &mut self,
+        block: u16,
+        expert: usize,
+        gate: &Qt,
+        up: &Qt,
+        down: &Qt,
+    ) -> Result<Meta, Refusal> {
+        let key = (block, expert);
+        if let Some(e) = self.entries.get(&key) {
+            let meta = e.meta;
+            self.touch(key);
+            self.stats.hits += 1;
+            return Ok(meta);
+        }
+        if self.refused.contains(&key) {
+            return Err(Refusal::Remembered);
+        }
+        dims(gate, up, down).ok_or(Refusal::Shape)?;
+        let need = CudaExpert::bytes(gate, up, down).ok_or(Refusal::Shape)?;
+        let packed = Packed::of(gate, up, down);
+        if need > self.budget {
+            self.refuse(block, expert);
+            return Err(Refusal::TooBig);
+        }
+        // Only an admission that can actually fit copies the three windows.
+        self.make_room(need)?;
+        let off = match self.region(packed.len()) {
+            Ok(off) => off,
+            Err(msg) => return Err(Refusal::Device(msg)),
+        };
+        let meta = match upload(&self.shared, gate, up, down, off, &packed) {
+            Ok(meta) => meta,
+            Err(msg) => {
+                self.free.push((off, packed.len()));
+                return Err(Refusal::Device(msg));
+            }
+        };
+        self.used += need;
+        self.clock += 1;
+        let stamp = self.clock;
+        self.lru.insert(stamp, key);
+        self.entries.insert(
+            key,
+            Entry {
+                meta,
+                off,
+                len: packed.len(),
+                need,
+                last: stamp,
+            },
+        );
+        self.stats.uploads += 1;
+        Ok(meta)
     }
 }
 
@@ -374,6 +1025,11 @@ fn ptx_image(maj: i32, min: i32) -> Result<(Vec<u8>, Option<f64>), String> {
     Ok((bytes, Some(ms)))
 }
 
+/// One PTX image per architecture: NVRTC is the expensive half, and the whole
+/// process now shares one module anyway.
+type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
+static PTX: PtxCache = std::sync::Mutex::new(None);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,8 +1072,8 @@ mod tests {
             .collect()
     }
 
-    /// The probe's fixture: gate 512x2048 IQ3_XXS, up 512x2048 IQ4_XS,
-    /// down 2048x512 IQ4_XS.
+    /// One expert of the probe's shape: gate 512x2048 IQ3_XXS, up 512x2048
+    /// IQ4_XS, down 2048x512 IQ4_XS.
     fn probe_expert() -> (Qt, Qt, Qt) {
         const FF: usize = 512;
         const HIDDEN: usize = 2048;
@@ -429,6 +1085,25 @@ mod tests {
             mk(IQ4_XS, FF, HIDDEN, 0xE1A7_0002),
             mk(IQ4_XS, HIDDEN, FF, 0xE1A7_0003),
         )
+    }
+
+    /// `count` experts of the probe's shape, distinct data per expert.
+    fn probe_experts(count: usize) -> Vec<(Qt, Qt, Qt)> {
+        const FF: usize = 512;
+        const HIDDEN: usize = 2048;
+        let mk = |ty, rows, cols, seed| {
+            Qt::from_parts(ty, rows, cols, fixture(ty, rows, cols, seed)).unwrap()
+        };
+        (0..count)
+            .map(|i| {
+                let s = 0xE1A7_1000 + i as u64 * 16;
+                (
+                    mk(IQ3_XXS, FF, HIDDEN, s),
+                    mk(IQ4_XS, FF, HIDDEN, s + 1),
+                    mk(IQ4_XS, HIDDEN, FF, s + 2),
+                )
+            })
+            .collect()
     }
 
     /// CPU reference through the same `Qt` fixtures: `matvec_rows` for gate and
@@ -446,6 +1121,39 @@ mod tests {
         out
     }
 
+    /// Router-weighted CPU reference: picks applied in router order.
+    fn cpu_topk(experts: &[(Qt, Qt, Qt)], picks: &[(usize, f32)], x: &[f32]) -> Vec<f32> {
+        let hidden = experts[0].0.cols();
+        let mut out = vec![0.0f32; hidden];
+        for (e, w) in picks {
+            let (g, u, d) = &experts[*e];
+            for (o, y) in out.iter_mut().zip(cpu_expert(g, u, d, x)) {
+                *o += w * y;
+            }
+        }
+        out
+    }
+
+    /// Relative error of `got` against `expect`, scaled by the reference peak
+    /// so near-zero outputs are held to an absolute bound instead of an
+    /// impossible ratio.
+    fn rel_error(got: &[f32], expect: &[f32]) -> (f32, f32, usize) {
+        let norm = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let floor = 1e-3 * norm;
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        let mut worst = 0usize;
+        for (i, (g, c)) in got.iter().zip(expect).enumerate() {
+            let d = (g - c).abs();
+            if d > max_abs {
+                max_abs = d;
+                worst = i;
+            }
+            max_rel = max_rel.max(d / c.abs().max(floor));
+        }
+        (max_abs, max_rel, worst)
+    }
+
     /// The probe's hardware test: one expert, GPU vs the CPU SwiGLU, plus the
     /// device and NVRTC cost printed once.
     #[test]
@@ -460,30 +1168,16 @@ mod tests {
         let got = expert.run(&x).expect("gpu run");
         assert_eq!(got.len(), expect.len());
 
-        // Relative to the peak of the reference row, so near-zero outputs are
-        // held to an absolute bound instead of an impossible ratio.
-        let norm = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let floor = 1e-3 * norm;
-        let mut max_abs = 0.0f32;
-        let mut max_rel = 0.0f32;
-        let mut worst = 0usize;
-        for (i, (g, c)) in got.iter().zip(&expect).enumerate() {
-            let d = (g - c).abs();
-            if d > max_abs {
-                max_abs = d;
-                worst = i;
-            }
-            max_rel = max_rel.max(d / c.abs().max(floor));
-        }
+        let (max_abs, max_rel, worst) = rel_error(&got, &expect);
         println!(
-            "expert {} -> {} -> {}: max_abs {max_abs:.3e} (row {worst}) max_rel {max_rel:.3e} peak {norm:.3e}",
+            "expert {} -> {} -> {}: max_abs {max_abs:.3e} (row {worst}) max_rel {max_rel:.3e}",
             gate.cols(),
             gate.rows(),
             down.rows()
         );
         assert!(
             max_rel <= 1e-3,
-            "row {worst}: gpu {} cpu {} (max_abs {max_abs:.3e}, peak {norm:.3e})",
+            "row {worst}: gpu {} cpu {} (max_abs {max_abs:.3e})",
             got[worst],
             expect[worst]
         );
@@ -499,7 +1193,7 @@ mod tests {
         println!(
             "expert e2e: {:.1} us/call best of {reps}; resident {} packed bytes, budget {}",
             best * 1e6,
-            need - 4 * (3 * gate.cols() + gate.rows()),
+            expert.packed_bytes(),
             need
         );
     }
@@ -549,5 +1243,139 @@ mod tests {
         .unwrap();
         assert!(CudaExpert::bytes(&gate, &up, &q8).is_none());
         assert!(CudaExpert::new(&gate, &up, &q8, 1 << 30).is_err());
+    }
+
+    /// The registry contract: a routed top-8 matches the CPU reference bit for
+    /// bit in structure (same order, same weights), a budget too small to hold
+    /// one expert refuses the whole call, and a NaN weight is refused rather
+    /// than written into the row.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn registry_top8_matches_cpu() {
+        const TOPK: usize = 8;
+        let experts = probe_experts(TOPK);
+        let hidden = experts[0].0.cols();
+        let x = activation(5, hidden);
+        let weights = [0.31f32, 0.22, 0.16, 0.12, 0.08, 0.05, 0.04, 0.02];
+        let picks: Vec<(usize, f32)> = (0..TOPK).map(|e| (e, weights[e])).collect();
+        let expect = cpu_topk(&experts, &picks, &x);
+
+        let need = CudaExpert::bytes(&experts[0].0, &experts[0].1, &experts[0].2).unwrap();
+        let mut reg = CudaExpertRegistry::new(need * TOPK + (1 << 20)).expect("registry");
+        let lookup = |_b: u16, e: usize| {
+            experts
+                .get(e)
+                .map(|(g, u, d)| (g as &Qt, u as &Qt, d as &Qt))
+        };
+        let got = reg
+            .run_topk(0, &picks, &lookup, &x)
+            .expect("batched top-8 run");
+        assert_eq!(got.len(), hidden);
+        assert_eq!(reg.len(), TOPK, "every pick should be resident");
+
+        let (max_abs, max_rel, worst) = rel_error(&got, &expect);
+        println!(
+            "top-8 {} -> {} -> {}: max_abs {max_abs:.3e} (row {worst}) max_rel {max_rel:.3e}",
+            hidden,
+            experts[0].0.rows(),
+            hidden
+        );
+        assert!(
+            max_rel <= 1e-3,
+            "row {worst}: gpu {} cpu {} (max_abs {max_abs:.3e})",
+            got[worst],
+            expect[worst]
+        );
+
+        // Second call is all hits: no re-upload.
+        let stats = reg.stats();
+        assert_eq!(stats.uploads, TOPK as u64);
+        let _ = reg.run_topk(0, &picks, &lookup, &x).expect("warm run");
+        assert_eq!(reg.stats().uploads, TOPK as u64, "warm call re-uploaded");
+        assert!(reg.stats().hits >= TOPK as u64);
+
+        // Refusals.
+        let mut small = CudaExpertRegistry::new(need - 1).expect("registry");
+        assert!(small.run_topk(0, &picks, &lookup, &x).is_none());
+        assert!(small.is_refused(0, 0), "over-budget refusal not remembered");
+        assert_eq!(small.stats().uploads, 0);
+
+        let mut nan = CudaExpertRegistry::new(need * TOPK).expect("registry");
+        let bad: Vec<(usize, f32)> = vec![(0, 1.0), (1, f32::NAN)];
+        assert!(nan.run_topk(0, &bad, &lookup, &x).is_none());
+        assert_eq!(nan.stats().uploads, 0, "NaN weight reached the device");
+
+        // An expert the caller cannot supply is a miss, not a refusal.
+        let mut missing = CudaExpertRegistry::new(need * TOPK).expect("registry");
+        let absent: Vec<(usize, f32)> = vec![(0, 1.0), (TOPK + 3, 0.5)];
+        assert!(missing.run_topk(0, &absent, &lookup, &x).is_none());
+        assert!(!missing.is_refused(0, TOPK + 3));
+    }
+
+    /// Latency: batched top-8 on the device against the same work through
+    /// `matvec_rows` on every rayon worker. Prints the numbers the evidence
+    /// file records; asserts only that the device path is correct and faster
+    /// than 20 ms per call, so a slow/contended box does not fail the suite.
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn registry_top8_latency() {
+        use rayon::prelude::*;
+
+        const TOPK: usize = 8;
+        const REPS: usize = 20;
+        let experts = probe_experts(TOPK);
+        let hidden = experts[0].0.cols();
+        let x = activation(7, hidden);
+        let picks: Vec<(usize, f32)> = (0..TOPK).map(|e| (e, 1.0 / TOPK as f32)).collect();
+        let expect = cpu_topk(&experts, &picks, &x);
+
+        let need = CudaExpert::bytes(&experts[0].0, &experts[0].1, &experts[0].2).unwrap();
+        let mut reg = CudaExpertRegistry::new(need * TOPK * 4).expect("registry");
+        let lookup = |_b: u16, e: usize| {
+            experts
+                .get(e)
+                .map(|(g, u, d)| (g as &Qt, u as &Qt, d as &Qt))
+        };
+        // Warm-up: admission, PTX, first touch of every buffer.
+        let got = reg.run_topk(0, &picks, &lookup, &x).expect("warm-up run");
+        let (_, rel, _) = rel_error(&got, &expect);
+        assert!(rel <= 1e-3, "warm-up row disagrees with CPU: {rel:.3e}");
+
+        let mut gpu_best = f64::INFINITY;
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let _ = reg.run_topk(0, &picks, &lookup, &x).expect("gpu run");
+            gpu_best = gpu_best.min(t.elapsed().as_secs_f64());
+        }
+
+        let mut cpu_best = f64::INFINITY;
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let parts: Vec<Vec<f32>> = picks
+                .par_iter()
+                .map(|(e, _)| {
+                    let (g, u, d) = &experts[*e];
+                    cpu_expert(g, u, d, &x)
+                })
+                .collect();
+            let mut out = vec![0.0f32; hidden];
+            for (p, y) in picks.iter().zip(parts) {
+                for (o, v) in out.iter_mut().zip(y) {
+                    *o += p.1 * v;
+                }
+            }
+            cpu_best = cpu_best.min(t.elapsed().as_secs_f64());
+            std::hint::black_box(&out);
+        }
+
+        println!(
+            "top-8 latency: gpu {:.1} us, cpu rayon {:.1} us, speedup {:.2}x (threads {})",
+            gpu_best * 1e6,
+            cpu_best * 1e6,
+            cpu_best / gpu_best,
+            rayon::current_num_threads()
+        );
+        println!("registry stats: {:?}", reg.stats());
+        assert!(gpu_best * 1e3 < 20.0, "device top-8 slower than 20 ms");
     }
 }

@@ -166,8 +166,105 @@ pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -
     out
 }
 
-/// Collapse the streams to one hidden vector by their plain mean.
+/// [`mix`] for a chunk: `streams` holds `tokens` flattened streams, the result
+/// holds `tokens` hidden rows.
 ///
+/// The two projections (`down_inject`, then `up`) run as one matmul over the
+/// chunk, so each weight row is read once per chunk. Every dot is the same
+/// [`dot_row`](crate::quant::dot_row) the per-token [`mix`] uses, so the rows
+/// are bit-identical to calling `mix` once per token.
+pub fn mix_batch(cfg: &Qwen4Config, hc: &Hc, streams: &[f32], tokens: usize) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
+    assert_eq!(
+        streams.len(),
+        tokens * dim,
+        "hyper-connection chunk has the wrong length"
+    );
+    let mut xn = vec![0.0; tokens * dim];
+    for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
+        row.copy_from_slice(&norm_streams(cfg, hc, x));
+    }
+
+    let lowrank = lowrank(cfg, hc);
+    let mut lo = vec![0.0; tokens * lowrank];
+    hc.down_inject.matmul_rows(0, lowrank, &xn, tokens, &mut lo);
+    for v in lo.iter_mut() {
+        *v = silu(*v * inv);
+    }
+    let mut gate = vec![0.0; tokens * dim];
+    hc.up.matmul(&lo, tokens, &mut gate);
+
+    let mut out = vec![0.0; tokens * hidden];
+    for (t, o) in out.chunks_exact_mut(hidden).enumerate() {
+        let x = &xn[t * dim..(t + 1) * dim];
+        let g = &gate[t * dim..(t + 1) * dim];
+        for (x, g) in x.chunks_exact(hidden).zip(g.chunks_exact(hidden)) {
+            for (o, (x, g)) in o.iter_mut().zip(x.iter().zip(g)) {
+                *o += sigmoid(*g) * x;
+            }
+        }
+        for v in o.iter_mut() {
+            *v *= inv;
+        }
+    }
+    out
+}
+
+/// [`apply`] for a chunk: `streams` and `sublayer_out` hold `tokens` rows, the
+/// result holds the `tokens` updated streams.
+pub fn apply_batch(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    streams: &[f32],
+    sublayer_out: &[f32],
+    tokens: usize,
+) -> Vec<f32> {
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
+    let lowrank = lowrank(cfg, hc);
+    assert_eq!(
+        streams.len(),
+        tokens * dim,
+        "stream chunk has the wrong length"
+    );
+    assert_eq!(
+        sublayer_out.len(),
+        tokens * hidden,
+        "sublayer chunk has the wrong length"
+    );
+    assert_eq!(
+        hc.down_inject.rows(),
+        lowrank + hc_count,
+        "this hyper-connection has no inject rows to weight the sublayer output with"
+    );
+    let mut xn = vec![0.0; tokens * dim];
+    for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
+        row.copy_from_slice(&norm_streams(cfg, hc, x));
+    }
+    // One matmul for the whole chunk's per-stream inject logits.
+    let mut logits = vec![0.0; tokens * hc_count];
+    hc.down_inject
+        .matmul_rows(lowrank, hc_count, &xn, tokens, &mut logits);
+
+    let mut out = streams.to_vec();
+    for (t, o) in out.chunks_exact_mut(dim).enumerate() {
+        for (s, row) in o.chunks_exact_mut(hidden).enumerate() {
+            let w = 2.0 * sigmoid(logits[t * hc_count + s] * inv);
+            let b = &sublayer_out[t * hidden..(t + 1) * hidden];
+            for (o, b) in row.iter_mut().zip(b) {
+                *o += w * b;
+            }
+        }
+    }
+    out
+}
+
+/// Collapse the streams to one hidden vector by their plain mean.
 /// The reference's weighted reduction is [`mix`] (it needs the hyper-connection
 /// weights); this mean is the collapse for a consumer that reads a single
 /// hidden row per token, e.g. an exported layer input.

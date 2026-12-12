@@ -252,7 +252,10 @@ impl ModelState {
         if !self.tokens.is_empty() {
             return Err("cannot migrate a live sequence".into());
         }
-        let ctx = self.capacity;
+        // CudaAttn kernels want a power-of-two context; round the capacity
+        // up (its KV buffers are sized for the rounded value, positions
+        // only ever reach the true capacity).
+        let ctx = self.capacity.next_power_of_two().max(2);
         let mut plans = vec![];
         for (i, layer) in model.layers.iter().take(self.layers.len()).enumerate() {
             if !matches!(self.layers[i], LayerState::Attention(_)) {
@@ -450,6 +453,195 @@ pub fn forward_with_stages(
 /// Advance all state without computing unused prompt logits.
 pub fn prefill_token(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelState) {
     step(model, token, pos, st, None, false);
+}
+
+/// The chunk length [`prefill_tokens`] uses unless `SPILE_PREFILL_CHUNK` says
+/// otherwise.
+pub const PREFILL_CHUNK: usize = 64;
+
+/// Advance the state over a whole prompt, chunk by chunk, and return the
+/// logits of the last token of `tokens` (empty when `tokens` is empty).
+///
+/// This is the batched form of calling [`prefill_token`] per token: the
+/// sequence-independent projections (the hyper-connection mix/apply down and up
+/// projections, the MoE router and the shared expert, and the delta/attention
+/// projections that only see the block input) run as a matmul over the chunk's
+/// rows, so each weight row is read from the page cache once per chunk instead
+/// of once per token. Everything that carries state across tokens stays
+/// sequential and in order: the PLE window and short conv, the DeltaNet conv
+/// history and delta-rule state, the KV append and rope, and each token's own
+/// expert picks.
+///
+/// The structure is layer-outer / token-inner, which is what makes the batching
+/// legal: at layer `i` the input of every chunk token is already final, because
+/// layer `i` runs for all of them before layer `i + 1` starts, and each token
+/// keeps its own stream buffer through the chunk.
+///
+/// Every batch projection is the same `dot_row` the per-token path calls, with
+/// the same per-token operand order, so the resulting state and logits are
+/// bit-identical to the sequential path (see `chunked_prefill_matches_sequential`
+/// in this module's tests).
+///
+/// MTP drafting is per token and position-sensitive, so a state with a draft
+/// head falls back to the sequential path (the draft is off in `spile serve`).
+pub fn prefill_tokens(
+    model: &Qwen4Model,
+    tokens: &[u32],
+    start_pos: usize,
+    st: &mut ModelState,
+) -> Vec<f32> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let cfg = &model.cfg;
+    if st.failed {
+        return Vec::new();
+    }
+    if st.draft.is_some() {
+        let (head, tail) = tokens.split_at(tokens.len() - 1);
+        for (i, &token) in head.iter().enumerate() {
+            prefill_token(model, token, start_pos + i, st);
+            if st.failed {
+                return Vec::new();
+            }
+        }
+        return forward(model, tail[0], start_pos + tokens.len() - 1, st);
+    }
+    assert_eq!(
+        st.layers.len(),
+        model.layers.len().saturating_sub(cfg.n_nextn),
+        "the state belongs to another model"
+    );
+    let chunk = std::env::var("SPILE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(PREFILL_CHUNK);
+    let hidden = cfg.hidden;
+    let hc_dim = cfg.hc_count * hidden;
+    let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
+    let window = cfg.ple_ngram.max(1);
+    let prof = std::env::var_os("SPILE_PROFILE").is_some();
+    // A speculative first-block prefix belongs to a projecting step; prefill
+    // never projects, so it is dropped (it is only a saved recomputation).
+    st.prefix = None;
+
+    let mut logits = Vec::new();
+    let mut history = st.tokens.clone();
+    let chunks = tokens.len().div_ceil(chunk);
+    for (ci, part) in tokens.chunks(chunk).enumerate() {
+        let base = start_pos + ci * chunk;
+        let n = part.len();
+        assert!(base + n <= st.capacity, "position past the context");
+        // The PLE window of every token of the chunk, oldest first (the window
+        // `step` would have left in `st.tokens` after pushing each token).
+        let mut windows: Vec<Vec<u32>> = Vec::with_capacity(n);
+        for &token in part {
+            assert!((token as usize) < cfg.vocab, "token id past the vocabulary");
+            if history.len() == window {
+                history.remove(0);
+            }
+            history.push(token);
+            windows.push(history.clone());
+        }
+
+        // The embedding row of every chunk token, repeated per stream.
+        let mut streams = vec![0.0f32; n * hc_dim];
+        let mut emb = vec![0.0f32; hidden];
+        for (j, &token) in part.iter().enumerate() {
+            model.token_embd.row(token as usize, &mut emb);
+            for s in streams[j * hc_dim..(j + 1) * hc_dim].chunks_exact_mut(hidden) {
+                s.copy_from_slice(&emb);
+            }
+        }
+
+        // Every block, in order: the chunk rows of a layer are all final before
+        // the next layer reads them.
+        for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
+            let t_attn = prof.then(Instant::now);
+            if cfg.ple_layers.contains(&(i as u32)) {
+                for j in 0..n {
+                    let delta = ple::forward(
+                        cfg,
+                        &model.ple,
+                        &windows[j],
+                        &streams[j * hc_dim..(j + 1) * hc_dim],
+                        base + j,
+                        &mut st.ple_conv,
+                    );
+                    for (s, d) in streams[j * hc_dim..(j + 1) * hc_dim].iter_mut().zip(&delta) {
+                        *s += d;
+                    }
+                }
+            }
+
+            let x = hc::mix_batch(cfg, &layer.hc_attn, &streams, n);
+            let mut y = vec![0.0f32; n * hidden];
+            for j in 0..n {
+                let xj = &x[j * hidden..(j + 1) * hidden];
+                let pos = base + j;
+                let out = match (&mut st.layers[i], cfg.layer_kind(i)) {
+                    #[cfg(feature = "gpu")]
+                    (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
+                        plan.run(layer.linear.as_ref().unwrap(), xj)
+                    }
+                    #[cfg(feature = "cuda")]
+                    (LayerState::Cuda(plan), LayerKind::Recurrent) => {
+                        plan.run(layer.linear.as_ref().unwrap(), xj)
+                    }
+                    #[cfg(feature = "cuda")]
+                    (LayerState::CudaAttn(plan), LayerKind::Attention) => plan.step(xj, pos),
+                    (LayerState::Attention(cache), LayerKind::Attention) => {
+                        let w = layer
+                            .full
+                            .as_ref()
+                            .expect("an attention block has full-attention weights");
+                        Some(attention::forward(cfg, w, xj, pos, cache))
+                    }
+                    (LayerState::Recurrent(state), LayerKind::Recurrent) => {
+                        let w = layer
+                            .linear
+                            .as_ref()
+                            .expect("a recurrent block has DeltaNet weights");
+                        Some(deltanet::forward(cfg, w, xj, state))
+                    }
+                    _ => unreachable!("the layer state and the layer kind disagree"),
+                };
+                let Some(out) = out else {
+                    st.failed = true;
+                    return Vec::new();
+                };
+                y[j * hidden..(j + 1) * hidden].copy_from_slice(&out);
+            }
+            streams = hc::apply_batch(cfg, &layer.hc_attn, &streams, &y, n);
+
+            let t_ffn = prof.then(Instant::now);
+            let x = hc::mix_batch(cfg, &layer.hc_ffn, &streams, n);
+            let y = moe::forward_chunk(cfg, &layer.moe, &x, n, &mut st.expert_cache, i as u16);
+            streams = hc::apply_batch(cfg, &layer.hc_ffn, &streams, &y, n);
+            if let (Some(t0), Some(t1)) = (t_attn, t_ffn) {
+                let now = Instant::now();
+                let mut t = times().lock().unwrap();
+                t[0] += (t1 - t0).as_secs_f64();
+                t[1] += (now - t1).as_secs_f64();
+            }
+        }
+
+        // Only the last token of the prompt needs a projection: it is what the
+        // caller samples the first generated token from.
+        if ci + 1 == chunks {
+            let t_head = prof.then(Instant::now);
+            let last = &streams[(n - 1) * hc_dim..n * hc_dim];
+            let x = hc::mix(cfg, &model.output_hc, last);
+            logits = vec![0.0f32; cfg.vocab];
+            model.output.matvec(&x, &mut logits);
+            if let Some(t0) = t_head {
+                times().lock().unwrap()[2] += t0.elapsed().as_secs_f64();
+            }
+        }
+    }
+    st.tokens = history;
+    logits
 }
 
 fn step(
@@ -696,6 +888,71 @@ mod tests {
         assert_eq!(forward(&m, 2, 2, &mut a), forward(&m, 2, 2, &mut b));
     }
 
+    /// The correctness gate for chunked prefill: a prompt longer than one chunk
+    /// run through [`prefill_tokens`] must leave exactly the state and the
+    /// next-token logits that the per-token `prefill_token` loop leaves.
+    #[test]
+    fn chunked_prefill_matches_sequential() {
+        let m = model();
+        // 70 tokens is more than one default chunk, so the chunk boundary (and
+        // the position bookkeeping across it) is exercised.
+        let prompt: Vec<u32> = (0..70).map(|i| (i * 3 % 4) as u32).collect();
+        let ctx = 96;
+        let last = prompt.len() - 1;
+
+        let mut seq = ModelState::new(&m, ctx);
+        for (pos, &token) in prompt[..last].iter().enumerate() {
+            prefill_token(&m, token, pos, &mut seq);
+        }
+        let want = forward(&m, prompt[last], last, &mut seq);
+
+        let mut chunked = ModelState::new(&m, ctx);
+        let got = prefill_tokens(&m, &prompt, 0, &mut chunked);
+
+        assert_eq!(
+            want, got,
+            "the chunked prefill logits differ from the sequential ones"
+        );
+        // The carry-over state the next decode step reads must agree too.
+        assert_eq!(
+            recurring(&seq, 0),
+            recurring(&chunked, 0),
+            "the DeltaNet state after a chunked prefill differs"
+        );
+        assert_eq!(
+            recurring(&seq, 2),
+            recurring(&chunked, 2),
+            "the second DeltaNet block's state differs"
+        );
+        assert_eq!(attn_len(&seq, 1), prompt.len());
+        assert_eq!(attn_len(&chunked, 1), prompt.len());
+
+        // ... and so must the step after it, which is the real gate.
+        let a = forward(&m, 3, prompt.len(), &mut seq);
+        let b = forward(&m, 3, prompt.len(), &mut chunked);
+        assert_eq!(a, b, "the decode step after a chunked prefill differs");
+    }
+
+    /// A prefill interrupted mid-prompt must be resumable: chunking a prompt at
+    /// an arbitrary split point is the same as prefilling the two halves.
+    #[test]
+    fn chunked_prefill_resumes_at_an_offset() {
+        let m = model();
+        let prompt: Vec<u32> = (0..41).map(|i| (i * 5 % 4) as u32).collect();
+        let mut whole = ModelState::new(&m, 64);
+        let want = prefill_tokens(&m, &prompt, 0, &mut whole);
+
+        let mut split = ModelState::new(&m, 64);
+        prefill_tokens(&m, &prompt[..17], 0, &mut split);
+        let got = prefill_tokens(&m, &prompt[17..], 17, &mut split);
+        assert_eq!(want, got, "a resumed chunked prefill differs");
+        assert_eq!(
+            recurring(&whole, 0),
+            recurring(&split, 0),
+            "the resumed DeltaNet state differs"
+        );
+    }
+
     /// A tiny but complete shape: hidden 4, 2 hyper-connection streams of
     /// lowrank 2, DeltaNet heads of width 2, one attention head of width 2,
     /// 2 experts of 2 rows, PLE at block 1 with one n-gram head.
@@ -839,7 +1096,12 @@ mod tests {
 
     /// A complete model over [`cfg`] with small non-zero F32 weights.
     fn model() -> Qwen4Model {
-        let cfg = cfg();
+        model_with(cfg())
+    }
+
+    /// As [`model`], over a supplied config (so a test can vary the layer kinds
+    /// or the per-layer compress ratios and get weights that match).
+    fn model_with(cfg: Qwen4Config) -> Qwen4Model {
         let layers = (0..cfg.n_layers)
             .map(|i| {
                 let (full, linear) = match cfg.layer_kind(i) {
@@ -1047,22 +1309,121 @@ mod tests {
         assert!(worst < 5e-3, "logits diverged by {worst:.3e}");
     }
 
-    /// A sparse-indexer config keeps its attention on the CPU: `CudaAttn`
-    /// refuses those shapes, so placement must report that nothing fits rather
-    /// than run dense device attention beside a sparse CPU reference.
+    /// A sparse-indexer config is only placeable when every attention layer agrees
+    /// on its compress ratio: `CudaAttn` now reproduces `select_tokens` on the
+    /// device, so uniform sparse shapes are accepted and mixed ones are refused
+    /// (the device state holds one ratio for the whole model).
+    ///
+    /// This is the pure shape check `CudaAttn::bytes` makes, so it needs no
+    /// device; the device-free `offload_cuda_attention` refusal for a mixed
+    /// config follows from the same `None`.
     #[cfg(feature = "cuda")]
     #[test]
-    fn sparse_indexer_attention_is_not_placed_on_cuda() {
-        let mut model = model();
-        model.cfg.compress_ratios = vec![8, 1, 1];
-        let mut st = ModelState::new(&model, model.cfg.ctx);
-        let err = st
-            .offload_cuda_attention(&model, 256 << 20)
-            .expect_err("a sparse indexer config must not be placed");
-        assert!(err.contains("no attention block fits"), "{err}");
+    fn mixed_compress_ratios_are_refused_by_the_cuda_attention_plan() {
+        // Two attention blocks (0 and 1) and one recurrent block (2).
+        let mixed = Qwen4Config {
+            recurrent: vec![false, false, true],
+            compress_ratios: vec![8, 4, 1],
+            ..cfg()
+        };
+        let model = model_with(mixed);
+        let layer = model.layers[1]
+            .full
+            .as_ref()
+            .expect("layer 1 is an attention block");
+        assert!(
+            crate::cuda_attention::CudaAttn::bytes(&model.cfg, layer, model.cfg.ctx).is_none(),
+            "a mixed-ratio config must not be planned for the device"
+        );
+
+        // The same shape with one ratio everywhere is representable: the
+        // device attends exactly the keys `select_tokens` selects.
+        let uniform = model_with(Qwen4Config {
+            recurrent: vec![false, false, true],
+            compress_ratios: vec![8, 8, 1],
+            ..cfg()
+        });
+        let layer = uniform.layers[1]
+            .full
+            .as_ref()
+            .expect("layer 1 is an attention block");
+        assert!(
+            crate::cuda_attention::CudaAttn::bytes(&uniform.cfg, layer, uniform.cfg.ctx).is_some(),
+            "a uniform-ratio sparse config is placeable"
+        );
+
+        // And a device-free state still keeps its CPU caches when the plan
+        // refuses: no migration happens without CUDA being asked.
+        let st = ModelState::new(&model, model.cfg.ctx);
         assert!(
             matches!(st.layers[1], LayerState::Attention(_)),
-            "layer 1 must still be a CPU attention cache"
+            "layer 1 starts as a CPU attention cache"
+        );
+    }
+
+    /// Prompt-processing wall time: sequential `prefill_token` per token versus
+    /// [`prefill_tokens`], on a real checkpoint.
+    ///
+    /// Ignored by default because it needs a GGUF. Run it with the checkpoint
+    /// named in the environment:
+    ///
+    /// ```text
+    /// SPILE_CHUNK_BENCH_MODEL=/path/to/Qwen4-35B-A3B-IQ3_XXS.gguf \
+    /// SPILE_CHUNK_BENCH_TOKENS=4096 \
+    ///   cargo test --release --lib chunked_prefill_bench -- --ignored --nocapture
+    /// ```
+    ///
+    /// It prints both wall times, the ratio, and the max abs logit difference
+    /// between the two paths (which is 0 when they agree bit for bit).
+    #[test]
+    #[ignore = "needs a checkpoint in SPILE_CHUNK_BENCH_MODEL"]
+    fn chunked_prefill_bench() {
+        use crate::gguf::GgufFile;
+        let Ok(path) = std::env::var("SPILE_CHUNK_BENCH_MODEL") else {
+            eprintln!("chunked_prefill_bench: SPILE_CHUNK_BENCH_MODEL unset, skipping");
+            return;
+        };
+        let n: usize = std::env::var("SPILE_CHUNK_BENCH_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        let file = GgufFile::open(std::path::Path::new(&path)).expect("open the checkpoint");
+        let g = file.parse().expect("parse the checkpoint");
+        let model = Qwen4Model::load(&g, Some(file.mapping())).expect("bind the checkpoint");
+        let ctx = n + 8;
+        let prompt: Vec<u32> = (0..n)
+            .map(|i| (i * 7919 % (model.cfg.vocab - 1)) as u32)
+            .collect();
+
+        let mut seq = ModelState::new(&model, ctx);
+        let t0 = Instant::now();
+        for (pos, &token) in prompt[..n - 1].iter().enumerate() {
+            prefill_token(&model, token, pos, &mut seq);
+        }
+        let want = forward(&model, prompt[n - 1], n - 1, &mut seq);
+        let sequential = t0.elapsed().as_secs_f64();
+
+        let mut chunked = ModelState::new(&model, ctx);
+        let t1 = Instant::now();
+        let got = prefill_tokens(&model, &prompt, 0, &mut chunked);
+        let batched = t1.elapsed().as_secs_f64();
+
+        let worst = want
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "prefill {n} tokens: sequential {sequential:.3}s ({:.1} ms/token), \
+             chunked {batched:.3}s ({:.1} ms/token), speedup {:.2}x, {}",
+            sequential * 1e3 / n as f64,
+            batched * 1e3 / n as f64,
+            sequential / batched,
+            if worst == 0.0 {
+                "logits bit-identical".to_string()
+            } else {
+                format!("max |dlogit| {worst:.3e}")
+            }
         );
     }
 }

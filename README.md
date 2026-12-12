@@ -208,7 +208,17 @@ end-to-end it currently falls back to CPU there (dense fixtures measure
 15-38x). The CUDA expert MoE wiring was reverted on the same evidence:
 correct and token-identical, but 15-30% slower decode on the RTX 3050
 (per-expert context/launch overhead); it returns only as a batched
-top-k launch design.
+top-k launch design. Wave 6 added the sparse path itself (pooled-key
+scoring/selection on device, matching CPU `select_tokens` to ~1e-6):
+placement now succeeds on the real checkpoint (10 resident layers,
+token-identical), though end-to-end gain is within noise under load —
+the isolated step measures 0.47ms vs 7.2ms CPU. The expert registry was
+rebuilt as one shared-context batched dispatch (local 1.4-2.4x vs rayon,
+remote 3050 0.44-0.51x: kernel-throughput-bound at ~7.6 GB/s, not
+dispatch-bound) and stays unwired until kernels are bandwidth-optimized.
+Chunked prefill landed bit-identical to sequential but measured 0.65x on
+the contended 3050 (expert traffic dominates and cannot batch), so it
+stays unwired pending a clean remeasure.
 
 ## Serving
 
