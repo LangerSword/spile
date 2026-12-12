@@ -191,6 +191,15 @@ still trails warm CPU on the 3050 (4.18 vs ~5.0 tok/s) — per-layer launch
 and copy overhead at idle clocks. The Vulkan Delta got the same two-phase
 submission split (`run_overlapped`); measured overlap there is zero — the
 CPU factor matvec starves the submission path instead of hiding under it.
+Wave 4 root-caused that: the factors were never submission-bound — the F32
+`beta_alpha` dot itself ran one dequantize call per multiply (115-930 us for
+a 16-64 KiB row). An unrolled one-element-block fast path in `dot_row`
+(F32/F16/BF16) cut it 47x and lifted warm CPU decode on the 3050 from
+~5.0 to 6.76 tok/s. Two more CUDA modules landed wired-but-unintegrated:
+`cuda_attention` (device-resident KV + GQA core, 15-38x the CPU attention
+step in isolation on both GPUs; sparse-indexer configs are rejected to CPU
+fallback) and `cuda_expert` (resident batched SwiGLU, bit-exact fixtures).
+Block wiring for both is the next wave.
 
 ## Roadmap
 

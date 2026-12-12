@@ -3,7 +3,11 @@ pub mod cache;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(feature = "cuda")]
+pub mod cuda_attention;
+#[cfg(feature = "cuda")]
 pub mod cuda_delta;
+#[cfg(feature = "cuda")]
+pub mod cuda_expert;
 pub mod gguf;
 #[cfg(feature = "gpu")]
 mod gpu;

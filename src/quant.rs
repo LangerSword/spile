@@ -310,6 +310,32 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             _ => {}
         }
     }
+    // One-element blocks (F32/F16/BF16) would otherwise pay a dequantize
+    // call plus bounds checks per multiply -- the beta_alpha and router
+    // matvecs measured 47x slower that way. Unroll eight at a time.
+    if matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+        let conv = |bytes: &[u8]| -> f32 {
+            match ty {
+                GgmlType::F32 => f32::from_le_bytes(bytes.try_into().unwrap()),
+                GgmlType::F16 => half::f16::from_le_bytes(bytes.try_into().unwrap()).to_f32(),
+                _ => f32::from_bits((u16::from_le_bytes(bytes.try_into().unwrap()) as u32) << 16),
+            }
+        };
+        let step = ty.block().1;
+        let mut acc = [0f32; 8];
+        let mut done = 0;
+        for (wb, xb) in row.chunks_exact(step * 8).zip(x.as_chunks::<8>().0.iter()) {
+            for k in 0..8 {
+                acc[k] += conv(&wb[k * step..(k + 1) * step]) * xb[k];
+            }
+            done += 8;
+        }
+        let mut sum: f32 = acc.iter().sum();
+        for (i, &xv) in x[done..].iter().enumerate() {
+            sum += conv(&row[(done + i) * step..(done + i + 1) * step]) * xv;
+        }
+        return sum;
+    }
     let (be, bb) = ty.block();
     let mut sum = 0.0;
     for b in 0..x.len() / be {
