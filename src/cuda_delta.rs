@@ -30,6 +30,24 @@ const BETA_BLOCK: u32 = 256;
 /// The projection grid is capped; the kernel strides over rows.
 const MAX_GRID: u32 = 65535;
 
+/// Threads for the fused update+gate block: eight warps, one state row each,
+/// so a head's D rows are a few strides apart instead of D blocks.
+const FUSED_BLOCK: u32 = 256;
+
+/// The specialization for `kind`, or the runtime-kind kernel when this module
+/// has no variant for it.
+fn pick<'a>(
+    table: &'a [Option<CudaFunction>],
+    kind: i32,
+    fallback: &'a CudaFunction,
+) -> &'a CudaFunction {
+    usize::try_from(kind)
+        .ok()
+        .and_then(|k| table.get(k))
+        .and_then(|f| f.as_ref())
+        .unwrap_or(fallback)
+}
+
 /// Which `spile_weight` arm the kernel should take, matching `head.wgsl`'s KIND.
 fn kind_of(t: GgmlType) -> Result<i32, String> {
     Ok(match t {
@@ -47,11 +65,22 @@ fn kind_of(t: GgmlType) -> Result<i32, String> {
 /// scratch the chain needs, all in device memory for the life of the sequence.
 pub struct CudaDelta {
     stream: Arc<CudaStream>,
+    /// The projection kernel with a runtime `kind`: the fallback, and the
+    /// "before" side of the bench.
     matvec: CudaFunction,
+    /// `spile_delta_matvec_k<KIND>`: the same kernel with the quant kind
+    /// folded in at compile time, so the per-element branch is gone. Indexed
+    /// by KIND; a missing symbol leaves that kind on the generic kernel.
+    matvec_k: [Option<CudaFunction>; 6],
     beta: CudaFunction,
+    beta_k: [Option<CudaFunction>; 6],
     conv: CudaFunction,
+    /// The split delta-rule and gated-norm kernels: the fallback when the fused
+    /// kernel is unavailable, and the "before" side of the bench.
     update: CudaFunction,
     gate: CudaFunction,
+    /// Delta rule + gated norm in one launch, one block per value head.
+    update_gate: Option<CudaFunction>,
     /// Packed `qkv_gate` (rows x hidden) and `ssm_out` (hidden x value_dim).
     qkv_w: CudaSlice<u8>,
     out_w: CudaSlice<u8>,
@@ -207,6 +236,18 @@ impl CudaDelta {
         let conv = func("spile_delta_conv")?;
         let update = func("spile_delta_update")?;
         let gate = func("spile_delta_gate")?;
+        // The compile-time-KIND variants. Absent symbols just keep that kind on
+        // the generic kernel, so an older image still runs.
+        let optional = |name: &str| module.load_function(name).ok();
+        let mut matvec_k: [Option<CudaFunction>; 6] = Default::default();
+        let mut beta_k: [Option<CudaFunction>; 6] = Default::default();
+        for (k, slot) in matvec_k.iter_mut().enumerate() {
+            *slot = optional(&format!("spile_delta_matvec_k{k}"));
+        }
+        for (k, slot) in beta_k.iter_mut().enumerate() {
+            *slot = optional(&format!("spile_delta_beta_k{k}"));
+        }
+        let update_gate = optional("spile_delta_update_gate");
 
         let upload = |bytes: &[u8]| {
             stream
@@ -276,10 +317,13 @@ impl CudaDelta {
         Ok(Self {
             stream,
             matvec,
+            matvec_k,
             beta,
+            beta_k,
             conv,
             update,
             gate,
+            update_gate,
             qkv_w,
             out_w,
             ba_w,
@@ -339,10 +383,20 @@ impl CudaDelta {
         self.upload(w, x)?;
         self.stage_proj()?;
         self.stage_conv()?;
-        self.stage_update()?;
-        self.stage_gate()?;
+        self.stage_delta()?;
         self.stage_out()?;
         self.readback()
+    }
+
+    /// 3+4. The delta rule and the gated norm: one fused launch (one block per
+    /// value head) when the module carries it, else the two split kernels.
+    fn stage_delta(&mut self) -> Result<(), String> {
+        if self.update_gate.is_some() {
+            self.stage_update_gate()
+        } else {
+            self.stage_update()?;
+            self.stage_gate()
+        }
     }
 
     /// Push the activation and the per-token beta/alpha factors down to the
@@ -371,7 +425,8 @@ impl CudaDelta {
                 self.ba_kind,
                 v as i32,
             );
-            let mut launch = stream.launch_builder(&self.beta);
+            let f = pick(&self.beta_k, self.ba_kind, &self.beta);
+            let mut launch = stream.launch_builder(f);
             launch
                 .arg(bw)
                 .arg(&self.x)
@@ -399,34 +454,74 @@ impl CudaDelta {
         Ok(())
     }
 
-    /// 1. `proj = qkv_gate @ x`, byte-addressed like `cuda.rs`.
+    /// Step 1, `proj = qkv_gate @ x`, byte-addressed like `cuda.rs`. The
+    /// KIND-specific instantiation is picked once here, so the row loop has no
+    /// branch on the quant kind at all.
     fn stage_proj(&mut self) -> Result<(), String> {
+        self.launch_matvec(false, false)
+    }
+
+    /// The generic (runtime-kind) projection, kept for the bench's before/after
+    /// and as the reference the specialized kernel is checked against.
+    #[cfg(test)]
+    fn stage_proj_generic(&mut self) -> Result<(), String> {
+        self.launch_matvec(false, true)
+    }
+
+    /// `qkv_gate @ x` into `proj`, or `ssm_out @ value` into `y` when `out`.
+    /// `generic` forces the runtime-kind kernel.
+    fn launch_matvec(&mut self, out: bool, generic: bool) -> Result<(), String> {
+        let (rows_total, cols, row_bytes, kind) = if out {
+            (
+                self.out_rows,
+                self.v * self.d,
+                self.out_row_bytes,
+                self.out_kind,
+            )
+        } else {
+            (
+                self.qkv_rows,
+                self.hidden,
+                self.qkv_row_bytes,
+                self.qkv_kind,
+            )
+        };
+        // Chosen once per launch: the row loop itself has no kind in it.
+        let f = if generic {
+            &self.matvec
+        } else {
+            pick(&self.matvec_k, kind, &self.matvec)
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (
+                rows_total.div_ceil(WARPS).min(MAX_GRID as usize) as u32,
+                1,
+                1,
+            ),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols, rows) = (cols as i32, rows_total as i32);
         let stream = self.stream.clone();
-        {
-            let cfg = LaunchConfig {
-                grid_dim: (
-                    (self.qkv_rows.div_ceil(WARPS)).min(MAX_GRID as usize) as u32,
-                    1,
-                    1,
-                ),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let (cols, rows) = (self.hidden as i32, self.qkv_rows as i32);
-            let (row_bytes, kind) = (self.qkv_row_bytes, self.qkv_kind);
-            let mut launch = stream.launch_builder(&self.matvec);
-            launch
-                .arg(&self.qkv_w)
-                .arg(&self.x)
-                .arg(&mut self.proj)
-                .arg(&cols)
-                .arg(&row_bytes)
-                .arg(&kind)
-                .arg(&rows);
-            // SAFETY: grid, block and every argument match the kernel signature
-            // and the buffers were sized from the same shapes.
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
-        }
+        // The weight buffer and the output buffer are distinct fields, but both
+        // are borrowed here, so take the raw pair the launch needs.
+        let (w, out_buf, x) = if out {
+            (&self.out_w, &mut self.y, &self.value)
+        } else {
+            (&self.qkv_w, &mut self.proj, &self.x)
+        };
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(out_buf)
+            .arg(&cols)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows);
+        // SAFETY: grid, block and every argument match the kernel signature and
+        // the buffers were sized from the same shapes.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
 
@@ -482,6 +577,42 @@ impl CudaDelta {
         Ok(())
     }
 
+    /// 3+4 fused: the delta rule and the gated norm in one launch, one block per
+    /// value head, so the head-wide RMS never needs a separate kernel.
+    fn stage_update_gate(&mut self) -> Result<(), String> {
+        let (d, k, v, t, eps) = (self.d, self.k, self.v, self.t, self.eps);
+        let stream = self.stream.clone();
+        let f = self
+            .update_gate
+            .as_ref()
+            .ok_or("no fused update+gate kernel")?;
+        let cfg = LaunchConfig {
+            grid_dim: (v as u32, 1, 1),
+            block_dim: (FUSED_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (dd, kk, vv, cc, tt) = (d as i32, k as i32, v as i32, self.conv_dim as i32, t as i32);
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(&self.qkv)
+            .arg(&mut self.state)
+            .arg(&self.factors)
+            .arg(&self.proj)
+            .arg(&self.params)
+            .arg(&mut self.value)
+            .arg(&dd)
+            .arg(&kk)
+            .arg(&vv)
+            .arg(&cc)
+            .arg(&tt)
+            .arg(&eps);
+        // SAFETY: one block per value head, `d` threads' worth of rows handled by
+        // `FUSED_BLOCK / 32` warps, and `d <= 256` so the shared row buffer holds
+        // the whole head; the buffers were sized from the same shapes.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
     /// 4. Gated RMS norm per value head, in place.
     fn stage_gate(&mut self) -> Result<(), String> {
         let (d, v, t, eps) = (self.d, self.v, self.t, self.eps);
@@ -507,34 +638,9 @@ impl CudaDelta {
         Ok(())
     }
 
-    /// 5. `y = ssm_out @ value`.
+    /// 5. `y = ssm_out @ value`, through the Q8_0 specialization.
     fn stage_out(&mut self) -> Result<(), String> {
-        let (d, v) = (self.d, self.v);
-        let stream = self.stream.clone();
-        {
-            let cfg = LaunchConfig {
-                grid_dim: (
-                    (self.out_rows.div_ceil(WARPS)).min(MAX_GRID as usize) as u32,
-                    1,
-                    1,
-                ),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let (cols, rows) = ((v * d) as i32, self.out_rows as i32);
-            let (row_bytes, kind) = (self.out_row_bytes, self.out_kind);
-            let mut launch = stream.launch_builder(&self.matvec);
-            launch
-                .arg(&self.out_w)
-                .arg(&self.value)
-                .arg(&mut self.y)
-                .arg(&cols)
-                .arg(&row_bytes)
-                .arg(&kind)
-                .arg(&rows);
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
-        }
-        Ok(())
+        self.launch_matvec(true, false)
     }
 
     /// Pull the block's output row back and reject a non-finite one.
@@ -1048,6 +1154,9 @@ mod tests {
             stage!("proj", m, {
                 let _ = gpu.stage_proj();
             });
+            stage!("proj:gen", m, {
+                let _ = gpu.stage_proj_generic();
+            });
             stage!("conv", m, {
                 let _ = gpu.stage_conv();
             });
@@ -1056,6 +1165,9 @@ mod tests {
             });
             stage!("gate", m, {
                 let _ = gpu.stage_gate();
+            });
+            stage!("upd+gate", m, {
+                let _ = gpu.stage_update_gate();
             });
             stage!("out", m, {
                 let _ = gpu.stage_out();

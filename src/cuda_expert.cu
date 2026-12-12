@@ -56,22 +56,43 @@ __device__ __forceinline__ void load_x32(const float * __restrict__ x, int base,
     for (int i = 0; i < 8; ++i) v[i] = __ldg(p + i);
 }
 
-// One 32-value sub-group of an IQ3_XXS row: 8 grid bytes at b+2+grp*8, and the
-// 4-bit scale plus four 7-bit sign masks in the 4-byte aux at b+66+grp*4.
-// Weights stay byte-addressed on purpose (see `load_x32`); only `d` is a u16
-// load, which is safe because a block base is always 2-byte aligned.
-__device__ __forceinline__ float iq3_group(
-    const unsigned char * __restrict__ w, long long blk, int grp,
+// Weight loads, templated on where the bytes live. `SM == false` is the
+// original path: the bytes come from the packed global slab and `__ldg` is a
+// read-only-cache hint. `SM == true` reads the same bytes out of the staged
+// copy in shared memory -- `__ldg` is only defined for global addresses, so
+// that arm must be a plain load. Values are identical either way; only the
+// address space changes.
+template <bool SM>
+__device__ __forceinline__ unsigned int ld8(const unsigned char * p)
+{
+    return SM ? (unsigned int)*p : (unsigned int)__ldg(p);
+}
+
+// A block base is 2-byte aligned in the slab (98-byte IQ3 stride) and 2-byte
+// aligned in the staged row, so a u16 load is legal in both arms.
+template <bool SM>
+__device__ __forceinline__ unsigned int ld16(const unsigned char * p)
+{
+    return SM ? (unsigned int)*(const unsigned short *)p
+              : (unsigned int)__ldg((const unsigned short *)p);
+}
+
+// One 32-value sub-group of an IQ3_XXS block: 8 grid bytes at b+2+grp*8, and
+// the 4-bit scale plus four 7-bit sign masks in the 4-byte aux at b+66+grp*4.
+// `b` is the block base (98*blk into the row), not the row base: the staged
+// and the global path differ only in which pointer that is, so the decoder is
+// written once and instantiated per address space.
+template <bool SM>
+__device__ __forceinline__ float iq3_group_t(
+    const unsigned char * __restrict__ b, int grp,
     const float * __restrict__ x, int base)
 {
-    const unsigned char * b = w + blk * 98;
     float4 xv[8];
     load_x32(x, base, xv);
-    const unsigned int dw = (unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b));
-    const float d = h2f(dw);
+    const float d = h2f(ld16<SM>(b));
     const unsigned char * ap = b + 66 + 4 * grp;
-    const unsigned int aux = (unsigned int)ap[0] | ((unsigned int)ap[1] << 8)
-        | ((unsigned int)ap[2] << 16) | ((unsigned int)ap[3] << 24);
+    const unsigned int aux = ld8<SM>(ap) | (ld8<SM>(ap + 1) << 8)
+        | (ld8<SM>(ap + 2) << 16) | (ld8<SM>(ap + 3) << 24);
     const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
     const unsigned char * qs = b + 2 + grp * 8;
 
@@ -79,8 +100,8 @@ __device__ __forceinline__ float iq3_group(
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const unsigned int signs = (unsigned int)__ldg(IQ3_SIGNS + ((aux >> (7 * l)) & 127u));
-        const unsigned int g1 = __ldg(IQ3_GRID + qs[2 * l]);
-        const unsigned int g2 = __ldg(IQ3_GRID + qs[2 * l + 1]);
+        const unsigned int g1 = __ldg(IQ3_GRID + ld8<SM>(qs + 2 * l));
+        const unsigned int g2 = __ldg(IQ3_GRID + ld8<SM>(qs + 2 * l + 1));
         // Values `l*8 .. l*8+3` and `l*8+4 .. l*8+7` of the sub-group, which are
         // float4 slots 2l and 2l+1 of the window.
         const float4 va = xv[2 * l], vb = xv[2 * l + 1];
@@ -97,21 +118,21 @@ __device__ __forceinline__ float iq3_group(
     return a0 + a1;
 }
 
-// One 32-value sub-group of an IQ4_XS row: f16 d | u16 scales_h | 4 B scales_l |
-// 128 B nibbles; the 6-bit scale is a scales_l nibble plus 2 high bits.
-// The activation window is eight float4 loads; accumulation order per chain is
-// unchanged (j = 0..15 for `a0`, then the same for `a1`), so the row stays
-// bit-identical to the scalar version.
-__device__ __forceinline__ float iq4_group(
-    const unsigned char * __restrict__ w, long long blk, int grp,
+// One 32-value sub-group of an IQ4_XS block: f16 d | u16 scales_h | 4 B
+// scales_l | 128 B nibbles; the 6-bit scale is a scales_l nibble plus 2 high
+// bits. The activation window is eight float4 loads; accumulation order per
+// chain is unchanged (j = 0..15 for `a0`, then the same for `a1`), so the row
+// stays bit-identical to the scalar version.
+template <bool SM>
+__device__ __forceinline__ float iq4_group_t(
+    const unsigned char * __restrict__ b, int grp,
     const float * __restrict__ x, int base)
 {
-    const unsigned char * b = w + blk * 136;
     float4 xv[8];
     load_x32(x, base, xv);
-    const float d = h2f((unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b)));
-    const unsigned int sh = (unsigned int)__ldg(reinterpret_cast<const unsigned short *>(b + 2));
-    const int ls = (int)(((unsigned int)b[4 + (grp >> 1)] >> (4 * (grp & 1))) & 0xFu)
+    const float d = h2f(ld16<SM>(b));
+    const unsigned int sh = ld16<SM>(b + 2);
+    const int ls = (int)((ld8<SM>(b + 4 + (grp >> 1)) >> (4 * (grp & 1))) & 0xFu)
         | (int)(((sh >> (2 * grp)) & 3u) << 4);
     const float dl = d * (float)(ls - 32);
     const unsigned char * q = b + 8 + grp * 16;
@@ -124,7 +145,7 @@ __device__ __forceinline__ float iq4_group(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int oj = 4 * i + j;
-            a0 += dl * __ldg(KV_IQ4 + (q[oj] & 0xF)) * xa[j];
+            a0 += dl * __ldg(KV_IQ4 + (ld8<SM>(q + oj) & 0xF)) * xa[j];
         }
     }
     #pragma unroll
@@ -134,7 +155,7 @@ __device__ __forceinline__ float iq4_group(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int oj = 4 * i + j;
-            a1 += dl * __ldg(KV_IQ4 + (q[oj] >> 4)) * xa[j];
+            a1 += dl * __ldg(KV_IQ4 + (ld8<SM>(q + oj) >> 4)) * xa[j];
         }
     }
     return a0 + a1;
@@ -176,10 +197,10 @@ extern "C" __global__ void __launch_bounds__(256) expert_gu_batch(
         const long long bi = rbase + (g >> 3);
         const int grp = g & 7;
         const int base = g * 32;
-        wg += (kg == 0) ? iq3_group(gw, bi, grp, x, base)
-                        : iq4_group(gw, bi, grp, x, base);
-        wu += (ku == 0) ? iq3_group(uw, bi, grp, x, base)
-                        : iq4_group(uw, bi, grp, x, base);
+        wg += (kg == 0) ? iq3_group_t<false>(gw + bi * 98, grp, x, base)
+                        : iq4_group_t<false>(gw + bi * 136, grp, x, base);
+        wu += (ku == 0) ? iq3_group_t<false>(uw + bi * 98, grp, x, base)
+                        : iq4_group_t<false>(uw + bi * 136, grp, x, base);
     }
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
@@ -221,8 +242,8 @@ extern "C" __global__ void __launch_bounds__(256) expert_down_batch(
         const long long bi = rbase + (g >> 3);
         const int grp = g & 7;
         const int base = g * 32;
-        acc += (k == 0) ? iq3_group(dw, bi, grp, ax, base)
-                        : iq4_group(dw, bi, grp, ax, base);
+        acc += (k == 0) ? iq3_group_t<false>(dw + bi * 98, grp, ax, base)
+                        : iq4_group_t<false>(dw + bi * 136, grp, ax, base);
     }
 
     #pragma unroll
@@ -242,4 +263,128 @@ extern "C" __global__ void __launch_bounds__(256) expert_wsum(
     float acc = 0.f;
     for (int e = 0; e < experts; ++e) acc += wts[e] * y[(long long)e * hidden + j];
     out[j] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// Shared-memory row staging.
+//
+// The global arm issues *byte* loads: the 16 lanes of a half-warp walk 16
+// different 98/136-byte blocks, so one warp load instruction touches dozens of
+// distinct 32-byte sectors and every weight byte costs its own LSU slot. Here
+// each block first bulk-copies its 16 rows -- contiguous in the slab, because
+// the rows of one projection are adjacent -- into shared memory with `uint4`,
+// which is one coalesced stream, and then decodes out of shared. The bytes are
+// identical, so rows are bit-identical to the global arm; only the address
+// space and the load width change.
+//
+// Alignment contract, all enforced on the host before this kernel is chosen:
+//   * the row stride `blocks * {98,136}` is a multiple of 16 (IQ3 needs
+//     blocks % 8 == 0, IQ4 needs blocks even), so every row base in a 16-row
+//     window is 16-byte aligned if the projection base is;
+//   * the projection's slab offset is a multiple of 16 (registry pads to 16);
+//   * the staged window fits in 48 KiB.
+// A ragged tail block stages only its live rows and the dead half-warps read
+// row 0 with their store skipped, the same guard the global kernels use.
+extern "C" __global__ void __launch_bounds__(256) expert_gu_staged(
+    const unsigned char * __restrict__ w,
+    const float * __restrict__ x,
+    float * __restrict__ act,
+    const long long * __restrict__ meta,
+    int rows, int groups, int rowb_g, int rowb_u)
+{
+    extern __shared__ unsigned char smem[];
+    unsigned char * sg = smem;
+    unsigned char * su = smem + (long long)ROWS_PER_BLOCK * rowb_g;
+
+    const int e = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x & 15;
+    const int slot = (int)threadIdx.x >> 4;
+    const int row0 = (int)blockIdx.x * ROWS_PER_BLOCK;
+    const int row = row0 + slot;
+    const bool live = row < rows;
+    const int sslot = live ? slot : 0;
+
+    const long long * m = meta + (long long)e * 4;
+    const unsigned char * gw = w + m[0] + (long long)row0 * rowb_g;
+    const unsigned char * uw = w + m[1] + (long long)row0 * rowb_u;
+    const int kg = (int)(m[3] & 0xFF);
+    const int ku = (int)((m[3] >> 16) & 0xFF);
+
+    int nlive = rows - row0;
+    if (nlive > ROWS_PER_BLOCK) nlive = ROWS_PER_BLOCK;
+    const int ng = nlive * rowb_g;
+    const int nu = nlive * rowb_u;
+    for (int i = (int)threadIdx.x; i < (ng >> 4); i += 256)
+        reinterpret_cast<uint4 *>(sg)[i] = __ldg(reinterpret_cast<const uint4 *>(gw) + i);
+    for (int i = (int)threadIdx.x; i < (nu >> 4); i += 256)
+        reinterpret_cast<uint4 *>(su)[i] = __ldg(reinterpret_cast<const uint4 *>(uw) + i);
+    __syncthreads();
+
+    const int blocks = groups >> 3;
+    const int rbase = sslot * blocks;
+
+    float wg = 0.f, wu = 0.f;
+    for (int g = lane; g < groups; g += 16) {
+        const int bi = rbase + (g >> 3);
+        const int grp = g & 7;
+        const int base = g * 32;
+        wg += (kg == 0) ? iq3_group_t<true>(sg + bi * 98, grp, x, base)
+                        : iq4_group_t<true>(sg + bi * 136, grp, x, base);
+        wu += (ku == 0) ? iq3_group_t<true>(su + bi * 98, grp, x, base)
+                        : iq4_group_t<true>(su + bi * 136, grp, x, base);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        wg += __shfl_down_sync(0xffffffffu, wg, off, 16);
+        wu += __shfl_down_sync(0xffffffffu, wu, off, 16);
+    }
+    if (live && lane == 0) act[(long long)e * rows + row] = wg / (1.f + expf(-wg)) * wu;
+}
+
+// Down projection, staged: identical shape and reduction to `expert_down_batch`
+// with the 16 weight rows of the block bulk-loaded into shared first.
+extern "C" __global__ void __launch_bounds__(256) expert_down_staged(
+    const unsigned char * __restrict__ w,
+    const float * __restrict__ act,
+    float * __restrict__ y,
+    const long long * __restrict__ meta,
+    int rows, int groups, int rowb_d)
+{
+    extern __shared__ unsigned char smem[];
+    unsigned char * sd = smem;
+
+    const int e = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x & 15;
+    const int slot = (int)threadIdx.x >> 4;
+    const int row0 = (int)blockIdx.x * ROWS_PER_BLOCK;
+    const int row = row0 + slot;
+    const bool live = row < rows;
+    const int sslot = live ? slot : 0;
+
+    const long long * m = meta + (long long)e * 4;
+    const unsigned char * dw = w + m[2] + (long long)row0 * rowb_d;
+    const float * ax = act + (long long)e * (long long)(groups * 32);
+    const int k = (int)((m[3] >> 32) & 0xFF);
+
+    int nlive = rows - row0;
+    if (nlive > ROWS_PER_BLOCK) nlive = ROWS_PER_BLOCK;
+    const int nd = nlive * rowb_d;
+    for (int i = (int)threadIdx.x; i < (nd >> 4); i += 256)
+        reinterpret_cast<uint4 *>(sd)[i] = __ldg(reinterpret_cast<const uint4 *>(dw) + i);
+    __syncthreads();
+
+    const int blocks = groups >> 3;
+    const int rbase = sslot * blocks;
+
+    float acc = 0.f;
+    for (int g = lane; g < groups; g += 16) {
+        const int bi = rbase + (g >> 3);
+        const int grp = g & 7;
+        const int base = g * 32;
+        acc += (k == 0) ? iq3_group_t<true>(sd + bi * 98, grp, ax, base)
+                        : iq4_group_t<true>(sd + bi * 136, grp, ax, base);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    if (live && lane == 0) y[(long long)e * rows + row] = acc;
 }

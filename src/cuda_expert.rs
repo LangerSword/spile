@@ -99,8 +99,14 @@ fn dims(gate: &Qt, up: &Qt, down: &Qt) -> Option<(usize, usize)> {
     Some((ff, hidden))
 }
 
-/// The three packed tensors of one expert, padded to 4 bytes each so every
-/// slab region starts word-aligned.
+/// The three packed tensors of one expert, each padded to 16 bytes so every
+/// slab region starts on a 16-byte boundary.
+///
+/// The 16-byte pad is what makes shared-memory row staging legal: the staged
+/// kernels bulk-copy a 16-row window with `uint4`, which requires the window's
+/// base address to be 16-byte aligned. The window base is
+/// `slab + goff + row0 * rowbytes`, so it holds iff `goff` is a multiple of 16
+/// (this pad) and `rowbytes = blocks * {98,136}` is (checked at dispatch).
 struct Packed {
     glen: usize,
     ulen: usize,
@@ -110,9 +116,9 @@ struct Packed {
 impl Packed {
     fn of(gate: &Qt, up: &Qt, down: &Qt) -> Self {
         Self {
-            glen: gate.data().len().next_multiple_of(4),
-            ulen: up.data().len().next_multiple_of(4),
-            dlen: down.data().len().next_multiple_of(4),
+            glen: gate.data().len().next_multiple_of(16),
+            ulen: up.data().len().next_multiple_of(16),
+            dlen: down.data().len().next_multiple_of(16),
         }
     }
     fn len(&self) -> usize {
@@ -198,8 +204,13 @@ impl Buffers {
 
     /// A fresh slab region of `len` bytes, growing the slab if the tail is
     /// short. Regions are never reused here; the registry keeps the free list.
+    ///
+    /// Every region starts on a 16-byte boundary: the shared-staging kernels
+    /// require it, and `Packed` keeps every length a multiple of 16, so a
+    /// first-fit split of a returned region stays aligned too.
     fn bump(&mut self, stream: &Arc<CudaStream>, len: usize) -> Result<usize, String> {
-        let need = self.high.checked_add(len).ok_or("CUDA slab overflow")?;
+        let off = self.high.next_multiple_of(16);
+        let need = off.checked_add(len).ok_or("CUDA slab overflow")?;
         if need > self.slab.len() {
             let cap = need.next_multiple_of(1 << 20).max(self.slab.len() * 2);
             // SAFETY: uninitialised device memory, filled by the copy below (or
@@ -213,7 +224,6 @@ impl Buffers {
             }
             self.slab = bigger;
         }
-        let off = self.high;
         self.high = need;
         Ok(off)
     }
@@ -252,8 +262,14 @@ impl Buffers {
 /// Everything that must exist exactly once per process.
 struct Shared {
     stream: Arc<CudaStream>,
+    /// `(major, minor)` of the bound device; [`Stage`] keys its default on it.
+    cc: (i32, i32),
     gu: CudaFunction,
     down: CudaFunction,
+    /// Same arithmetic, weights decoded out of a staged shared-memory window.
+    /// Chosen per launch by [`Stage::gu`] / [`Stage::down`].
+    gu_staged: CudaFunction,
+    down_staged: CudaFunction,
     wsum: CudaFunction,
     buf: Mutex<Buffers>,
 }
@@ -274,6 +290,8 @@ impl Shared {
         };
         let gu = load("expert_gu_batch")?;
         let down = load("expert_down_batch")?;
+        let gu_staged = load("expert_gu_staged")?;
+        let down_staged = load("expert_down_staged")?;
         let wsum = load("expert_wsum")?;
 
         let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
@@ -288,8 +306,11 @@ impl Shared {
 
         Ok(Self {
             stream: stream.clone(),
+            cc: (maj, min),
             gu,
             down,
+            gu_staged,
+            down_staged,
             wsum,
             buf: Mutex::new(Buffers::new(&stream)?),
         })
@@ -303,6 +324,84 @@ static SHARED: OnceLock<Result<Arc<Shared>, String>> = OnceLock::new();
 
 fn shared() -> Result<Arc<Shared>, String> {
     SHARED.get_or_init(|| Shared::new().map(Arc::new)).clone()
+}
+
+/// Shared memory a staged launch may ask for without an opt-in attribute.
+const SMEM: usize = 48 * 1024;
+
+/// `SPILE_CUDA_STAGE` overrides the per-architecture default below: `0` forces
+/// the byte-load arm, `1` forces staging, anything else (or unset) takes the
+/// default. Measured per box: staging is 1.39x faster on sm_120 (RTX 5060,
+/// 156.5 -> 135.7 us top-8) and 11% *slower* on sm_86 (RTX 3050, 682 -> 757 us),
+/// so the default is on for major >= 12 only and the 3050 keeps the arm it wins.
+fn staging_enabled(cc: (i32, i32)) -> bool {
+    match std::env::var("SPILE_CUDA_STAGE").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cc.0 >= 12,
+    }
+}
+
+/// Packed bytes of one 256-value super-block for a kernel arm.
+fn elem(kind: i32) -> usize {
+    if kind == 0 {
+        98
+    } else {
+        136
+    }
+}
+
+/// Whether one projection's rows can be bulk-staged into shared memory.
+///
+/// The window base is `slab + off + row0 * rowbytes`; `uint4` needs both
+/// `off % 16 == 0` (the registry's [`Packed`] pad) and `rowbytes % 16 == 0`.
+/// `rowbytes = blocks * 98` is 2 mod 16 per block, so that needs `blocks % 8 ==
+/// 0`; `blocks * 136` is 8 mod 16 per block, so that needs `blocks` even. A
+/// shape that fails either check (a 2-super-block IQ3 row, say) just keeps the
+/// byte-load kernel.
+fn stageable(off: i64, blocks_per_row: usize, kind: i32) -> bool {
+    off >= 0 && off % 16 == 0 && (blocks_per_row * elem(kind)).is_multiple_of(16)
+}
+
+/// Which arm each launch of one batch uses, plus the shared-memory sizes.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stage {
+    /// Row bytes of the gate and up projections (0 when not staging).
+    gu: Option<(usize, usize, usize)>,
+    /// Row bytes of the down projection (0 when not staging).
+    down: Option<(usize, usize)>,
+}
+
+impl Stage {
+    /// Decide per launch. Staging needs one uniform kernel arm across the batch
+    /// (the staged copy has a single block size) and a window inside [`SMEM`],
+    /// so a mixed-kind or oversized batch silently keeps the global kernels.
+    fn of(metas: &[Meta], hidden: usize, ff: usize, cc: (i32, i32)) -> Self {
+        let first = metas[0];
+        let all = |f: fn(&Meta) -> i32| metas.iter().all(|m| f(m) == f(&first));
+        let blk_h = hidden / SUPER;
+        let blk_f = ff / SUPER;
+        let mut stage = Stage::default();
+        let want_stage = staging_enabled(cc);
+        if want_stage && all(|m| m.gk) && all(|m| m.uk) {
+            let (rg, ru) = (blk_h * elem(first.gk), blk_h * elem(first.uk));
+            let smem = ROWS * (rg + ru);
+            if metas
+                .iter()
+                .all(|m| stageable(m.goff, blk_h, m.gk) && stageable(m.uoff, blk_h, m.uk))
+                && smem <= SMEM
+            {
+                stage.gu = Some((rg, ru, smem));
+            }
+        }
+        if want_stage && all(|m| m.dk) {
+            let rd = blk_f * elem(first.dk);
+            if metas.iter().all(|m| stageable(m.doff, blk_f, m.dk)) && ROWS * rd <= SMEM {
+                stage.down = Some((rd, ROWS * rd));
+            }
+        }
+        stage
+    }
 }
 
 /// One batched expert pass: gate+up for every meta, silu*mul on device, down
@@ -362,14 +461,19 @@ fn dispatch(
     let n_i = n as i32;
     let g_groups = (hidden / GROUP) as i32;
     let d_groups = (ff / GROUP) as i32;
+    let stage = Stage::of(metas, hidden, ff, shared.cc);
     {
         // ff rows per expert, 16 rows per block, one grid slice per expert.
+        let (func, smem) = match stage.gu {
+            Some(_) => (&shared.gu_staged, stage.gu.map_or(0, |s| s.2)),
+            None => (&shared.gu, 0),
+        };
         let cfg = LaunchConfig {
             grid_dim: (ff.div_ceil(ROWS) as u32, n as u32, 1),
             block_dim: (BLOCK, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: smem as u32,
         };
-        let mut launch = stream.launch_builder(&shared.gu);
+        let mut launch = stream.launch_builder(func);
         launch
             .arg(&*slab)
             .arg(&*dx)
@@ -377,17 +481,29 @@ fn dispatch(
             .arg(&*d_meta)
             .arg(&ff_i)
             .arg(&g_groups);
+        let rg_i = stage.gu.map_or(0, |s| s.0 as i32);
+        let ru_i = stage.gu.map_or(0, |s| s.1 as i32);
+        if stage.gu.is_some() {
+            launch.arg(&rg_i).arg(&ru_i);
+        }
         // SAFETY: the grid covers every (row, expert) of the batch, `act` holds
         // n * ff floats and `x` holds `hidden`, exactly what the arguments say.
+        // The staged arm additionally has a 16-row window per projection, sized
+        // by `Stage::of` and 16-byte aligned by `Packed` + `Buffers::bump`.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_gu_batch: {e}"))?;
     }
+    let _ = stage.gu.is_some();
     {
+        let (func, smem) = match stage.down {
+            Some(_) => (&shared.down_staged, stage.down.map_or(0, |s| s.1)),
+            None => (&shared.down, 0),
+        };
         let cfg = LaunchConfig {
             grid_dim: (hidden.div_ceil(ROWS) as u32, n as u32, 1),
             block_dim: (BLOCK, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: smem as u32,
         };
-        let mut launch = stream.launch_builder(&shared.down);
+        let mut launch = stream.launch_builder(func);
         launch
             .arg(&*slab)
             .arg(&*d_act)
@@ -395,6 +511,10 @@ fn dispatch(
             .arg(&*d_meta)
             .arg(&hidden_i)
             .arg(&d_groups);
+        let rd_i = stage.down.map_or(0, |s| s.0 as i32);
+        if stage.down.is_some() {
+            launch.arg(&rd_i);
+        }
         // SAFETY: one block per (down row, expert); `act` holds n * ff floats,
         // `y` holds n * hidden.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch expert_down_batch: {e}"))?;
@@ -610,6 +730,10 @@ pub struct RegistryStats {
     pub refuses: u64,
     /// Batched dispatches that reached the device and returned a row.
     pub batches: u64,
+    /// Batches whose gate/up launch decoded from a staged shared-memory window
+    /// (the rest used the byte-load arm, either by shape or by
+    /// `SPILE_CUDA_STAGE=0`).
+    pub staged: u64,
     /// Slab bytes currently charged to the budget.
     pub bytes_used: usize,
 }
@@ -792,6 +916,9 @@ impl CudaExpertRegistry {
             metas.push(meta);
         }
         let weights: Vec<f32> = picks.iter().map(|p| p.1).collect();
+        if Stage::of(&metas, hidden, ff, self.shared.cc).gu.is_some() {
+            self.stats.staged += 1;
+        }
         match dispatch(&self.shared, &metas, &weights, hidden, ff, x) {
             Ok(y) if y.len() == hidden => {
                 self.stats.batches += 1;

@@ -80,11 +80,47 @@ __device__ __forceinline__ float spile_weight(const unsigned char* p, int i, int
     return spile_half_at(p, (int)b + 208) * (float)sc * (float)(q - 32);
 }
 
+// The quant kind as a compile-time constant. `spile_weight` is forceinline, so
+// with KIND a literal every `kind == n` test folds away and each element's
+// decode becomes straight-line code: no per-element branch, no kind operand
+// kept live across the FMA chain. Numerically identical to the generic kernel
+// (same expressions), which is why the two can be compared head to head.
+template <int KIND>
+__device__ __forceinline__ float spile_w(const unsigned char* p, int i) {
+    return spile_weight(p, i, KIND);
+}
+
 // Same projection kernel as cuda_matvec.cu, one warp per output row: a warp
 // walks its row in 32-element strides so every lane load is coalesced, keeps
 // four independent accumulators so the dequant FMA chain is not serial, and
 // finishes with shuffles instead of a shared-memory tree (no __syncthreads in
 // the row loop at all). Blocks carry eight rows and stride over the grid.
+template <int KIND>
+__device__ __forceinline__ void matvec_body(const unsigned char* __restrict__ w,
+                                           const float* __restrict__ x,
+                                           float* __restrict__ y, int cols,
+                                           long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (; j + 96 < cols; j += 128) {
+            s0 += spile_w<KIND>(rowp, j) * x[j];
+            s1 += spile_w<KIND>(rowp, j + 32) * x[j + 32];
+            s2 += spile_w<KIND>(rowp, j + 64) * x[j + 64];
+            s3 += spile_w<KIND>(rowp, j + 96) * x[j + 96];
+        }
+        for (; j < cols; j += 32) s0 += spile_w<KIND>(rowp, j) * x[j];
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+// The runtime-kind kernel stays as the fallback and as the bench's "before".
 extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,
                                              float* __restrict__ y, int cols,
@@ -108,6 +144,21 @@ extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ 
         if (lane == 0) y[row] = sum;
     }
 }
+
+// One instantiation per decode type, named by KIND, so the host picks the
+// specialization once at module load instead of branching per element.
+#define SPILE_MATVEC_VARIANT(k)                                                 \
+    extern "C" __global__ void spile_delta_matvec_k##k(                         \
+        const unsigned char* __restrict__ w, const float* __restrict__ x,       \
+        float* __restrict__ y, int cols, long long row_bytes, int kind, int rows) { \
+        matvec_body<k>(w, x, y, cols, row_bytes, rows);                         \
+    }
+SPILE_MATVEC_VARIANT(0)
+SPILE_MATVEC_VARIANT(1)
+SPILE_MATVEC_VARIANT(2)
+SPILE_MATVEC_VARIANT(3)
+SPILE_MATVEC_VARIANT(4)
+SPILE_MATVEC_VARIANT(5)
 
 // The block-wide sum from delta.wgsl's `reduce`, but as a warp shuffle plus one
 // shared hand-off per warp: two barriers instead of the log-tree's eight, and
@@ -143,6 +194,33 @@ __device__ __forceinline__ float spile_sum(float* tmp, int i, float val, int D) 
 // on the CPU every token and cost more than every kernel below combined. Rows
 // are [beta logits | alpha logits]; one block per head computes both dots and
 // writes the sigmoid/softplus pair straight into `factors`.
+template <int KIND>
+__device__ __forceinline__ void beta_body(const unsigned char* __restrict__ w,
+                                          const float* __restrict__ x,
+                                          const float* __restrict__ params,
+                                          float* __restrict__ factors, int cols,
+                                          long long row_bytes, int v) {
+    __shared__ float tmp[8];
+    const int h = blockIdx.x;
+    const int i = threadIdx.x;
+    const unsigned char* rb = w + (long long)h * row_bytes;
+    const unsigned char* ra = w + (long long)(v + h) * row_bytes;
+    float b = 0.0f, g = 0.0f;
+    for (int j = i; j < cols; j += blockDim.x) {
+        b += spile_w<KIND>(rb, j) * x[j];
+        g += spile_w<KIND>(ra, j) * x[j];
+    }
+    b = spile_sum(tmp, i, b, blockDim.x);
+    g = spile_sum(tmp, i, g, blockDim.x);
+    if (i == 0) {
+        // softplus exactly as the CPU reads it: z above 20 is the identity.
+        const float z = g + params[v + h];
+        const float sp = (z > 20.0f) ? z : log1pf(expf(z));
+        factors[h] = 1.0f / (1.0f + expf(-b));
+        factors[v + h] = expf(params[h] * sp);
+    }
+}
+
 extern "C" __global__ void spile_delta_beta(const unsigned char* __restrict__ w,
                                             const float* __restrict__ x,
                                             const float* __restrict__ params,
@@ -161,13 +239,26 @@ extern "C" __global__ void spile_delta_beta(const unsigned char* __restrict__ w,
     b = spile_sum(tmp, i, b, blockDim.x);
     g = spile_sum(tmp, i, g, blockDim.x);
     if (i == 0) {
-        // softplus exactly as the CPU reads it: z above 20 is the identity.
         const float z = g + params[v + h];
         const float sp = (z > 20.0f) ? z : log1pf(expf(z));
         factors[h] = 1.0f / (1.0f + expf(-b));
         factors[v + h] = expf(params[h] * sp);
     }
 }
+
+#define SPILE_BETA_VARIANT(k)                                                   \
+    extern "C" __global__ void spile_delta_beta_k##k(                           \
+        const unsigned char* __restrict__ w, const float* __restrict__ x,       \
+        const float* __restrict__ params, float* __restrict__ factors, int cols, \
+        long long row_bytes, int kind, int v) {                                 \
+        beta_body<k>(w, x, params, factors, cols, row_bytes, v);                \
+    }
+SPILE_BETA_VARIANT(0)
+SPILE_BETA_VARIANT(1)
+SPILE_BETA_VARIANT(2)
+SPILE_BETA_VARIANT(3)
+SPILE_BETA_VARIANT(4)
+SPILE_BETA_VARIANT(5)
 
 // Causal depthwise conv + SiLU. One block per D-wide slice of [q|k|v]; the
 // history for a channel only ever moves inside its own lane.
@@ -229,4 +320,74 @@ extern "C" __global__ void spile_delta_gate(float* __restrict__ out,
     const float a = out[j];
     const float inv = rsqrtf(spile_sum(tmp, i, a * a, D) / (float)D + eps);
     out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
+}
+
+// The delta rule and the gated norm in one launch, one block per value head.
+//
+// Legality: the old grid was one block per (value head, state row) because a
+// state row is D wide and the block reduction walks it; the gate then needed
+// every one of those D rows, i.e. D distinct blocks, so fusing it there needed
+// a grid-wide sync. Here the block *is* the head: warp w owns state rows
+// r = w, w + nwarp, ..., which is the same D-wide walk (each row still needs a
+// reduction, now a warp shuffle instead of a block tree), and all D readouts
+// land in `row[]`, so the head-wide RMS is one block reduction and the gate is
+// applied in the same launch. What the block needs is per-head data only --
+// key/q of key-head h%K, v of head h, decay/beta of head h -- so there is no
+// cross-block dependency and no ordering assumption beyond the conv kernel's.
+// Side effects: `out` is written once instead of value-then-value, and the
+// launch count drops by one.
+extern "C" __global__ void spile_delta_update_gate(const float* __restrict__ qkv,
+                                                   float* __restrict__ state,
+                                                   const float* __restrict__ factors,
+                                                   const float* __restrict__ proj,
+                                                   const float* __restrict__ params,
+                                                   float* __restrict__ out,
+                                                   int D, int K, int V, int C, int T,
+                                                   float eps) {
+    __shared__ float row[256];
+    __shared__ float tmp[256];
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const float decay = factors[V + h];
+    const float beta = factors[h];
+    const float* key = qkv + K * D + (h % K) * D;
+    const float* qv = qkv + (h % K) * D;
+    const float* vv = qkv + 2 * K * D + h * D;
+    float* st = state + (long long)h * D * D;
+    for (int r = warp; r < D; r += nwarp) {
+        float* rowp = st + (long long)r * D;
+        const float v = vv[r];
+        // Pass 1: decayed row against the key head, to get the prediction the
+        // state already makes.
+        float p = 0.0f;
+        for (int i = lane; i < D; i += 32) p += (rowp[i] * decay) * key[i];
+        for (int off = 16; off > 0; off >>= 1) p += __shfl_down_sync(0xffffffffu, p, off);
+        p = __shfl_sync(0xffffffffu, p, 0);
+        // Pass 2: write the corrected row and read it against the q head. The
+        // decayed value is recomputed from the untouched row rather than kept
+        // in a variable-length local array; the row is in cache by now.
+        const float e = (v - p) * beta;
+        float acc = 0.0f;
+        for (int i = lane; i < D; i += 32) {
+            const float old = rowp[i] * decay;
+            const float next = old + e * key[i];
+            rowp[i] = next;
+            acc += next * qv[i];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        // Every lane needs to run the shuffle (a masked-off __shfl_sync is
+        // undefined), so broadcast to the warp before the lane-0 store.
+        const float total = __shfl_sync(0xffffffffu, acc, 0);
+        if (lane == 0) row[r] = total;
+    }
+    __syncthreads();
+    const int i = threadIdx.x;
+    const float a = (i < D) ? row[i] : 0.0f;
+    const float inv = rsqrtf(spile_sum(tmp, i, a * a, (int)blockDim.x) / (float)D + eps);
+    if (i < D) {
+        const int j = h * D + i;
+        out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
+    }
 }
