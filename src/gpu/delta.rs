@@ -135,7 +135,14 @@ impl Delta {
             factors,
         })
     }
-    pub fn run(&mut self, w: &LinearAttn, x: &[f32]) -> Option<Vec<f32>> {
+    /// Stage one DeltaNet layer: compute the beta/alpha factors on the CPU,
+    /// upload them, and submit the whole chain (projection → conv → update →
+    /// gate → projection) without waiting for the GPU.
+    ///
+    /// The CPU-side factor matvec is the part that can run against the *next*
+    /// layer's needs while this layer's kernels are in flight; the wait is
+    /// deferred to `finish`, at the point the caller consumes the output.
+    pub fn run_async(&mut self, w: &LinearAttn, x: &[f32]) -> bool {
         let n = w.a.len();
         let mut ba = vec![0.; 2 * n];
         w.beta_alpha.matvec(x, &mut ba);
@@ -147,7 +154,20 @@ impl Delta {
         self.plan
             .queue
             .write_buffer(&self.factors, 0, bytemuck::cast_slice(&ba));
+        self.plan.run_async(x)
+    }
+
+    /// Wait for the layer staged by `run_async` and copy its output out.
+    /// A non-finite row is the CPU fallback signal, same as `run`.
+    pub fn finish(&mut self, y: &mut [f32]) -> bool {
+        self.plan.finish(y) && y.iter().all(|v| v.is_finite())
+    }
+
+    pub fn run(&mut self, w: &LinearAttn, x: &[f32]) -> Option<Vec<f32>> {
+        if !self.run_async(w, x) {
+            return None;
+        }
         let mut y = vec![0.; x.len()];
-        (self.plan.run(x, &mut y) && y.iter().all(|v| v.is_finite())).then_some(y)
+        self.finish(&mut y).then_some(y)
     }
 }

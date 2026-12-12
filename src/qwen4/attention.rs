@@ -71,6 +71,21 @@ impl Rows {
     }
 }
 
+/// A copy of a cache's mutable positions: everything that changes when one
+/// more token runs through [`forward`].
+///
+/// The key/value rows are fixed-capacity and append-only, so only `len` needs
+/// saving: a restored cache overwrites row `len` on its next forward and never
+/// reads past `len`. `idx_k` is also append-only, so its length is its content
+/// boundary - the pooled keys before it are immutable - while `pending` is a
+/// partial sum that gets normalized in place, so it is copied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    len: usize,
+    idx_len: usize,
+    pending: Vec<f32>,
+}
+
 /// Per-layer key/value history of one full-attention block.
 ///
 /// One cache serves one layer: the model keeps one per full-attention block.
@@ -123,6 +138,47 @@ impl AttnCache {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// How many more positions the cache can take before [`forward`] would run
+    /// past its allocation.
+    pub fn room(&self) -> usize {
+        self.ctx - self.len
+    }
+
+    /// Capture the cache's positions so [`restore`](Self::restore) can rewind it.
+    ///
+    /// Cheap: no key or value row is copied, only the length, the pooled-key
+    /// boundary and the pending partial sum.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            len: self.len,
+            idx_len: self.idx_k.len(),
+            pending: self.pending.clone(),
+        }
+    }
+
+    /// Rewind the cache to a snapshot taken earlier.
+    ///
+    /// Truncates the pooled keys to the snapshot's boundary and restores the
+    /// pending partial sum, so a forward that runs after a restore sees exactly
+    /// the state the snapshot was taken in. Restoring a snapshot from the
+    /// future is a bug in the caller: pooled keys past the boundary were
+    /// overwritten, not saved.
+    pub fn restore(&mut self, snap: &Snapshot) {
+        assert!(
+            snap.len <= self.len,
+            "snapshot is ahead of the cache ({} > {})",
+            snap.len,
+            self.len
+        );
+        assert!(
+            snap.idx_len <= self.idx_k.len(),
+            "snapshot idx_k is ahead of the cache"
+        );
+        self.len = snap.len;
+        self.idx_k.truncate(snap.idx_len);
+        self.pending.clone_from(&snap.pending);
     }
 }
 
@@ -606,6 +662,104 @@ mod tests {
         }
         assert_eq!(b.idx_k.len(), 1024 * cfg.indexer_key_dim);
         assert_eq!(cap, b.idx_k.capacity());
+    }
+
+    #[test]
+    fn snapshot_restore_round_trips_a_continued_forward() {
+        let mut cfg = cfg();
+        cfg.compress_ratios = vec![2];
+        let w = weights();
+        let x = |pos: usize| [1.0, (pos as f32) * 0.5, -0.25, 0.75];
+
+        let mut cache = AttnCache::new(&cfg, 8);
+        for pos in 0..3 {
+            forward(&cfg, &w, &x(pos), pos, &mut cache);
+        }
+        // Three positions with ratio 2 leave one pooled block and one pending
+        // token - the exact mid-block state a restore must reproduce.
+        let snap = cache.snapshot();
+        assert_eq!(snap.len, 3);
+        assert_eq!(snap.idx_len, cfg.indexer_key_dim);
+
+        let uninterrupted: Vec<Vec<f32>> = (3..6)
+            .map(|pos| forward(&cfg, &w, &x(pos), pos, &mut cache))
+            .collect();
+        let idx_k = cache.idx_k.clone();
+        let pending = cache.pending.clone();
+        assert_eq!(cache.len, 6);
+
+        cache.restore(&snap);
+        assert_eq!(cache.len, 3);
+        assert_eq!(cache.idx_k.len(), snap.idx_len);
+        assert_eq!(cache.pending, snap.pending);
+
+        // Continuing after the restore repeats the uninterrupted run exactly.
+        let replayed: Vec<Vec<f32>> = (3..6)
+            .map(|pos| forward(&cfg, &w, &x(pos), pos, &mut cache))
+            .collect();
+        assert_eq!(replayed, uninterrupted);
+        assert_eq!(cache.idx_k, idx_k);
+        assert_eq!(cache.pending, pending);
+    }
+
+    #[test]
+    fn restore_discards_positions_written_after_the_snapshot() {
+        let mut cfg = cfg();
+        cfg.compress_ratios = vec![2];
+        let w = weights();
+        let a = [1.0, 0.5, -0.25, 0.75];
+        let b = [0.25, -0.5, 0.0, 1.0];
+        let tail = [0.0, 1.0, 1.0, 0.0];
+
+        let mut cache = AttnCache::new(&cfg, 8);
+        for (pos, x) in [a, b, tail].iter().enumerate() {
+            forward(&cfg, &w, x, pos, &mut cache);
+        }
+        let snap = cache.snapshot();
+
+        // A speculative future: position 3 completes the first pooled block.
+        forward(&cfg, &w, &[1.0, 1.0, 1.0, 1.0], 3, &mut cache);
+        assert_eq!(cache.len, 4);
+        assert_eq!(cache.idx_k.len(), 2 * cfg.indexer_key_dim);
+        cache.restore(&snap);
+
+        // After the restore a different token at the same position is unaffected
+        // by the discarded one: identical to a run that never saw it.
+        let mut fresh = AttnCache::new(&cfg, 8);
+        for (pos, x) in [a, b, tail].iter().enumerate() {
+            forward(&cfg, &w, x, pos, &mut fresh);
+        }
+        for (pos, x) in [a, b].iter().enumerate() {
+            let y = forward(&cfg, &w, x, 3 + pos, &mut cache);
+            let z = forward(&cfg, &w, x, 3 + pos, &mut fresh);
+            assert_eq!(y, z);
+        }
+        assert_eq!(cache.idx_k, fresh.idx_k);
+        assert_eq!(cache.pending, fresh.pending);
+        assert_eq!(cache.len, fresh.len);
+    }
+
+    #[test]
+    fn room_counts_the_positions_left_before_the_forward_would_overrun() {
+        let cfg = cfg();
+        let w = weights();
+        let mut cache = AttnCache::new(&cfg, 3);
+        assert_eq!(cache.room(), 3);
+        for pos in 0..3 {
+            forward(&cfg, &w, &[1.0, 0.5, -0.5, 0.25], pos, &mut cache);
+            assert_eq!(cache.room(), 3 - (pos + 1));
+        }
+        // Full: no room, so a chain helper clamps to zero instead of overrunning.
+        assert_eq!(cache.room(), 0);
+
+        // A restore hands the room back to the snapshot's boundary.
+        let mut again = AttnCache::new(&cfg, 3);
+        forward(&cfg, &w, &[1.0, 0.5, -0.5, 0.25], 0, &mut again);
+        let snap = again.snapshot();
+        forward(&cfg, &w, &[1.0, 0.5, -0.5, 0.25], 1, &mut again);
+        assert_eq!(again.room(), 1);
+        again.restore(&snap);
+        assert_eq!(again.room(), 2);
     }
 
     #[test]

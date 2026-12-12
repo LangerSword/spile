@@ -352,6 +352,15 @@ fn load_qwen4(
         .checked_mul(1 << 20)
         .ok_or("KV budget overflow")?;
     let mtp = std::env::var("SPILE_MTP").as_deref() == Ok("1");
+    // Depth-K drafting is measurement mode: sequential verification cannot
+    // beat one target forward per token, but acceptance at depth tells us
+    // whether batched verification would pay. Output tokens never change.
+    let mtp_depth: usize = std::env::var("SPILE_MTP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let chain_mode = mtp && mtp_depth > 1;
     let bytes = spile::qwen4::block::ModelState::kv_bytes_with_mtp(&model.cfg, ctx, half, mtp)
         .ok_or("KV size overflow")?;
     eprintln!(
@@ -393,6 +402,9 @@ fn load_qwen4(
     if mtp {
         st.enable_mtp(&model, half)?;
     }
+    if chain_mode {
+        st.set_draft_internal(false);
+    }
     if let Ok(value) = std::env::var("SPILE_DELTA_MB") {
         let bytes = value
             .parse::<usize>()?
@@ -429,6 +441,11 @@ fn load_qwen4(
     print!("{}", tok.decode(&tokens, false));
     let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
     let decode = std::time::Instant::now();
+    // Depth-K chain verification state: draft tokens still awaiting their
+    // target argmax, and the rollback point taken before that chain.
+    let mut pending: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+    let mut snap = st.draft_snapshot();
+    let (mut chain_accepted, mut chain_drafted) = (0usize, 0usize);
     for i in 0..n_new {
         apply_cache_pressure(&mut st);
         ids.push(next);
@@ -440,6 +457,7 @@ fn load_qwen4(
         if i + 1 == n_new {
             break;
         }
+        let fed = next;
         let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
         st.check()?;
         if debug_margin {
@@ -456,6 +474,43 @@ fn load_qwen4(
         }
         pos += 1;
         next = spile::model::argmax(&logits) as u32;
+        if chain_mode && !dump_stages {
+            // Each token is verified exactly once: either as a pending chain
+            // entry from an earlier iteration, or as the first entry of a
+            // chain drafted now (free, against the argmax just computed).
+            // A mismatch rewinds the whole chain; the draft history then
+            // lags the target by the accepted prefix, which only degrades
+            // draft quality, never the emitted tokens.
+            let had_pending = !pending.is_empty();
+            if let Some(expected) = pending.pop_front() {
+                if expected == next {
+                    chain_accepted += 1;
+                } else {
+                    if let Some(s) = &snap {
+                        st.draft_restore_history(s);
+                    }
+                    pending.clear();
+                    snap = None;
+                }
+            }
+            if !had_pending {
+                snap = st.draft_snapshot();
+                let chain = st.draft_chain(&model, fed, mtp_depth);
+                chain_drafted += chain.len();
+                match chain.first() {
+                    Some(&d0) if d0 == next => {
+                        chain_accepted += 1;
+                        pending.extend(&chain[1..]);
+                    }
+                    _ => {
+                        if let Some(s) = &snap {
+                            st.draft_restore_history(s);
+                        }
+                        snap = None;
+                    }
+                }
+            }
+        }
     }
     let secs = started.elapsed().as_secs_f64();
     if n_new > 1 {
@@ -470,6 +525,9 @@ fn load_qwen4(
     if let Some(a) = st.draft_stats() {
         eprintln!("Speculative first blocks reused: {}", st.reused_prefixes());
         eprintln!("MTP verified: {}/{} accepted", a.accepted(), a.drafted());
+    }
+    if chain_mode {
+        eprintln!("MTP depth-{mtp_depth} chain: {chain_accepted}/{chain_drafted} accepted");
     }
     println!(
         "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",

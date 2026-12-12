@@ -128,23 +128,36 @@ does not establish long-context stability.
    GPU across tokens. Token ids matched CPU in hardware tests, but per-layer
    synchronization made it slower than CPU on both test laptops (clean remote
    run: 2.51 vs 4.69 tok/s). Placement is partial: blocks placed before an
-   out-of-memory stop stay resident, the rest run on CPU.
+   out-of-memory stop stay resident, the rest run on CPU. The submission path
+   is now split (`run_async`/`finish`); measured breakdown on a 4096x2048 Q8_0
+   projection: poll-wait is 62-80% of each synchronized call, 30 waits per
+   token on this model. The split exists so a future block.rs wiring can
+   overlap CPU work with the wait; the current call site still runs sync.
 2. **Parallel streamed MoE**: with `--expert-cache-mb 0`, all routed experts
    run in two rayon regions (gate/up, then down) instead of one expert at a
    time; reduction stays in route order so results are unchanged.
 3. **Q8 activation packing** (`SPILE_INT8=1`): experimental. It changed
    generated tokens and was not faster in tests; kept as a research switch,
    off by default.
-4. **One-step MTP drafting** (`SPILE_MTP=1`): the NextN block drafts one token
-   from an independent KV cache; the full model verifies it by argmax, so
-   output ids are unchanged (14/24 drafts accepted on the test prompt). A
-   speculative first-block prefix is reused when the draft is accepted and
-   discarded on rejection. At draft depth 1, draft+verify still costs more
-   than it saves — measurement mode, not a default speedup.
+4. **MTP drafting** (`SPILE_MTP=1`, depth via `SPILE_MTP_DEPTH`): the NextN
+   block drafts from an independent KV cache; the full model verifies by
+   argmax, so output ids are unchanged (depth-1: 15/25 accepted on the test
+   prompt). A speculative first-block prefix is reused when the draft is
+   accepted and discarded on rejection. Depth-K chaining (`SPILE_MTP_DEPTH=3`)
+   is wired through the decode loop with KV rollback on mismatch and measured
+   12/36 accepted with identical output ids — acceptance decays with depth
+   and sequential verification is slower, so depth-K is measurement mode
+   until verification is batched.
 5. **Adaptive expert cache**: experts are admitted only after repeated use
    (EMA affinity per layer/expert), and the cache budget shrinks under memory
    pressure (keeping a 256 MiB reserve) and regrows slowly. The cache is
    transparent: hit or miss, results are identical.
+
+GPU IQ expert kernels exist as a probe (`examples/expert_gpu_probe.rs`,
+`--features gpu`): IQ3_XXS and IQ4_XS dequant-dot are bit-exact against the
+CPU kernels, but at 512-row batches they run at 0.46-0.76x of rayon — a GPU
+win needs many rows batched per dispatch, which is unverified. One expert is
+1.4453 MiB packed (gate+up+down), so 512 MiB of VRAM holds ~354 experts.
 
 The 6.3 tok/s figure in the Speed section is llama.cpp on the same box, not
 a spile baseline; the previous spile baseline is the 4.06 tok/s session

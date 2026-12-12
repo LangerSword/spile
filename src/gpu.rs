@@ -31,6 +31,33 @@ pub(crate) struct Head {
     read: wgpu::Buffer,
     chunks: Vec<(wgpu::ComputePipeline, wgpu::BindGroup, u32)>,
     failed: bool,
+    /// The map armed by `run_async`, consumed by `finish`. `None` means no
+    /// submission is outstanding on `read`.
+    pending: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Phase timings for the async split, only compiled into test builds so
+    /// the shipped path pays nothing for the instrumentation.
+    #[cfg(test)]
+    split: Split,
+}
+
+/// Where a token's projection time goes, accumulated by `run_async`/`finish`.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Split {
+    pub write_ns: u128,
+    pub encode_ns: u128,
+    pub submit_ns: u128,
+    pub arm_ns: u128,
+    pub poll_ns: u128,
+    pub copy_ns: u128,
+    pub calls: u64,
+}
+
+#[cfg(test)]
+impl Split {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 impl Head {
     pub fn new(w: &Qt, budget: usize) -> Result<Self, String> {
@@ -142,14 +169,40 @@ impl Head {
             read,
             chunks,
             failed: false,
+            pending: None,
+            #[cfg(test)]
+            split: Split::default(),
         })
     }
-    pub fn run(&mut self, x: &[f32], y: &mut [f32]) -> bool {
+
+    /// Stage one projection: write the activations, record every chunk plus the
+    /// readback copy, submit, and arm the map — without waiting for the GPU.
+    ///
+    /// A caller pairs this with `finish` before touching the plan again. The
+    /// win is that the GPU runs while the CPU does the next layer's work: the
+    /// wait only has to happen at the point the result is actually consumed.
+    pub fn run_async(&mut self, x: &[f32]) -> bool {
         if self.failed {
             return false;
         }
+        // A submission that was never finished still owns the readback buffer
+        // and its map. Drain it so the next map arms cleanly instead of
+        // poisoning the plan; abandoning a staged layer must not break the run.
+        self.reap();
+        #[cfg(test)]
+        let mut split = Split::default();
+
+        #[cfg(test)]
+        let t = std::time::Instant::now();
         self.queue
             .write_buffer(&self.input, 0, bytemuck::cast_slice(x));
+        #[cfg(test)]
+        {
+            split.write_ns = t.elapsed().as_nanos();
+        }
+
+        #[cfg(test)]
+        let t = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -160,23 +213,70 @@ impl Head {
             }
         }
         enc.copy_buffer_to_buffer(&self.output, 0, &self.read, 0, self.read.size());
+        #[cfg(test)]
+        {
+            split.encode_ns = t.elapsed().as_nanos();
+        }
+
+        #[cfg(test)]
+        let t = std::time::Instant::now();
         self.queue.submit([enc.finish()]);
+        #[cfg(test)]
+        {
+            split.submit_ns = t.elapsed().as_nanos();
+        }
+
+        #[cfg(test)]
+        let t = std::time::Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         self.read
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
+                let _ = tx.send(r.is_ok());
             });
-        if self
+        self.pending = Some(rx);
+        #[cfg(test)]
+        {
+            split.arm_ns = t.elapsed().as_nanos();
+            self.split.write_ns += split.write_ns;
+            self.split.encode_ns += split.encode_ns;
+            self.split.submit_ns += split.submit_ns;
+            self.split.arm_ns += split.arm_ns;
+            self.split.calls += 1;
+        }
+        true
+    }
+
+    /// Wait for the submission staged by `run_async` and copy the rows out.
+    pub fn finish(&mut self, y: &mut [f32]) -> bool {
+        if self.failed {
+            self.reap();
+            return false;
+        }
+        let Some(rx) = self.pending.take() else {
+            // No staged submission: refuse rather than hand back stale rows.
+            return false;
+        };
+        #[cfg(test)]
+        let mut split = Split::default();
+
+        #[cfg(test)]
+        let t = std::time::Instant::now();
+        let polled = self
             .device
             .poll(wgpu::PollType::wait_indefinitely())
-            .is_err()
-            || !matches!(rx.recv(), Ok(Ok(())))
+            .is_ok();
+        #[cfg(test)]
         {
+            split.poll_ns = t.elapsed().as_nanos();
+        }
+        if !polled || !matches!(rx.recv(), Ok(true)) {
             self.failed = true;
             eprintln!("GPU readback failed");
             return false;
         }
+        #[cfg(test)]
+        let t = std::time::Instant::now();
         // wgpu panics (rather than returning an error) when the mapped range
         // is unavailable, which happens under device pressure; a sustained
         // run must degrade to the CPU path, not die mid-generation.
@@ -185,6 +285,12 @@ impl Head {
             y.copy_from_slice(bytemuck::cast_slice(&read.slice(..).get_mapped_range()));
             read.unmap();
         }));
+        #[cfg(test)]
+        {
+            split.copy_ns = t.elapsed().as_nanos();
+            self.split.poll_ns += split.poll_ns;
+            self.split.copy_ns += split.copy_ns;
+        }
         if copied.is_err() {
             self.failed = true;
             eprintln!("GPU readback failed");
@@ -192,6 +298,189 @@ impl Head {
         }
         true
     }
+
+    /// Drop an outstanding submission without reading it back.
+    fn reap(&mut self) {
+        if let Some(rx) = self.pending.take() {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = rx.recv();
+            self.read.unmap();
+        }
+    }
+
+    /// Synchronous projection: stage and wait in one call.
+    pub fn run(&mut self, x: &[f32], y: &mut [f32]) -> bool {
+        self.run_async(x) && self.finish(y)
+    }
+}
+
+/// A well-formed Q8_0 tensor: constant per-block scale, in-range quants, so
+/// rows decode to finite values the CPU reference can be compared against.
+#[cfg(test)]
+fn q8_tensor(rows: usize, cols: usize) -> Qt {
+    use GgmlType::Q8_0;
+    let mut bytes = Vec::with_capacity(Q8_0.n_bytes_for(cols).unwrap() * rows);
+    let scale = half::f16::from_f32(0.02).to_le_bytes();
+    for r in 0..rows {
+        for b in 0..cols / 32 {
+            bytes.extend_from_slice(&scale);
+            for j in 0..32 {
+                bytes.push((((r * 7 + b * 3 + j) * 37) % 255) as u8);
+            }
+        }
+    }
+    Qt::from_parts(Q8_0, rows, cols, bytes).unwrap()
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn async_matches_sync() {
+    // The same Q8_0 shape the packed_rows reference decodes.
+    let (n, cols) = (17, 512);
+    let w = q8_tensor(n, cols);
+    let mut gpu = Head::new(&w, 64 << 20).unwrap();
+    for seed in [1, 3] {
+        let x: Vec<_> = (0..cols)
+            .map(|i| ((i * seed % 13) as f32 - 6.) / 16.)
+            .collect();
+
+        // The synchronous path stays the reference for existing callers.
+        let mut sync = vec![0.; n];
+        assert!(gpu.run(&x, &mut sync));
+
+        // The split path must reproduce it exactly: same command stream, only
+        // the wait moved.
+        let mut split = vec![0.; n];
+        assert!(gpu.run_async(&x));
+        assert!(gpu.finish(&mut split));
+        for r in 0..n {
+            assert!(
+                (split[r] - sync[r]).abs() < 1e-6,
+                "row {r}: async {} vs sync {}",
+                split[r],
+                sync[r]
+            );
+        }
+
+        // Both must still agree with the CPU reference in packed_rows.
+        let mut row = vec![0.; cols];
+        for (r, v) in split.iter().enumerate() {
+            w.row(r, &mut row);
+            let expected: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert!((v - expected).abs() < 0.002, "row {r}: {v} vs {expected}");
+        }
+    }
+
+    // A finish with nothing staged refuses instead of handing back stale rows.
+    let mut y = vec![0.; n];
+    assert!(!gpu.finish(&mut y));
+    // An abandoned staging is drained by the next one, not fatal.
+    assert!(gpu.run_async(&[0.5; 512]));
+    assert!(gpu.run_async(&[0.25; 512]));
+    assert!(gpu.finish(&mut y));
+    assert!(y.iter().all(|v| v.is_finite()));
+}
+
+/// Where a token's projection time goes: upload, encode, submit, map-arm, the
+/// blocking poll, and the readback copy, plus what a deferred wait buys.
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn submit_breakdown() {
+    use std::time::Instant;
+    use GgmlType::*;
+
+    // A DeltaNet-sized projection: the qkv_gate row count of a 30-layer model.
+    let (rows, cols) = (4096, 2048);
+    let mut gpu = Head::new(&q8_tensor(rows, cols), 512 << 20).unwrap();
+
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.) / 16.).collect();
+    let mut y = vec![0.; rows];
+    let iters = 100u64;
+
+    for _ in 0..10 {
+        assert!(gpu.run(&x, &mut y));
+    }
+    gpu.split.reset();
+
+    let t = Instant::now();
+    for _ in 0..iters {
+        assert!(gpu.run(&x, &mut y));
+    }
+    let sync_ns = t.elapsed().as_nanos() / iters as u128;
+
+    for _ in 0..10 {
+        assert!(gpu.run_async(&x) && gpu.finish(&mut y));
+    }
+    gpu.split.reset();
+    let t = Instant::now();
+    for _ in 0..iters {
+        assert!(gpu.run_async(&x));
+        assert!(gpu.finish(&mut y));
+    }
+    let split_ns = t.elapsed().as_nanos() / iters as u128;
+
+    let s = gpu.split;
+    let k = s.calls.max(1) as u128;
+    let us = |ns: u128| ns as f64 / 1e3;
+    let stage = (s.write_ns + s.encode_ns + s.submit_ns + s.arm_ns) / k;
+    println!(
+        "\n== head projection {}x{} Q8_0, {iters} iters ==",
+        rows, cols
+    );
+    println!("  write     {:8.1} us", us(s.write_ns / k));
+    println!("  encode    {:8.1} us", us(s.encode_ns / k));
+    println!("  submit    {:8.1} us", us(s.submit_ns / k));
+    println!("  map-arm   {:8.1} us", us(s.arm_ns / k));
+    println!("  -> stage  {:8.1} us", us(stage));
+    println!("  poll-wait {:8.1} us", us(s.poll_ns / k));
+    println!("  copy-out  {:8.1} us", us(s.copy_ns / k));
+    println!("  -> finish {:8.1} us", us((s.poll_ns + s.copy_ns) / k));
+    println!("  run()     {:8.1} us", us(sync_ns));
+    println!("  split     {:8.1} us", us(split_ns));
+    println!(
+        "  poll share {:6.1}% of run()",
+        100. * (s.poll_ns / k) as f64 / sync_ns as f64
+    );
+
+    // What the parent can hide: a CPU matvec of the beta/alpha shape
+    // (2*v rows over hidden) issued between stage and finish.
+    let (v, hidden) = (32usize, 2560usize);
+    let fb: Vec<u8> = bytemuck::cast_slice(&vec![0.01f32; 2 * hidden * v]).to_vec();
+    let fw = Qt::from_parts(F32, 2 * v, hidden, fb).unwrap();
+    let fx: Vec<f32> = (0..hidden).map(|i| (i % 7) as f32 * 0.5).collect();
+    let mut ba = vec![0.; 2 * v];
+    let t = Instant::now();
+    for _ in 0..iters {
+        fw.matvec(&fx, &mut ba);
+    }
+    let cpu_ns = t.elapsed().as_nanos() / iters as u128;
+    println!("  cpu factors {:6.1} us (2*{v}x{hidden})", us(cpu_ns));
+
+    for _ in 0..10 {
+        assert!(gpu.run_async(&x));
+        fw.matvec(&fx, &mut ba);
+        assert!(gpu.finish(&mut y));
+    }
+    let t = Instant::now();
+    for _ in 0..iters {
+        assert!(gpu.run_async(&x));
+        fw.matvec(&fx, &mut ba);
+        assert!(gpu.finish(&mut y));
+    }
+    let pipelined_ns = t.elapsed().as_nanos() / iters as u128;
+    println!("  overlap   {:8.1} us (stage+cpu+finish)", us(pipelined_ns));
+    println!(
+        "  hideable  {:8.1} us (min(poll, cpu)), observed {:8.1} us vs serial {:8.1} us",
+        us((s.poll_ns / k).min(cpu_ns)),
+        us(sync_ns.saturating_sub(pipelined_ns)),
+        us(sync_ns + cpu_ns)
+    );
+    println!(
+        "  30-layer token: 30 finishes = {:.0} us of wait, {:.0}% of a {} us/token budget",
+        30. * us(s.poll_ns / k),
+        100. * 30. * (s.poll_ns / k) as f64 / (30. * sync_ns as f64),
+        30. * us(sync_ns)
+    );
 }
 
 #[test]

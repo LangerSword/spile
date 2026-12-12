@@ -56,6 +56,7 @@ pub struct ModelState {
     prefix: Option<(u32, deltanet::DeltaState, Vec<f32>)>,
     reused: usize,
     draft: Option<super::mtp::Draft>,
+    draft_internal: bool,
     failed: bool,
     capacity: usize,
     layers: Vec<LayerState>,
@@ -89,6 +90,50 @@ impl ModelState {
     }
     pub fn draft_stats(&self) -> Option<&crate::spec::AcceptStats> {
         self.draft.as_ref().map(|d| &d.stats)
+    }
+
+    /// Capture the draft KV history so a rejected suffix can be rewound.
+    ///
+    /// The batched-verification loop takes this *before* proposing a chain and
+    /// hands it back to [`draft_restore`] once it knows how many draft tokens
+    /// the target kept. `None` when MTP is off, so the caller needs no separate
+    /// enabled check.
+    pub fn draft_snapshot(&self) -> Option<super::mtp::KvSnapshot> {
+        self.draft.as_ref().map(super::mtp::Draft::snapshot_kv)
+    }
+
+    /// Draft `depth` tokens ahead of `token`, one NextN step per token.
+    ///
+    /// Each step commits the draft block's own output stream, so step `i + 1`
+    /// sees the token step `i` produced. Returns fewer than `depth` tokens when
+    /// the draft head runs out of stream or hits the cache bound.
+    pub fn draft_chain(&mut self, model: &Qwen4Model, token: u32, depth: usize) -> Vec<u32> {
+        self.draft
+            .as_mut()
+            .map_or_else(Vec::new, |d| d.propose_chain(model, token, depth))
+    }
+
+    /// Rewind the draft KV history to `snap`.
+    pub fn draft_restore(&mut self, snap: &super::mtp::KvSnapshot) {
+        if let Some(d) = self.draft.as_mut() {
+            d.restore_kv(snap);
+        }
+    }
+
+    /// Rewind only the draft KV history, keeping the latest committed stream
+    /// (the form the decode-loop verification needs; see
+    /// [`super::mtp::Draft::restore_kv_history`]).
+    pub fn draft_restore_history(&mut self, snap: &super::mtp::KvSnapshot) {
+        if let Some(d) = self.draft.as_mut() {
+            d.restore_kv_history(snap);
+        }
+    }
+
+    /// Whether a projecting step proposes one token itself. Depth-K mode in
+    /// the CLI turns this off and drives the draft from the decode loop;
+    /// prefill steps (no projection) always advance the draft history.
+    pub fn set_draft_internal(&mut self, on: bool) {
+        self.draft_internal = on;
     }
     pub fn check(&self) -> Result<(), &'static str> {
         if self.failed {
@@ -200,6 +245,7 @@ impl ModelState {
             capacity: ctx,
             failed: false,
             draft: None,
+            draft_internal: true,
             prefix: None,
             reused: 0,
             layers,
@@ -324,10 +370,15 @@ fn step(
         "the state belongs to another model"
     );
 
-    let proposal = st
-        .draft
-        .as_mut()
-        .and_then(|d| d.propose(model, token, project));
+    // Depth-K mode drives drafting from the decode loop and suppresses this
+    // one-step proposal on projecting steps; prefill steps still advance the
+    // draft history through it.
+    let draft_internal = st.draft_internal;
+    let proposal = st.draft.as_mut().and_then(|d| {
+        (!project || draft_internal)
+            .then(|| d.propose(model, token, project))
+            .flatten()
+    });
     // The PLE token window: the last `ple_ngram` tokens, oldest first. Pushed
     // before the blocks run, so the window ends at the current token.
     let window = cfg.ple_ngram.max(1);

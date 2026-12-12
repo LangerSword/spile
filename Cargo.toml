@@ -18,6 +18,10 @@ bytemuck = { version = "1", optional = true }
 [features]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
+[[example]]
+name = "expert_gpu_probe"
+required-features = ["gpu"]
+
 [profile.release]
 opt-level = 3
 lto = "thin"
