@@ -103,3 +103,47 @@ extern "C" __global__ void spile_matvec(const unsigned char* __restrict__ w,
         __syncthreads();
     }
 }
+
+// Q8_0 fast path. Same reduction tree and same per-thread accumulation order as
+// `spile_matvec` (256 threads per row, j = tid + 256k, then an 8-warp shared
+// reduce), so the float sum is bit-identical; only the per-element decode is
+// specialized. Because j = tid + 256k, the block index of every element a thread
+// touches advances by exactly 8 per step, and the byte inside the 34-byte block
+// is the constant tid%32, so both offsets hoist out of the loop. Scale loads are
+// byte-wise via spile_half_at: 34-byte blocks are only 2-byte aligned, and a
+// `__ldg` on `unsigned short*` faults on device (measured ILLEGAL_ADDRESS) —
+// never cast block pointers to wider types here.
+// Host only selects this when kind==Q8_0 and cols % 256 == 0.
+extern "C" __global__ void spile_matvec_q8(const unsigned char* __restrict__ w,
+                                          const float* __restrict__ x,
+                                          float* __restrict__ y, int cols,
+                                          long long row_bytes, int rows) {
+    __shared__ float warp_sums[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int lanes = blockDim.x >> 5;
+    const int inblk = tid & 31;                     // fixed byte inside a block
+    const int first = (tid >> 5) * 34 + 2 + inblk;   // first quant byte
+    const int nk = cols >> 8;                        // 256-wide steps
+    for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float sum = 0.0f;
+        for (int k = 0; k < nk; ++k) {
+            const int off = first + k * 272;   // 8 blocks * 34 bytes per step
+            float sc = spile_half_at(rowp, (tid >> 5) * 34 + k * 272);
+            int q = (int)(signed char)__ldg(rowp + off);
+            float xa = __ldg(&x[tid + (k << 8)]);
+            sum += sc * (float)q * xa;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) warp_sums[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < lanes) ? warp_sums[lane] : 0.0f;
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) y[row] = v;
+        }
+        __syncthreads();
+    }
+}

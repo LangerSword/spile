@@ -73,14 +73,17 @@ fn rows() -> usize {
 
 /// Slack bytes appended to each shared row stride (`SPILE_STAGE_PAD`, 0 / 4 /
 /// 16). Shared banks repeat every 128 B; the unpadded IQ3 stride at the probe
-/// shape is 784 B = 196 banks, i.e. 16 lanes land on 8 banks (2-way). +4 B makes
-/// the stride odd in banks and spreads all 16 lanes. It costs a 4-word store in
-/// the prologue and nothing in the decode.
+/// shape is 784 B = 196 banks, i.e. 16 lanes land on 8 banks (2-way), and the
+/// IQ4 up stride is 1088 B = 272 banks, i.e. 8-way. +4 B makes both strides odd
+/// in banks and spreads the lanes. Measured on both boxes: pad 4 beats pad 0 on
+/// every paired run (sm_86 487.9 -> 475.3 us, sm_120 143.4 -> 142.4 us), so 4 is
+/// the default; it costs a 4-word store in the prologue and nothing in the
+/// decode. `SPILE_STAGE_PAD=0|16` still selects the other two points.
 fn stage_pad() -> usize {
     match std::env::var("SPILE_STAGE_PAD").ok().as_deref() {
-        Some("4") => 4,
+        Some("0") => 0,
         Some("16") => 16,
-        _ => 0,
+        _ => 4,
     }
 }
 
@@ -422,7 +425,17 @@ impl Stage {
         let pad = stage_pad();
         let mut stage = Stage::default();
         let want_stage = staging_enabled(cc);
-        if want_stage && all(|m| m.gk) && all(|m| m.uk) {
+        // Which launches stage. Default is gate/up only: the down window is
+        // small (4.3 KiB at the probe shape) so its prologue is nearly all
+        // barrier -- measured on sm_86, staging down as well costs 3.7%
+        // (all_pad4 480.4 us vs gu-only 462.8 us mean of three interleaved
+        // runs) and on sm_120 ~1%. `SPILE_STAGE_WHICH=down|both` stages the
+        // others; `gu` (the default) and `down` exist so a measurement can say
+        // which launch a loss belongs to.
+        let which = std::env::var("SPILE_STAGE_WHICH").unwrap_or_else(|_| "gu".into());
+        let want_gu = want_stage && which != "down";
+        let want_down = want_stage && (which == "down" || which == "both");
+        if want_gu && all(|m| m.gk) && all(|m| m.uk) {
             let (rg, ru) = (blk_h * elem(first.gk), blk_h * elem(first.uk));
             let smem = rows * (rg + pad) + rows * (ru + pad);
             if metas
@@ -433,7 +446,7 @@ impl Stage {
                 stage.gu = Some((rg, ru, smem));
             }
         }
-        if want_stage && all(|m| m.dk) {
+        if want_down && all(|m| m.dk) {
             let rd = blk_f * elem(first.dk);
             if metas.iter().all(|m| stageable(m.doff, blk_f, m.dk)) && rows * (rd + pad) <= SMEM {
                 stage.down = Some((rd, rows * (rd + pad)));

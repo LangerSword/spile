@@ -42,6 +42,9 @@ fn kind_of(t: GgmlType) -> Result<i32, String> {
 pub struct CudaHead {
     stream: Arc<CudaStream>,
     func: CudaFunction,
+    /// Q8_0 fast path (same reduction tree, specialized decode); `None` when
+    /// the PTX has no such symbol or the shape does not fit the fast path.
+    func_q8: Option<CudaFunction>,
     weights: CudaSlice<u8>,
     input: CudaSlice<f32>,
     output: CudaSlice<f32>,
@@ -101,6 +104,17 @@ impl CudaHead {
         let func = module
             .load_function("spile_matvec")
             .map_err(|e| format!("CUDA symbol: {e}"))?;
+        // Optional specialization: a missing symbol is not an error, the generic
+        // kernel still runs. Measured SLOWER than generic on RTX 5060
+        // (135.0 vs 100.3 us at 4096x2048, standalone probe), so it stays
+        // opt-in via SPILE_Q8_FAST until a variant actually wins.
+        let func_q8 =
+            if kind == 3 && cols.is_multiple_of(256) && std::env::var_os("SPILE_Q8_FAST").is_some()
+            {
+                module.load_function("spile_matvec_q8").ok()
+            } else {
+                None
+            };
 
         let weights = stream
             .clone_htod(w.data())
@@ -124,6 +138,7 @@ impl CudaHead {
         Ok(Self {
             stream,
             func,
+            func_q8,
             weights,
             input,
             output,
@@ -174,18 +189,35 @@ impl CudaHead {
             .memcpy_htod(x, &mut self.input)
             .map_err(|e| format!("CUDA upload: {e}"))?;
         {
-            let mut launch = stream.launch_builder(&self.func);
-            launch
-                .arg(&self.weights)
-                .arg(&self.input)
-                .arg(&mut self.output)
-                .arg(&cols)
-                .arg(&row_bytes)
-                .arg(&kind)
-                .arg(&rows);
-            // SAFETY: grid, block and every argument match the kernel signature
-            // and the buffers were sized from the same `rows`/`cols`.
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            // The Q8_0 specialization drops the runtime `kind` argument; its
+            // grid/block and every other argument match the generic kernel.
+            if let Some(f) = &self.func_q8 {
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(&self.weights)
+                    .arg(&self.input)
+                    .arg(&mut self.output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: same shapes as the generic launch below; the fast-path
+                // kernel strides rows and reads one 34-byte block per element.
+                unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            } else {
+                let mut launch = stream.launch_builder(&self.func);
+                launch
+                    .arg(&self.weights)
+                    .arg(&self.input)
+                    .arg(&mut self.output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&kind)
+                    .arg(&rows);
+                // SAFETY: grid, block and every argument match the kernel
+                // signature and the buffers were sized from the same
+                // `rows`/`cols`.
+                unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            }
         }
         stream
             .memcpy_dtoh(&self.output, y)
@@ -358,4 +390,145 @@ fn subnormal_scales_match_cpu() {
             );
         }
     }
+}
+
+/// One Q8 fast-path launch, borrowing the head's buffers as disjoint fields so
+/// the launch builder can take `output` mutably at the same time as `func_q8`.
+#[cfg(test)]
+fn launch_q8(head: &mut CudaHead, cfg: LaunchConfig) -> Result<(), String> {
+    let CudaHead {
+        stream,
+        func_q8,
+        weights,
+        input,
+        output,
+        rows,
+        cols,
+        row_bytes,
+        ..
+    } = head;
+    let f = func_q8.as_ref().ok_or("no Q8 fast-path kernel")?;
+    let (cols, rows, row_bytes) = (*cols as i32, *rows as i32, *row_bytes);
+    let mut launch = stream.launch_builder(f);
+    launch
+        .arg(weights)
+        .arg(input)
+        .arg(output)
+        .arg(&cols)
+        .arg(&row_bytes)
+        .arg(&rows);
+    // SAFETY: shapes come from the buffers themselves; one block per row.
+    unsafe { launch.launch(cfg) }
+        .map(|_| ())
+        .map_err(|e| format!("CUDA launch: {e}"))
+}
+
+/// The Q8_0 fast path must be bit-identical to the generic kernel: same grid,
+/// same 256-thread-per-row tree, same per-thread accumulation order. If this
+/// ever drifts, the "isolated kernel win" was bought with different arithmetic.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn q8_fast_path_bit_exact() {
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    let (n, cols) = (64, 2048);
+    let w = q8_tensor(n, cols);
+    let mut fast = CudaHead::new(&w, 64 << 20).unwrap();
+    assert!(fast.func_q8.is_some(), "fast path not selected for Q8_0");
+    let mut slow = CudaHead::new(&w, 64 << 20).unwrap();
+    slow.func_q8 = None; // force the generic kind-dispatch kernel
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
+    let (mut a, mut b) = (vec![0.; n], vec![0.; n]);
+    assert!(fast.run(&x, &mut a));
+    assert!(slow.run(&x, &mut b));
+    assert_eq!(a.len(), n);
+    for (r, (p, q)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(
+            p.to_bits(),
+            q.to_bits(),
+            "row {r}: fast {p} vs generic {q} (max_abs must stay 0)"
+        );
+    }
+}
+
+/// CUDA-graph assessment for the per-token launch/sync tax: capture N launches
+/// of the resident Q8 kernel into a graph, replay it, and compare wall time and
+/// output against N direct launches. Everything stays device-resident here (no
+/// htod/dtoh), which is exactly the constraint for capturing the delta chain:
+/// a capture that contains `memcpy_htod` from pageable host memory is invalid,
+/// so the chain only becomes graphed once the activation is pinned or the
+/// per-token copies are replaced with graph-node parameter updates.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn graph_capture_replay() {
+    use cudarc::driver::sys::{CUgraphInstantiate_flags as Flags, CUstreamCaptureMode as Mode};
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    let (n, cols) = (4096, 2048);
+    let w = q8_tensor(n, cols);
+    let mut head = CudaHead::new(&w, 512 << 20).unwrap();
+    if head.func_q8.is_none() {
+        eprintln!("no Q8 fast path; skipping graph test");
+        return;
+    }
+    let cfg = LaunchConfig {
+        grid_dim: (head.grid, 1, 1),
+        block_dim: (BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let stream = head.stream.clone();
+    const REPEAT: usize = 8;
+    // Warm.
+    launch_q8(&mut head, cfg).unwrap();
+    stream.synchronize().unwrap();
+
+    let t = std::time::Instant::now();
+    for _ in 0..REPEAT {
+        launch_q8(&mut head, cfg).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let plain = t.elapsed();
+    let mut want = vec![0.; n];
+    stream.memcpy_dtoh(&head.output, &mut want).unwrap();
+
+    // Capture requires a non-default stream; CudaHead rides the legacy
+    // default stream, so on current backends this errors and the graph
+    // question stays open until the head moves to a created stream.
+    if let Err(e) = stream.begin_capture(Mode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+        eprintln!("graph capture unavailable on this stream: {e}");
+        return;
+    }
+    for _ in 0..REPEAT {
+        launch_q8(&mut head, cfg).unwrap();
+    }
+    let graph = stream
+        .end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+        .unwrap()
+        .expect("capture produced no graph");
+    graph.upload().unwrap();
+    stream.synchronize().unwrap();
+
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        graph.launch().unwrap();
+    }
+    stream.synchronize().unwrap();
+    let replay = t.elapsed() / 100;
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        for _ in 0..REPEAT {
+            launch_q8(&mut head, cfg).unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    let launches = t.elapsed() / 100;
+    let mut got = vec![0.; n];
+    graph.launch().unwrap();
+    stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+    assert_eq!(
+        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "graph replay changed the logits"
+    );
+    eprintln!(
+        "graph: {REPEAT} launches {launches:?}/token vs one replay {replay:?}/token (first {plain:?})"
+    );
 }
