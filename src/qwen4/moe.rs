@@ -16,6 +16,208 @@ use std::time::{Duration, Instant};
 
 use crate::profile;
 
+// ---------------------------------------------------------------------------
+// Expert popularity instrumentation (`SPILE_MOE_POPULARITY=1`).
+//
+// Counts, per (layer, expert), how many routed selections the router made.
+// It answers one question: over a long decode, what share of the top-8 picks
+// lands on a small per-layer expert set? (The 1 GiB GPU slab holds ~16 of 256
+// experts per layer, so coverage has to be read per layer, not globally.)
+//
+// Off (the default) nothing is allocated: each hook is one relaxed load of the
+// `OnceLock` plus a branch, and the model arithmetic is untouched. The table is
+// printed to stderr from an `atexit` hook, so it survives `serve` and `qwen4`
+// alike without touching `main.rs`.
+// ---------------------------------------------------------------------------
+
+struct Popularity {
+    layers: usize,
+    experts: usize,
+    calls: AtomicU64,
+    hits: Vec<AtomicU64>,
+}
+
+static POPULARITY: OnceLock<Option<Popularity>> = OnceLock::new();
+
+extern "C" {
+    fn atexit(cb: extern "C" fn()) -> std::os::raw::c_int;
+}
+
+/// The counter table, or `None` when the env knob is off. Initialised once.
+#[inline]
+fn popularity(cfg: &Qwen4Config) -> Option<&'static Popularity> {
+    POPULARITY
+        .get_or_init(|| {
+            let on = std::env::var("SPILE_MOE_POPULARITY")
+                .map(|v| v == "1" || v == "2")
+                .unwrap_or(false);
+            if !on {
+                return None;
+            }
+            let layers = cfg.n_layers.max(1);
+            let experts = cfg.n_experts.max(1);
+            let p = Popularity {
+                layers,
+                experts,
+                calls: AtomicU64::new(0),
+                hits: (0..layers * experts).map(|_| AtomicU64::new(0)).collect(),
+            };
+            // SAFETY: `popularity_dump` only reads this module's statics.
+            unsafe {
+                atexit(popularity_dump);
+            }
+            Some(p)
+        })
+        .as_ref()
+}
+
+/// Charge one routed selection set to `(block, expert)`.
+#[inline]
+fn record_popularity(cfg: &Qwen4Config, block: u16, picked: &[(usize, f32)]) {
+    let Some(p) = popularity(cfg) else {
+        return;
+    };
+    p.calls.fetch_add(1, Relaxed);
+    let base = block as usize * p.experts;
+    for &(e, _) in picked {
+        if let Some(c) = p.hits.get(base + e) {
+            c.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Coverage of the K most-selected experts of one layer, as a fraction.
+fn coverage(sorted_desc: &[u64], total: u64, k: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    sorted_desc.iter().take(k).sum::<u64>() as f64 / total as f64
+}
+
+extern "C" fn popularity_dump() {
+    let Some(p) = POPULARITY.get().and_then(|o| o.as_ref()) else {
+        return;
+    };
+    let experts = p.experts;
+    let layers = p.layers;
+    let mut per_layer: Vec<Vec<u64>> = Vec::with_capacity(layers);
+    let mut global: Vec<u64> = Vec::with_capacity(layers * experts);
+    for chunk in p.hits.chunks_exact(experts) {
+        let counts: Vec<u64> = chunk.iter().map(|c| c.load(Relaxed)).collect();
+        global.extend_from_slice(&counts);
+        let mut sorted = counts;
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        per_layer.push(sorted);
+    }
+    let total: u64 = per_layer.iter().flat_map(|r| r.iter()).sum();
+    let calls = p.calls.load(Relaxed);
+    if total == 0 {
+        eprintln!("[moe-popularity] no routed selections recorded");
+        return;
+    }
+    let per_call = total as f64 / calls.max(1) as f64;
+    eprintln!(
+        "[moe-popularity] {layers} layers x {experts} experts | {calls} forward calls | \
+         {total} routed selections ({per_call:.1}/call)"
+    );
+
+    // Global curve: informative only, the slab is per-layer.
+    let mut g = global.clone();
+    g.sort_unstable_by(|a, b| b.cmp(a));
+    let used = g.iter().filter(|&&c| c > 0).count();
+    let top660: u64 = g.iter().take(660).sum();
+    eprintln!(
+        "[moe-popularity] global: distinct (layer,expert) used {used}/{} | top-660 pairs = {:.1}% of selections",
+        layers * experts,
+        100.0 * top660 as f64 / total as f64
+    );
+
+    eprintln!(
+        "[moe-popularity] per-layer top-K coverage (weighted mean | worst layer | layers>=70%):"
+    );
+    for k in [8usize, 16, 24, 32, 48, 64, 96, 128] {
+        let kk = k.min(experts);
+        let mut weighted = 0u64;
+        let mut worst = 1.0f64;
+        let mut passing = 0usize;
+        let mut covs = Vec::with_capacity(layers);
+        for row in &per_layer {
+            let t: u64 = row.iter().sum();
+            let c = coverage(row, t, kk);
+            covs.push(c);
+            weighted += row.iter().take(kk).sum::<u64>();
+            worst = worst.min(c);
+            if c >= 0.70 {
+                passing += 1;
+            }
+        }
+        covs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p = |q: f64| covs[((covs.len() - 1) as f64 * q).round() as usize] * 100.0;
+        eprintln!(
+            "[moe-popularity]   K={kk:<3} {:>5.1}% | {:>5.1}% | {:>2}/{layers} | p10/p50/p90 {:.1}/{:.1}/{:.1}%",
+            100.0 * weighted as f64 / total as f64,
+            100.0 * worst,
+            passing,
+            p(0.10),
+            p(0.50),
+            p(0.90)
+        );
+    }
+
+    // Entropy per layer: H bits and its effective-expert count 2^H.
+    let mut hs = Vec::with_capacity(layers);
+    for row in &per_layer {
+        let t: u64 = row.iter().sum();
+        if t == 0 {
+            continue;
+        }
+        let h: f64 = row
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| {
+                let q = c as f64 / t as f64;
+                -q * q.log2()
+            })
+            .sum();
+        hs.push(h);
+    }
+    let mean_h: f64 = hs.iter().sum::<f64>() / hs.len().max(1) as f64;
+    let min_h = hs.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max_h = hs.iter().cloned().fold(0.0f64, f64::max);
+    let gt: u64 = g.iter().sum();
+    let gh: f64 = g
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let q = c as f64 / gt as f64;
+            -q * q.log2()
+        })
+        .sum();
+    eprintln!(
+        "[moe-popularity] entropy: per-layer H mean {mean_h:.2} bits (eff {:.0}/{experts}), \
+         min {min_h:.2} ({:.0}), max {max_h:.2} ({:.0}); global H {gh:.2} bits (uniform {:.2})",
+        mean_h.exp2(),
+        min_h.exp2(),
+        max_h.exp2(),
+        (layers * experts) as f64
+    );
+    if std::env::var("SPILE_MOE_POPULARITY")
+        .map(|v| v == "2")
+        .unwrap_or(false)
+    {
+        for (l, row) in per_layer.iter().enumerate() {
+            let t: u64 = row.iter().sum();
+            eprintln!(
+                "[moe-popularity] layer {l:02}: n={t} top16={:.1}% top32={:.1}% top64={:.1}% distinct={}",
+                100.0 * coverage(row, t, 16.min(experts)),
+                100.0 * coverage(row, t, 32.min(experts)),
+                100.0 * coverage(row, t, 64.min(experts)),
+                row.iter().filter(|&&c| c > 0).count()
+            );
+        }
+    }
+}
+
 /// `1 / (1 + e^-x)`.
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -141,7 +343,7 @@ fn moe_rows_per_item() -> usize {
 
 /// One token through the MoE: the routed experts plus the gated shared expert.
 pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
-    forward_rows(cfg, w, x, moe_rows_per_item())
+    forward_rows(cfg, w, x, moe_rows_per_item(), None)
 }
 
 /// [`forward`] with `rows_per_item` expert rows handled per parallel item.
@@ -149,7 +351,13 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
 /// Grouping only changes which items a thread owns: every element is still one
 /// `dot_row` over the same row window against the same input, so the result is
 /// bit-identical to the one-row path.
-fn forward_rows(cfg: &Qwen4Config, w: &Moe, x: &[f32], rows_per_item: usize) -> Vec<f32> {
+fn forward_rows(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    x: &[f32],
+    rows_per_item: usize,
+    block: Option<u16>,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
     let prof = profiling();
@@ -160,6 +368,9 @@ fn forward_rows(cfg: &Qwen4Config, w: &Moe, x: &[f32], rows_per_item: usize) -> 
     // The router is charged to its own slot, so it is read straight through the
     // registry instead of through the per-call accumulator below.
     let picked = profile::scope(profile::MOE_ROUTE, || route(cfg, w, x));
+    if let Some(block) = block {
+        record_popularity(cfg, block, &picked);
+    }
     // Two parallel regions across all experts; preserve route order for reduction.
     let f = cfg.ffn_expert;
     let hidden = cfg.hidden;
@@ -489,7 +700,7 @@ pub fn forward_cached(
 ) -> Vec<f32> {
     if !cache.fits(1) {
         cache.streamed(cfg.n_experts_used.min(cfg.n_experts));
-        return forward(cfg, w, x);
+        return forward_rows(cfg, w, x, moe_rows_per_item(), Some(block));
     }
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
@@ -504,6 +715,7 @@ pub fn forward_cached(
     let mut gate = vec![0.0f32; cfg.ffn_expert];
     let mut up = vec![0.0f32; cfg.ffn_expert];
     let picked = route(cfg, w, x);
+    record_popularity(cfg, block, &picked);
     src.cache.record(block, &picked);
     for (e, weight) in picked {
         src.ffn(e, x, &mut gate, &mut up, &mut down);
@@ -698,6 +910,7 @@ pub fn forward_cached_ex(
     };
     let picked = route(cfg, w, x);
     if let Some(mut out) = cuda.run(cfg, w, block, &picked, x) {
+        record_popularity(cfg, block, &picked);
         add_shared(cfg, w, x, &mut out);
         return out;
     }
@@ -901,6 +1114,11 @@ pub fn forward_chunk_mode(
     let picks: Vec<Vec<(usize, f32)>> = (0..tokens)
         .map(|t| picked(cfg, &logits[t * cfg.n_experts..(t + 1) * cfg.n_experts]))
         .collect();
+    if popularity(cfg).is_some() {
+        for p in &picks {
+            record_popularity(cfg, block, p);
+        }
+    }
     let mut out = shared_batch(cfg, w, xs, tokens);
     match mode {
         Routed::PerToken => {

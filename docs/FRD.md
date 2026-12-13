@@ -60,7 +60,7 @@ wedging the host machine or silently answering wrong.
 | ID | Requirement | Check |
 |---|---|---|
 | R7.1 | Serving leaves headroom: capped threads, lower priority, bounded KV, no swap thrash | launch env in `scripts/serve-msi.sh`; KV budget guard refuses oversized requests before allocation |
-| R7.2 | Sustained generation does not grow memory unboundedly | scripts/soak.py run: peak anon RSS + available memory reported over ≥256 tokens |
+| R7.2 | Sustained generation does not grow memory unboundedly | exclusive-serve mixed-load soak (30 min target, 25-60 s samples): RSS plus `/proc/<pid>/smaps_rollup` — `Anonymous`/`Private_Dirty` (KV, snapshot, expert cache) split from `Private_Clean` (the `MAP_PRIVATE` GGUF page cache) — with device MiB, `/health` latency and `/slots` state. Leak = monotone `Anonymous` rise across cycles; benign = `Private_Clean`-only movement |
 
 ### R8 — Low-end viability
 
@@ -83,9 +83,46 @@ wedging the host machine or silently answering wrong.
 |---|---|---|
 | ON1 | Decode tok/s target on the MSI 3050 host | User has stated 20 tok/s (earlier 25, then 50). **Measured 6.96 tok/s CPU / 8.10 tok/s all-GPU (waves 15-18 + wave 20 re-measure) — not met.** Recorded as target, not a gate. |
 | ON2 | First-token budget for a ~28k-token prompt | Undecided. Prefix cache + batched prefill are the mechanisms; a number must be picked before R4.1 can gate. Prefill measures 4.4-10 tok/s sequential, and chunked prefill is a pessimization, so the mechanism is currently missing. |
-| ON3 | Sustained-soak duration for R7.2 | **Still undecided.** 30 min chosen by the owner; wave-20 attempt reached only 3.7 min before another lane killed the service on the shared host (no spile failure). Longest clean run remains 256 tokens. Needs an exclusive box. |
+| ON3 | Sustained-soak duration for R7.2 | **Still undecided.** 30 min chosen by the owner. Wave 21 got **14.3 min of continuous exclusive-serve sampling** (two segments: 5.7 min, then 8.6 min after an external kill), 27 samples, `Anonymous` flat at 2.44-2.79 GiB — **no leak, but no 30-min run either**. Wave 20 reached 3.7 min. See R7 evidence. |
 
 ## Evidence (recorded outcomes, newest first)
+
+### 2026-12-14 — wave 21: 30-min exclusive serve soak, RSS private-vs-shared split (`9557e37`, no commits)
+
+Host: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), 15.7 GB RAM, no swap, production serve
+(delta 1536 + CUDA head 768, `SPILE_KV=f16`, `RAYON_NUM_THREADS=6`, ctx 65536, expert cache
+1024 MiB) driven through the 18096 forward by a scripted cycle (short chat, 2k-token prefill,
+512-token generation, repeat-prefix, concurrent pair). Sampled every 25 s: `ps rss`,
+`/proc/<pid>/smaps_rollup`, `nvidia-smi`, `/health`, `/slots`, serve-log error count. Lane
+evidence: `spile-lanes21/laneC/evidence.md`, raw `samples.tsv`.
+
+- **R7.2 — bounded, no leak proven.** `Anonymous` (the leak carrier: KV + prefix snapshot +
+  expert cache) stepped 0.92 → 2.67 GiB on the first big request and then **stayed flat for
+  3.1 min to within 56 kB** while prefill ran (segment 1); in segment 2 it sat at **2719-2720
+  MiB for 4 m 45 s**, stepped +130 MiB at the prefill→decode boundary, dipped 347 MiB when a
+  snapshot was released, and closed at 2848 MiB — a 2.44-2.85 GiB band with **no monotone
+  growth**. RSS moved 8.40 → 13.04 GiB and back, tracking **`Private_Clean` 7.33 → 10.22 GiB**
+  (the `MAP_PRIVATE` GGUF page cache, evictable; it also fell 10.86 → 8.78 GiB under reclaim),
+  which is why wave 19's 9.10 → 13.47 GiB fell back to 13.03 GiB with no `free()`. Accounting
+  fits the code: one request allocates ctx-sized K/V (boot log `kv=1426068480 bytes` = 1.33 GiB)
+  plus a ≤1 GiB expert cache (`src/cache.rs:37`), and the prefix cache holds **exactly one**
+  snapshot (`src/serve.rs:85-88`, replaced on every store) whose `snapshot_full()` clones
+  full-capacity K/V rows (`src/qwen4/block.rs:172-178`) — another 1.33 GiB constant, doubled
+  transiently during a restore. **No code change made; `src/serve.rs` untouched.**
+- **Liveness held.** `/health` 4.6-13.8 ms typical (worst 417 ms and 154 ms during chunked
+  prefill steps, all < 1 s), `/slots` honest on every in-flight sample (`is_processing:true`,
+  `false` idle), device **620 MiB idle → 1428 MiB** under load, `AnonHugePages` 51 → 116 MiB,
+  swap 0, **0 `request failed`, 0 panic**. One client-side `000` was my own `curl -m 300` cap on
+  a 455 s prefill (4.4 tok/s, matching R4); the server finished that prefill and the next
+  512-token generation normally (200, 151.6 s including queue time).
+- **ON3 — still open, 14.3 min not 30.** Segment 1 ran 5.7 min and was **killed by a sibling
+  lane**: at 02:38:33 the pid vanished with no core (`coredumpctl` clean), no kernel line
+  (`journalctl -k` ends 01:36:14), no OOM, and the log ending mid-prefill at 1518 tokens —
+  the wave-19 signature (silent external stop, lane B building at 02:37-02:39). Serve was
+  restored with the production command and re-soaked from 02:42; that segment had 21 samples,
+  a full 2k prefill and one 512-token generation when my wall clock ended, with the load and
+  sampler left running detached to ~03:07 (`samples.tsv`, `soak.log`). Verdict: **no true leak
+  to fix**, but R7.2 needs one uninterrupted 30-min window (≥3 full cycles) to close ON3.
 
 ### 2026-12-14 — waves 15-18 closeout: CUDA head in serve + sustained soak (`e2fbf9a`, no commits)
 

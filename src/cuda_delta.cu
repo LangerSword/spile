@@ -378,6 +378,46 @@ extern "C" __global__ void spile_delta_matvec_q8r2(const unsigned char* __restri
     matvec_body_q8_r2(w, x, y, cols, row_bytes, rows);
 }
 
+// fp16-weight projection (`SPILE_DELTA_TRANSCODE=f16`). The Q8_0 blocks are
+// decoded once at placement into one fp16 per element, so the per-element
+// work collapses from (int8 load + int->float + d*q multiply) to a single fp16
+// load and one multiply into the accumulator. The walk is the packed kernel's,
+// bit for bit: same warp-per-row grid, same four accumulator slots, same
+// j/j+32/j+64/j+96 element map, same `(s0+s1)+(s2+s3)` fold and shuffle tree.
+// Only the operand's provenance changes. What is stored is round_f16(d*q) --
+// that rounding is the drift this arm exists to measure, not a bug: the exact
+// product needs up to 19 significand bits and fp16 keeps 11.
+__device__ __forceinline__ void matvec_body_f16(const unsigned char* __restrict__ w,
+                                                const float* __restrict__ x,
+                                                float* __restrict__ y, int cols,
+                                                long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (; j + 96 < cols; j += 128) {
+            s0 += spile_half_at(rowp, j * 2) * __ldg(x + j);
+            s1 += spile_half_at(rowp, j * 2 + 64) * __ldg(x + j + 32);
+            s2 += spile_half_at(rowp, j * 2 + 128) * __ldg(x + j + 64);
+            s3 += spile_half_at(rowp, j * 2 + 192) * __ldg(x + j + 96);
+        }
+        for (; j < cols; j += 32) s0 += spile_half_at(rowp, j * 2) * x[j];
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_f16(const unsigned char* __restrict__ w,
+                                                  const float* __restrict__ x,
+                                                  float* __restrict__ y, int cols,
+                                                  long long row_bytes, int kind, int rows) {
+    matvec_body_f16(w, x, y, cols, row_bytes, rows);
+}
+
 // The runtime-kind kernel stays as the fallback and as the bench's "before".
 extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,
@@ -477,6 +517,41 @@ __device__ __forceinline__ void beta_body(const unsigned char* __restrict__ w,
         factors[h] = 1.0f / (1.0f + expf(-b));
         factors[v + h] = expf(params[h] * sp);
     }
+}
+
+// The beta/alpha head kernel over fp16-transcoded weights: same per-head dot,
+// same `spile_sum` reduction and the same sigmoid/softplus as `beta_body`.
+__device__ __forceinline__ void beta_body_f16(const unsigned char* __restrict__ w,
+                                              const float* __restrict__ x,
+                                              const float* __restrict__ params,
+                                              float* __restrict__ factors, int cols,
+                                              long long row_bytes, int v) {
+    __shared__ float tmp[8];
+    const int h = blockIdx.x;
+    const int i = threadIdx.x;
+    const unsigned char* rb = w + (long long)h * row_bytes;
+    const unsigned char* ra = w + (long long)(v + h) * row_bytes;
+    float b = 0.0f, g = 0.0f;
+    for (int j = i; j < cols; j += blockDim.x) {
+        b += spile_half_at(rb, j * 2) * x[j];
+        g += spile_half_at(ra, j * 2) * x[j];
+    }
+    b = spile_sum(tmp, i, b, blockDim.x);
+    g = spile_sum(tmp, i, g, blockDim.x);
+    if (i == 0) {
+        const float z = g + params[v + h];
+        const float sp = (z > 20.0f) ? z : log1pf(expf(z));
+        factors[h] = 1.0f / (1.0f + expf(-b));
+        factors[v + h] = expf(params[h] * sp);
+    }
+}
+
+extern "C" __global__ void spile_delta_beta_f16(const unsigned char* __restrict__ w,
+                                                const float* __restrict__ x,
+                                                const float* __restrict__ params,
+                                                float* __restrict__ factors, int cols,
+                                                long long row_bytes, int kind, int v) {
+    beta_body_f16(w, x, params, factors, cols, row_bytes, v);
 }
 
 extern "C" __global__ void spile_delta_beta(const unsigned char* __restrict__ w,

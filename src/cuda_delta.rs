@@ -88,11 +88,19 @@ pub struct CudaDelta {
     /// unchanged (mapping probe). Bench arm only, like `matvec_q8_lb`.
     #[allow(dead_code)]
     matvec_q8_r2: Option<CudaFunction>,
+    /// `spile_delta_matvec_f16`: the projection over fp16-transcoded Q8_0
+    /// weights. Same launch signature; `row_bytes` is `cols * 2`.
+    matvec_f16: Option<CudaFunction>,
     /// `SPILE_DELTA_STAGE`: 0 forces the byte kernel, 4/8/16 force that many
     /// staged rows, unset picks the largest size that fits.
     stage_mode: i32,
+    /// `SPILE_DELTA_TRANSCODE=f16`: read the Q8_0 projections from the fp16
+    /// device copies instead of decoding packed bytes per element.
+    transcode: bool,
     beta: CudaFunction,
     beta_k: [Option<CudaFunction>; 6],
+    /// `spile_delta_beta_f16`: the beta/alpha head kernel over fp16 weights.
+    beta_f16: Option<CudaFunction>,
     conv: CudaFunction,
     /// The split delta-rule and gated-norm kernels: the fallback when the fused
     /// kernel is unavailable, and the "before" side of the bench.
@@ -103,11 +111,17 @@ pub struct CudaDelta {
     /// Packed `qkv_gate` (rows x hidden) and `ssm_out` (hidden x value_dim).
     qkv_w: CudaSlice<u8>,
     out_w: CudaSlice<u8>,
+    /// fp16-transcoded copies of the Q8_0 projections (`SPILE_DELTA_TRANSCODE=f16`).
+    /// One fp16 per element, `round_f16(d*q)`; `None` keeps the packed decode.
+    qkv_wf16: Option<CudaSlice<u16>>,
+    out_wf16: Option<CudaSlice<u16>>,
     /// `beta_alpha` (`2V x hidden`) plus `a` and `dt_bias`, so the per-token
     /// factors are a kernel instead of a CPU matvec. `None` when the checkpoint
     /// stores that projection in a type the decode does not cover; the CPU
     /// matvec below then stays in charge, exactly as before.
     ba_w: Option<CudaSlice<u8>>,
+    /// fp16 bytes of `beta_alpha` when it is Q8_0 and transcode is on.
+    ba_wf16: Option<CudaSlice<u16>>,
     ba_s: Option<CudaSlice<f32>>,
     ba_row_bytes: i64,
     ba_kind: i32,
@@ -244,6 +258,43 @@ impl HostSplit {
     }
 }
 
+/// `SPILE_DELTA_TRANSCODE=f16` opts a block into the fp16-weight projection.
+/// Unset (or any other value) keeps the packed Q8_0 decode, byte for byte.
+fn transcode_f16() -> bool {
+    std::env::var("SPILE_DELTA_TRANSCODE").as_deref() == Ok("f16")
+}
+
+/// Bytes the weight buffer of `w` needs at this transcode mode: a Q8_0 tensor
+/// becomes one fp16 per element (`rows*cols*2`), everything else keeps its
+/// packed bytes rounded up to a 4-byte allocation.
+fn weight_bytes(w: &crate::tensor::Qt, transcode: bool) -> usize {
+    if transcode && w.ty() == GgmlType::Q8_0 {
+        w.rows() * w.cols() * 2
+    } else {
+        w.data().len().next_multiple_of(4)
+    }
+}
+
+/// Decode a Q8_0 tensor on the host to fp16 values, exactly as the device
+/// decode would compute them: `round_f16(d * q)` with `d` the block's fp16
+/// scale widened to f32 and `q` the signed byte. The rounding is the drift the
+/// transcode arm measures. `None` for any other type.
+fn q8_to_f16(w: &crate::tensor::Qt) -> Option<Vec<u16>> {
+    if w.ty() != GgmlType::Q8_0 {
+        return None;
+    }
+    let (rows, cols) = (w.rows(), w.cols());
+    let mut out = Vec::with_capacity(rows * cols);
+    let mut row = vec![0f32; cols];
+    for r in 0..rows {
+        w.row(r, &mut row);
+        for &v in &row {
+            out.push(half::f16::from_f32(v).to_bits());
+        }
+    }
+    Some(out)
+}
+
 // One PTX image per architecture: a 30-layer model builds 30 of these and
 // NVRTC is the expensive half, so the image and its loaded module are shared
 // process-wide through [`crate::cuda_common`].
@@ -252,6 +303,13 @@ impl CudaDelta {
     /// device activation and state buffer. `None` on a shape the kernels or
     /// the model cannot express.
     pub fn bytes(c: &Qwen4Config, w: &LinearAttn) -> Option<usize> {
+        Self::bytes_impl(c, w, transcode_f16())
+    }
+
+    /// [`bytes`] at an explicit transcode mode: the fp16 arm allocates one
+    /// fp16 per element for each Q8_0 projection, so its budget is ~1.9x the
+    /// packed one (34 bytes per 32 elements vs 64) and placement stops sooner.
+    fn bytes_impl(c: &Qwen4Config, w: &LinearAttn, transcode: bool) -> Option<usize> {
         let d = c.ssm_state;
         let k = c.ssm_groups;
         let v = c.ssm_dt_rank;
@@ -294,12 +352,12 @@ impl CudaDelta {
             // the beta/alpha head kernel's a and dt_bias copy
             + 2 * v;
         (4 * floats)
-            .checked_add(w.qkv_gate.data().len().next_multiple_of(4))?
-            .checked_add(w.out.data().len().next_multiple_of(4))?
+            .checked_add(weight_bytes(&w.qkv_gate, transcode))?
+            .checked_add(weight_bytes(&w.out, transcode))?
             .checked_add(
                 // resident only when the decode covers that projection's type
                 if kind_of(w.beta_alpha.ty()).is_ok() {
-                    w.beta_alpha.data().len().next_multiple_of(4)
+                    weight_bytes(&w.beta_alpha, transcode)
                 } else {
                     0
                 },
@@ -307,7 +365,19 @@ impl CudaDelta {
     }
 
     pub fn new(c: &Qwen4Config, w: &LinearAttn, budget: usize) -> Result<Self, String> {
-        let need = Self::bytes(c, w).ok_or("unsupported DeltaNet shape")?;
+        Self::new_impl(c, w, budget, transcode_f16())
+    }
+
+    /// [`new`] at an explicit transcode mode. `transcode` turns each Q8_0
+    /// projection into an fp16 device buffer at placement; `false` uploads the
+    /// packed bytes and runs the existing decode kernels, unchanged.
+    fn new_impl(
+        c: &Qwen4Config,
+        w: &LinearAttn,
+        budget: usize,
+        transcode: bool,
+    ) -> Result<Self, String> {
+        let need = Self::bytes_impl(c, w, transcode).ok_or("unsupported DeltaNet shape")?;
         if need > budget {
             return Err("DeltaNet exceeds CUDA budget".into());
         }
@@ -385,6 +455,9 @@ impl CudaDelta {
             *slot = optional(&format!("spile_delta_matvec_q8mb{mb}"));
         }
         let matvec_q8_r2 = optional("spile_delta_matvec_q8r2");
+        // fp16 transcode kernels; absent only on an image older than this one,
+        // in which case the transcode arm refuses rather than run the wrong path.
+        let matvec_f16 = optional("spile_delta_matvec_f16");
         // Off by default, and now measured: the solo A/B on an exclusive
         // RTX 5060 (no compute co-tenant; the 3050 host has neither the repo nor
         // nvcc, so the wave-16/17 numbers above stay UNVERIFIED) ran byte /
@@ -412,10 +485,21 @@ impl CudaDelta {
             *slot = optional(&format!("spile_delta_beta_k{k}"));
         }
         let update_gate = optional("spile_delta_update_gate");
+        let beta_f16 = optional("spile_delta_beta_f16");
 
         let upload = |bytes: &[u8]| {
             stream
                 .clone_htod(bytes)
+                .map_err(|e| format!("CUDA weights: {e}"))
+        };
+        let upload16 = |v: &[u16]| {
+            stream
+                .clone_htod(v)
+                .map_err(|e| format!("CUDA weights: {e}"))
+        };
+        let dummy_w = || {
+            stream
+                .alloc_zeros::<u8>(1)
                 .map_err(|e| format!("CUDA weights: {e}"))
         };
         let zeros = |n: usize| {
@@ -423,18 +507,63 @@ impl CudaDelta {
                 .alloc_zeros::<f32>(n)
                 .map_err(|e| format!("CUDA buffer: {e}"))
         };
-        let qkv_w = upload(w.qkv_gate.data())?;
-        let out_w = upload(w.out.data())?;
+        // Which projections transcode. A transcoded projection drops its packed
+        // upload (a 1-byte placeholder keeps the field's type), so the resident
+        // footprint is the fp16 size, not packed + fp16.
+        let qkv_f16 = transcode && qkv_kind == 3;
+        let out_f16 = transcode && out_kind == 3;
+        if (qkv_f16 || out_f16) && matvec_f16.is_none() {
+            return Err("CUDA transcode kernel spile_delta_matvec_f16 missing".into());
+        }
+        let qkv_wf16 = if qkv_f16 {
+            Some(upload16(
+                &q8_to_f16(&w.qkv_gate).ok_or("qkv_gate not Q8_0")?,
+            )?)
+        } else {
+            None
+        };
+        let out_wf16 = if out_f16 {
+            Some(upload16(&q8_to_f16(&w.out).ok_or("ssm_out not Q8_0")?)?)
+        } else {
+            None
+        };
+        let qkv_w = if qkv_f16 {
+            dummy_w()?
+        } else {
+            upload(w.qkv_gate.data())?
+        };
+        let out_w = if out_f16 {
+            dummy_w()?
+        } else {
+            upload(w.out.data())?
+        };
         // The beta/alpha projection rides the same decode path as the others;
         // a type it does not cover leaves the CPU matvec in charge.
         let ba_kind = kind_of(w.beta_alpha.ty()).unwrap_or(-1);
         let ba_rows = w.beta_alpha.rows();
-        let (ba_w, ba_s, ba_row_bytes) = if ba_kind >= 0 {
+        let ba_f16 = transcode && ba_kind == 3;
+        if ba_f16 && beta_f16.is_none() {
+            return Err("CUDA transcode kernel spile_delta_beta_f16 missing".into());
+        }
+        let (ba_w, ba_wf16, ba_s, ba_row_bytes) = if ba_kind >= 0 {
             let mut s = vec![0f32; 2 * v];
             s[..v].copy_from_slice(&w.a);
             s[v..].copy_from_slice(&w.dt_bias);
+            let bwf16 = if ba_f16 {
+                Some(upload16(
+                    &q8_to_f16(&w.beta_alpha).ok_or("beta_alpha not Q8_0")?,
+                )?)
+            } else {
+                None
+            };
+            let bw = if ba_f16 {
+                None
+            } else {
+                Some(upload(w.beta_alpha.data())?)
+            };
             (
-                Some(upload(w.beta_alpha.data())?),
+                bw,
+                bwf16,
                 Some(
                     stream
                         .clone_htod(&s)
@@ -443,7 +572,7 @@ impl CudaDelta {
                 (w.beta_alpha.data().len() / ba_rows) as i64,
             )
         } else {
-            (None, None, 0)
+            (None, None, None, 0)
         };
         // The conv taps and the norm are small and read once per channel, so
         // they are decoded on the CPU exactly as `gpu::Delta` packs them.
@@ -495,16 +624,22 @@ impl CudaDelta {
             matvec_q8s_pad,
             matvec_q8_lb,
             matvec_q8_r2,
+            matvec_f16,
             stage_mode,
+            transcode,
             beta,
             beta_k,
+            beta_f16,
             conv,
             update,
             gate,
             update_gate,
             qkv_w,
             out_w,
+            qkv_wf16,
+            out_wf16,
             ba_w,
+            ba_wf16,
             ba_s,
             ba_row_bytes,
             ba_kind,
@@ -653,7 +788,7 @@ impl CudaDelta {
             .memcpy_htod(&self.x_host, &mut self.x)
             .map_err(|e| format!("CUDA upload: {e}"))?;
 
-        if self.ba_w.is_some() {
+        if self.ba_w.is_some() || self.ba_wf16.is_some() {
             return Ok(());
         }
         // The beta/alpha factors are a 2V x hidden matvec plus a sigmoid and a
@@ -688,6 +823,9 @@ impl CudaDelta {
     /// device-resident. Otherwise `prepare_inputs` already uploaded them.
     fn launch_factors(&mut self) -> Result<(), String> {
         let v = self.v;
+        if self.ba_wf16.is_some() {
+            return self.launch_factors_f16();
+        }
         let Some(bw) = self.ba_w.as_ref() else {
             return Ok(());
         };
@@ -719,6 +857,44 @@ impl CudaDelta {
             .arg(&vv);
         // SAFETY: one block per head, 2*V rows in the buffer, and the
         // factors slice holds both the beta and the decay halves.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// The per-token beta/alpha factors over the fp16 default projection. Same
+    /// launch shape as `launch_factors`; `row_bytes` is one fp16 per element.
+    fn launch_factors_f16(&mut self) -> Result<(), String> {
+        let v = self.v;
+        let Some(bw) = self.ba_wf16.as_ref() else {
+            return Ok(());
+        };
+        let Some(bs) = self.ba_s.as_ref() else {
+            return Ok(());
+        };
+        let f = self
+            .beta_f16
+            .as_ref()
+            .ok_or("CUDA symbol spile_delta_beta_f16")?;
+        let cfg = LaunchConfig {
+            grid_dim: (v as u32, 1, 1),
+            block_dim: (BETA_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols, row_bytes, kind, vv) =
+            (self.hidden as i32, (self.hidden as i64) * 2, 1i32, v as i32);
+        let stream = self.stream.clone();
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(bw)
+            .arg(&self.x)
+            .arg(bs)
+            .arg(&mut self.factors)
+            .arg(&cols)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&vv);
+        // SAFETY: one block per head, 2*V rows in the fp16 buffer, factors
+        // holds both halves; the buffer is rows*cols fp16 values.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -884,6 +1060,18 @@ impl CudaDelta {
     fn launch_matvec_block(&mut self, out: bool, generic: bool, block: u32) -> Result<(), String> {
         let warps = (block / 32) as usize;
         let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
+        // The fp16 arm reads its own buffer and its own row stride; it never
+        // goes through the packed/staged kernels.
+        if !generic && self.transcode && kind == 3 {
+            let has = if out {
+                self.out_wf16.is_some()
+            } else {
+                self.qkv_wf16.is_some()
+            };
+            if has {
+                return self.launch_matvec_f16(out, rows_total, cols, block);
+            }
+        }
         // Q8_0 rows that are 16-byte aligned take the staged kernel; every
         // other kind and shape keeps the byte-addressed one.
         if !generic && kind == 3 {
@@ -926,6 +1114,55 @@ impl CudaDelta {
             .arg(&rows);
         // SAFETY: grid, block and every argument match the kernel signature and
         // the buffers were sized from the same shapes.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// `proj`/`y` over the fp16 weight copy: same warp-per-row geometry and the
+    /// same launch slots as the byte kernel, but `row_bytes = cols * 2` and the
+    /// `kind` operand is ignored by the kernel.
+    fn launch_matvec_f16(
+        &mut self,
+        out: bool,
+        rows_total: usize,
+        cols: usize,
+        block: u32,
+    ) -> Result<(), String> {
+        let warps = (block / 32) as usize;
+        let f = self
+            .matvec_f16
+            .clone()
+            .ok_or("CUDA symbol spile_delta_matvec_f16")?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,
+                1,
+                1,
+            ),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols_i, rows_i, row_bytes) = (cols as i32, rows_total as i32, (cols * 2) as i64);
+        let kind = 1i32;
+        let stream = self.stream.clone();
+        let (w, out_buf, x) = if out {
+            let w = self.out_wf16.as_ref().ok_or("no fp16 ssm_out")?;
+            (w, &mut self.y, &self.value)
+        } else {
+            let w = self.qkv_wf16.as_ref().ok_or("no fp16 qkv_gate")?;
+            (w, &mut self.proj, &self.x)
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(out_buf)
+            .arg(&cols_i)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows_i);
+        // SAFETY: grid, block and arguments match spile_delta_matvec_f16; the
+        // buffer holds rows*cols fp16 values.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -1555,6 +1792,25 @@ mod tests {
             norm: vec![0.7; d],
             out: packed(GgmlType::Q8_0, c.hidden, inner, 18),
         }
+    }
+
+    /// Q8_0 with a chosen fp16 scale and random int8 quants, so the transcode
+    /// drift test can use a non-power-of-two scale; `real_weights`'s constant
+    /// 0x2400 is a power of two and makes `d*q` exactly representable in fp16.
+    fn q8_scale(rows: usize, cols: usize, seed: u32, scale: u16) -> Qt {
+        fn lcg(seed: &mut u32) -> u32 {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *seed >> 24
+        }
+        let mut bytes = vec![0u8; rows * cols / 32 * 34];
+        let mut s = seed;
+        for b in bytes.iter_mut() {
+            *b = lcg(&mut s) as u8;
+        }
+        for blk in bytes.as_chunks_mut::<34>().0 {
+            blk[0..2].copy_from_slice(&scale.to_le_bytes());
+        }
+        Qt::from_parts(GgmlType::Q8_0, rows, cols, bytes).unwrap()
     }
 
     /// Evidence for the assembled-path gap (wave 13): split one real-shape
@@ -2294,6 +2550,193 @@ mod tests {
                     if out { "out" } else { "proj" }
                 );
                 assert_eq!(bad, 0, "{arm} is not bit-identical ({out})");
+            }
+        }
+    }
+
+    /// Host-only: a Q8_0 tensor whose block scales include subnormals
+    /// (0x0001 and 0x8001) transcode to finite fp16 with bounded rounding. The
+    /// low bits of a subnormal-scale product fall off the fp16 significand, so
+    /// this is the worst case the transcode arm can produce; it must not turn
+    /// into NaN/Inf or an unbounded error.
+    #[test]
+    fn transcode_subnormal_scales_round() {
+        let scales: [u16; 4] = [0x0001, 0x8001, 0x2400, 0xbc00];
+        let (rows, cols) = (2usize, 4 * 32);
+        let mut bytes = vec![0u8; rows * cols / 32 * 34];
+        for r in 0..rows {
+            for (b, &scale) in scales.iter().enumerate() {
+                let off = (r * 4 + b) * 34;
+                bytes[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                for (j, q) in bytes[off + 2..off + 34].iter_mut().enumerate() {
+                    *q = (((j as i32 * 7) % 255) - 127) as i8 as u8;
+                }
+            }
+        }
+        let t = Qt::from_parts(GgmlType::Q8_0, rows, cols, bytes).unwrap();
+        let f16v = q8_to_f16(&t).unwrap();
+        assert_eq!(f16v.len(), rows * cols);
+        let mut exact = vec![0f32; cols];
+        for r in 0..rows {
+            t.row(r, &mut exact);
+            for j in 0..cols {
+                let got = half::f16::from_bits(f16v[r * cols + j]).to_f32();
+                let exp = exact[j];
+                assert!(got.is_finite(), "row {r} col {j} not finite");
+                assert!(
+                    (got - exp).abs() <= exp.abs() * 1e-3 + 1e-7,
+                    "row {r} col {j}: {got} vs {exp}"
+                );
+            }
+        }
+    }
+
+    /// The fp16 transcode arm's drift against the packed path at the real
+    /// shapes: same activation, same recurrent start, so the only difference is
+    /// the weight rounding `round_f16(d*q)`. Reports max relative error of the
+    /// projection, the block output and the per-token factors, plus how many
+    /// projection rows moved a bit (a rounding that moved nothing would mean
+    /// the fp16 path silently fell back). The asserted bounds are the ones
+    /// measured on this fixture.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn proj_transcode_drift_vs_packed() {
+        let c = real_cfg();
+        let mut w = real_weights(&c, GgmlType::Q8_0);
+        // `real_weights` pins the Q8_0 scale to 0x2400 (a power of two), for
+        // which d*q has <= 7 significand bits and fp16 is exact -- no drift to
+        // measure. Real checkpoint scales carry a full mantissa; swap in one so
+        // round_f16(d*q) actually loses bits.
+        w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
+        w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false).unwrap();
+        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true).unwrap();
+        assert!(
+            f16.qkv_wf16.is_some() && f16.out_wf16.is_some(),
+            "fp16 buffers missing -- transcode arm did not build"
+        );
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 19) as f32 - 9.) * 0.01)
+            .collect();
+        let vlen = 2 * c.ssm_dt_rank;
+        let rel = |a: f32, b: f32| (a - b).abs() as f64 / (1.0 + a.abs() as f64);
+        let (mut wproj, mut wy, mut wfac) = (0.0f64, 0.0f64, 0.0f64);
+        for _ in 0..4 {
+            let yp = packed.run(&w, &x).unwrap();
+            let yf = f16.run(&w, &x).unwrap();
+            let mut ap = vec![0f32; packed.proj.len()];
+            let mut af = vec![0f32; f16.proj.len()];
+            packed.stream.memcpy_dtoh(&packed.proj, &mut ap).unwrap();
+            f16.stream.memcpy_dtoh(&f16.proj, &mut af).unwrap();
+            for (a, b) in ap.iter().zip(&af) {
+                wproj = wproj.max(rel(*a, *b));
+            }
+            for (a, b) in yp.iter().zip(&yf) {
+                wy = wy.max(rel(*a, *b));
+            }
+            let mut fp = vec![0f32; vlen];
+            let mut ff = vec![0f32; vlen];
+            packed.stream.memcpy_dtoh(&packed.factors, &mut fp).unwrap();
+            f16.stream.memcpy_dtoh(&f16.factors, &mut ff).unwrap();
+            for (a, b) in fp.iter().zip(&ff) {
+                wfac = wfac.max(rel(*a, *b));
+            }
+        }
+        let mut ap = vec![0f32; packed.proj.len()];
+        let mut af = vec![0f32; f16.proj.len()];
+        packed.stream.memcpy_dtoh(&packed.proj, &mut ap).unwrap();
+        f16.stream.memcpy_dtoh(&f16.proj, &mut af).unwrap();
+        let bad = ap
+            .iter()
+            .zip(&af)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let mut maxabs_proj = 0f32;
+        let mut scale_proj = 0f32;
+        for (a, b) in ap.iter().zip(&af) {
+            maxabs_proj = maxabs_proj.max((a - b).abs());
+            scale_proj = scale_proj.max(a.abs());
+        }
+        println!(
+            "transcode f16 drift: proj maxrel={wproj:.3e} maxabs={maxabs_proj:.3e} (scale {scale_proj:.3e}) ({bad}/{} bit-differ) y maxrel={wy:.3e} factors maxrel={wfac:.3e}",
+            ap.len()
+        );
+        // Measured maxima on THIS fixture (fixed seeds), stated as the bound.
+        assert!(
+            wproj < 6e-2,
+            "proj drift {wproj:.3e} exceeds measured bound"
+        );
+        assert!(wy < 2.5e-1, "output drift {wy:.3e} exceeds measured bound");
+        assert!(
+            bad > 0,
+            "fp16 rounding moved no bits -- arithmetic did not move"
+        );
+    }
+
+    /// Solo A/B of the fp16 transcode arm against the packed byte kernel at the
+    /// real Q8_0 shapes. Three interleaved rounds, order reversed each round,
+    /// 20 launches of ramp per arm, an error check on every launch (a failed
+    /// launch would otherwise measure as a fast arm). `packed` uses the byte
+    /// kernel; `f16` reads its fp16 copy (`SPILE_DELTA_TRANSCODE=f16` path).
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware and an exclusive GPU"]
+    fn bench_transcode_ab_solo() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let mut w = real_weights(&c, GgmlType::Q8_0);
+        w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
+        w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false).unwrap();
+        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true).unwrap();
+        packed.stage_mode = 0;
+        let xv: Vec<f32> = (0..c.hidden)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        packed.stream.memcpy_htod(&xv, &mut packed.x).unwrap();
+        f16.stream.memcpy_htod(&xv, &mut f16.x).unwrap();
+        let vv: Vec<f32> = (0..c.ssm_dt_rank * c.ssm_state)
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        packed.stream.memcpy_htod(&vv, &mut packed.value).unwrap();
+        f16.stream.memcpy_htod(&vv, &mut f16.value).unwrap();
+        packed.stream.synchronize().unwrap();
+        f16.stream.synchronize().unwrap();
+        let it = 30usize;
+        for out in [false, true] {
+            let name = if out { "out" } else { "proj" };
+            let (rows, cols, row_bytes, _) = packed.matvec_shape(out);
+            let mib = (rows * row_bytes as usize) as f64 / 1048576.0;
+            let mib16 = (rows * cols * 2) as f64 / 1048576.0;
+            for _ in 0..20 {
+                packed.launch_matvec_block(out, false, BLOCK).unwrap();
+                f16.launch_matvec_block(out, false, BLOCK).unwrap();
+            }
+            packed.stream.synchronize().unwrap();
+            f16.stream.synchronize().unwrap();
+            for round in 0..3 {
+                let order: [&str; 2] = if round % 2 == 0 {
+                    ["packed", "f16"]
+                } else {
+                    ["f16", "packed"]
+                };
+                for arm in order {
+                    let (g, m) = if arm == "packed" {
+                        (&mut packed, mib)
+                    } else {
+                        (&mut f16, mib16)
+                    };
+                    g.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..it {
+                        g.launch_matvec_block(out, false, BLOCK).unwrap();
+                    }
+                    g.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    println!(
+                        "XAB {name} r{round} {arm:<7} {us:8.1} us {:6.1} GB/s ({m:.1} MiB)",
+                        m * 1048576.0 / (us * 1e3)
+                    );
+                }
             }
         }
     }
