@@ -150,6 +150,80 @@ static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Graph capture failure is reported once, not once per layer.
 static GRAPH_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Host-side split of one `run`, gated by `SPILE_DELTA_HOST=1`.
+///
+/// The block is device-bound (~0.9 ms of kernels), so host cost only shows up
+/// as a gap between device busy time and wall time. These three slots are
+/// where that gap can come from: the per-token staging writes and copy
+/// (`prepare`), the graph launch or the five direct submits (`launch`), and
+/// the dtoh plus stream drain (`readback`). One line per token's worth of
+/// recurrent layers, printed every `LAYERS` calls.
+mod hostprof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub const PREPARE: usize = 0;
+    pub const LAUNCH: usize = 1;
+    pub const READBACK: usize = 2;
+    pub const SLOTS: usize = 3;
+    const NAMES: [&str; SLOTS] = ["prepare", "launch", "readback"];
+    /// Recurrent layers per token in Qwen4-35B-A3B; one report per token.
+    const LAYERS: u64 = 30;
+
+    static NS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    #[inline]
+    pub fn on() -> bool {
+        *ON.get_or_init(|| std::env::var_os("SPILE_DELTA_HOST").is_some())
+    }
+
+    #[inline]
+    pub fn add(slot: usize, since: Instant) {
+        NS[slot].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    pub fn tick() {
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if !n.is_multiple_of(LAYERS) {
+            return;
+        }
+        let mut line = format!("delta.host tokens={} ", n / LAYERS);
+        let mut total = 0.0f64;
+        for (slot, name) in NAMES.iter().enumerate() {
+            let us = NS[slot].load(Relaxed) as f64 / 1e3 / (n / LAYERS) as f64;
+            total += us;
+            line.push_str(&format!("{name}={us:.2}us/token "));
+        }
+        eprintln!("{line}total={total:.2}us/token");
+    }
+}
+
+/// Charges the host wall clock to the [`hostprof`] slots; a no-op when off.
+struct HostSplit {
+    live: bool,
+    at: std::time::Instant,
+}
+
+impl HostSplit {
+    fn new() -> Self {
+        Self {
+            live: hostprof::on(),
+            at: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, slot: usize) {
+        if self.live {
+            hostprof::add(slot, self.at);
+            self.at = std::time::Instant::now();
+        }
+    }
+}
+
 /// One PTX image per architecture: a 30-layer model builds 30 of these and
 /// NVRTC is the expensive half, so the second layer reuses the first's image.
 type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
@@ -424,7 +498,9 @@ impl CudaDelta {
     }
 
     fn attempt(&mut self, w: &LinearAttn, x: &[f32]) -> Result<Vec<f32>, String> {
+        let mut hs = HostSplit::new();
         self.prepare_inputs(w, x)?;
+        hs.charge(hostprof::PREPARE);
         if let Some(g) = &self.graph {
             g.launch().map_err(|e| format!("CUDA graph launch: {e}"))?;
         } else {
@@ -434,7 +510,11 @@ impl CudaDelta {
             self.stage_delta()?;
             self.stage_out()?;
         }
-        self.readback()
+        hs.charge(hostprof::LAUNCH);
+        let y = self.readback();
+        hs.charge(hostprof::READBACK);
+        hostprof::tick();
+        y
     }
 
     /// Capture the per-token launch chain once, after the buffers exist, and

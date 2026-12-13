@@ -42,7 +42,7 @@ use crate::quant::GgmlType;
 use crate::qwen4::hc::glue;
 use crate::qwen4::{FullAttn, LayerKind, Qwen4Config};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use std::sync::Arc;
@@ -210,6 +210,19 @@ pub struct CudaAttn {
     k_norm: CudaSlice<f32>,
     cos: CudaSlice<f32>,
     sin: CudaSlice<f32>,
+    /// Pinned staging for the per-token host rows.
+    ///
+    /// A pageable htod/dtoh is not a plain async copy: the driver bounces it
+    /// through an internal staging buffer and drains the stream before it
+    /// starts, and the dtoh blocks until the copy lands. At ten attention
+    /// steps per token this file used to do four such copies per step (block
+    /// input, cos, sin, output row), each one a stream-wide bubble between
+    /// kernels. Pinned memory keeps every copy stream-ordered and lets the
+    /// only drain be the explicit one that the returned row requires.
+    x_host: PinnedHostSlice<f32>,
+    cos_host: PinnedHostSlice<f32>,
+    sin_host: PinnedHostSlice<f32>,
+    y_host: PinnedHostSlice<f32>,
     /// The core kernel's score row when `len` outgrows the static shared array:
     /// `n_heads` rows of `ctx` floats, one per query head.
     srow: CudaSlice<f32>,
@@ -268,6 +281,90 @@ impl std::fmt::Debug for CudaAttn {
 
 /// Printed once per process: device identity and how long NVRTC took.
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Host-side split of one `step`, gated by `SPILE_ATTN_HOST=1`.
+///
+/// `Phases` keeps one bucket for the whole device window, which cannot say
+/// whether a millisecond went to a launch submit, a copy the driver made
+/// synchronous, or the wait for the device. These four slots are the host
+/// wall clock per step:
+///
+/// - `upload`: the block activation's htod copy;
+/// - `rot`: the rotary table's htod copies;
+/// - `submit`: everything between the copies and the readback - pure submit
+///   cost while `sync_phases` is off, which is the production setting;
+/// - `readback`: dtoh plus the stream drain that makes the row valid.
+///
+/// One line per token's worth of attention steps, printed every
+/// `ATTN_LAYERS` calls.
+mod hostprof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub const UPLOAD: usize = 0;
+    pub const ROT: usize = 1;
+    pub const SUBMIT: usize = 2;
+    pub const READBACK: usize = 3;
+    pub const SLOTS: usize = 4;
+    const NAMES: [&str; SLOTS] = ["upload", "rot", "submit", "readback"];
+    /// Attention layers per token in Qwen4-35B-A3B; one report per token.
+    const LAYERS: u64 = 10;
+
+    static NS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    #[inline]
+    pub fn on() -> bool {
+        *ON.get_or_init(|| std::env::var_os("SPILE_ATTN_HOST").is_some())
+    }
+
+    #[inline]
+    pub fn add(slot: usize, since: Instant) {
+        NS[slot].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Count one step; every `LAYERS` steps print the running per-token means.
+    pub fn tick() {
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if !n.is_multiple_of(LAYERS) {
+            return;
+        }
+        let mut line = format!("attn.host tokens={} ", n / LAYERS);
+        let mut total = 0.0f64;
+        for (slot, name) in NAMES.iter().enumerate() {
+            let us = NS[slot].load(Relaxed) as f64 / 1e3 / (n / LAYERS) as f64;
+            total += us;
+            line.push_str(&format!("{name}={us:.2}us/token "));
+        }
+        eprintln!("{line}total={total:.2}us/token");
+    }
+}
+
+/// Split the host wall clock into the four [`hostprof`] slots.
+struct HostSplit {
+    live: bool,
+    at: std::time::Instant,
+}
+
+impl HostSplit {
+    fn new() -> Self {
+        Self {
+            live: hostprof::on(),
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// Charge the time since the last call to `slot` and restart the clock.
+    #[inline]
+    fn charge(&mut self, slot: usize) {
+        if self.live {
+            hostprof::add(slot, self.at);
+            self.at = std::time::Instant::now();
+        }
+    }
+}
 
 /// One PTX image per architecture: a model builds one of these per
 /// full-attention layer and NVRTC is the expensive half, so the second layer
@@ -448,6 +545,16 @@ impl CudaAttn {
         let cos = floats(&vec![0.; rope_table])?;
         let sin = floats(&vec![0.; rope_table])?;
         let srow = zeros(srow_len(cfg, ctx))?;
+        // Pinned staging: plain (not write-combined) so the dtoh readback is
+        // not slowed by the WC mapping, matching the DeltaNet block.
+        let pinned = |n: usize| {
+            unsafe { dev.alloc_pinned_with_flags::<f32>(n, 0) }
+                .map_err(|e| format!("CUDA pinned staging: {e}"))
+        };
+        let x_host = pinned(cfg.hidden)?;
+        let cos_host = pinned(rope_table)?;
+        let sin_host = pinned(rope_table)?;
+        let y_host = pinned(cfg.hidden)?;
 
         // The sparse indexer, only when some step can overflow its budget.
         let idx = if sparse {
@@ -535,6 +642,10 @@ impl CudaAttn {
             k_norm,
             cos,
             sin,
+            x_host,
+            cos_host,
+            sin_host,
+            y_host,
             srow,
             hidden: cfg.hidden,
             n_heads: cfg.n_heads,
@@ -634,15 +745,24 @@ impl CudaAttn {
         let stream = self.stream.clone();
         let len = pos + 1;
         let mut now = std::time::Instant::now();
+        let mut hs = HostSplit::new();
 
         // 0. Upload the block input and run the three projections. All four
         //    matvecs read the same resident `x`; nothing round-trips.
         if std::env::var("SPILE_ATTN_TRACE").is_ok() {
             eprintln!("attn step {pos}: upload");
         }
+        // Pinned staging write, then one async copy: pageable htod would drain
+        // the stream (and wait out the previous layer's kernels) before it
+        // even started.
+        self.x_host
+            .as_mut_slice()
+            .map_err(|e| format!("CUDA pinned x: {e}"))?
+            .copy_from_slice(x);
         stream
-            .memcpy_htod(x, &mut self.x)
+            .memcpy_htod(&self.x_host, &mut self.x)
             .map_err(|e| format!("CUDA upload: {e}"))?;
+        hs.charge(hostprof::UPLOAD);
         if self.sync_phases {
             stream
                 .synchronize()
@@ -715,13 +835,22 @@ impl CudaAttn {
             glue::add(glue::ATTN_ROPE_TABLE, t);
         }
         if table > 0 {
+            self.cos_host
+                .as_mut_slice()
+                .map_err(|e| format!("CUDA pinned cos: {e}"))?
+                .copy_from_slice(&cos);
+            self.sin_host
+                .as_mut_slice()
+                .map_err(|e| format!("CUDA pinned sin: {e}"))?
+                .copy_from_slice(&sin);
             stream
-                .memcpy_htod(&cos, &mut self.cos)
+                .memcpy_htod(&self.cos_host, &mut self.cos)
                 .map_err(|e| format!("CUDA upload: {e}"))?;
             stream
-                .memcpy_htod(&sin, &mut self.sin)
+                .memcpy_htod(&self.sin_host, &mut self.sin)
                 .map_err(|e| format!("CUDA upload: {e}"))?;
         }
+        hs.charge(hostprof::ROT);
         {
             let hd = self.head_dim as i32;
             let rh = half as i32;
@@ -1057,16 +1186,31 @@ impl CudaAttn {
         }
         self.phases[4] += now.elapsed().as_secs_f64() * 1e3;
         now = std::time::Instant::now();
+        hs.charge(hostprof::SUBMIT);
 
-        let mut y = vec![0.; self.hidden];
         stream
-            .memcpy_dtoh(&self.y, &mut y)
+            .memcpy_dtoh(&self.y, &mut self.y_host)
             .map_err(|e| format!("CUDA readback: {e}"))?;
+        // The one drain a step actually needs: the row is not valid on the host
+        // until the copy lands. Pinned on both sides keeps it a single async
+        // copy plus this wait, instead of a bounce buffer plus a stream drain
+        // before the copy could even start.
+        stream
+            .synchronize()
+            .map_err(|e| format!("CUDA readback: {e}"))?;
+        hs.charge(hostprof::READBACK);
+        hostprof::tick();
         self.phases[5] += now.elapsed().as_secs_f64() * 1e3;
         let _ = now;
 
+        let y = self
+            .y_host
+            .as_slice()
+            .map_err(|e| format!("CUDA readback: {e}"))?;
+        debug_assert_eq!(y.len(), self.hidden);
+
         if y.iter().all(|v| v.is_finite()) {
-            Ok(y)
+            Ok(y.to_vec())
         } else {
             Err("non-finite output".into())
         }

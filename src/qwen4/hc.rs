@@ -280,6 +280,95 @@ pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
     out
 }
 
+/// [`mix`] with the two projections on CUDA: the same norm, silu and tail
+/// arithmetic, only `down_inject`'s down rows and `up` run on the device.
+///
+/// `down` is the head of the `down_inject` row window (rows `0..lowrank`,
+/// split out at placement so it is its own `Qt`) and `up` is `hc.up`. Returns
+/// `None` on any launch failure so the caller can fall back to [`mix`]; the
+/// device reduction tree is not the AVX2 dot order, so callers must treat a
+/// GPU mix as potentially bit-drifting from the CPU one.
+#[cfg(feature = "cuda")]
+pub fn mix_cuda(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    stream: &[f32],
+    down: &mut crate::cuda::CudaHead,
+    up: &mut crate::cuda::CudaHead,
+) -> Option<Vec<f32>> {
+    let prof = glue::on();
+    if prof {
+        glue::tick_mix();
+    }
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
+    let lowrank = lowrank(cfg, hc);
+
+    // Take the thread-local scratch by value: the borrows must not be nested
+    // across two device launches that both need it.
+    let mut xn = XN.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut lo = LO.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut gate = GATE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let restore = |xn: Vec<f32>, lo: Vec<f32>, gate: Vec<f32>| {
+        XN.with(|c| *c.borrow_mut() = xn);
+        LO.with(|c| *c.borrow_mut() = lo);
+        GATE.with(|c| *c.borrow_mut() = gate);
+    };
+
+    xn.clear();
+    xn.resize(dim, 0.0);
+    let t = prof.then(std::time::Instant::now);
+    norm_streams_into(cfg, hc, stream, &mut xn);
+    if let Some(t) = t {
+        glue::add(glue::MIX_NORM, t);
+    }
+
+    lo.clear();
+    lo.resize(lowrank, 0.0);
+    let t = prof.then(std::time::Instant::now);
+    let ok = down.run(&xn, &mut lo);
+    if let Some(t) = t {
+        glue::add(glue::MIX_DOWN, t);
+    }
+    if !ok {
+        restore(xn, lo, gate);
+        return None;
+    }
+    for v in lo.iter_mut() {
+        *v = silu(*v * inv);
+    }
+
+    gate.clear();
+    gate.resize(dim, 0.0);
+    let t = prof.then(std::time::Instant::now);
+    let ok = up.run(&lo, &mut gate);
+    if let Some(t) = t {
+        glue::add(glue::MIX_UP, t);
+    }
+    if !ok {
+        restore(xn, lo, gate);
+        return None;
+    }
+
+    let mut out = vec![0.0; hidden];
+    let t = prof.then(std::time::Instant::now);
+    for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
+        for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
+            *o += sigmoid(*g) * x;
+        }
+    }
+    for v in out.iter_mut() {
+        *v *= inv;
+    }
+    if let Some(t) = t {
+        glue::add(glue::MIX_TAIL, t);
+    }
+    restore(xn, lo, gate);
+    Some(out)
+}
+
 /// Add a sublayer's output back into every stream.
 ///
 /// `stream` holds `hc_count` hidden-sized streams, `sublayer_out` is the

@@ -501,39 +501,65 @@ unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
         let s = _mm_hadd_ps(s, s);
         _mm_cvtss_f32(s)
     }
-    // Lane j tests sign bit j: the first 4 lanes take grid1's bits 0..4, the
-    // next 4 grid2's bits 4..8, exactly the scalar path's s1/s2 split.
-    let lane_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
-    let one = _mm256_set1_ps(1.0);
-    let minus_one = _mm256_set1_ps(-1.0);
-    let zero = _mm256_setzero_si256();
+    // The grid table pre-widened to f32 lanes and the 256 sign masks as
+    // lane-wise +-1: a chunk goes straight from three loads into the multiply.
+    // A +-1.0 multiply is exact, so the f32 products and the summation tree
+    // are unchanged; this replaces the compare/blend/multiply sign path.
+    const fn grid_f32() -> [[f32; 4]; 256] {
+        let mut t = [[0.0f32; 4]; 256];
+        let mut i = 0;
+        while i < 256 {
+            let b = IQ3XXS_GRID[i].to_le_bytes();
+            t[i] = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
+            i += 1;
+        }
+        t
+    }
+    const fn sign_f32() -> [[f32; 8]; 256] {
+        let mut t = [[1.0f32; 8]; 256];
+        let mut c = 0;
+        while c < 256 {
+            let mut j = 0;
+            while j < 8 {
+                if (c >> j) & 1 != 0 {
+                    t[c][j] = -1.0;
+                }
+                j += 1;
+            }
+            c += 1;
+        }
+        t
+    }
+    static GRID: [[f32; 4]; 256] = grid_f32();
+    static SIGNS: [[f32; 8]; 256] = sign_f32();
     let mut total = 0.0;
     let (blocks, _) = row.as_chunks::<98>();
+    let nblocks = blocks.len();
     for (b, block) in blocks.iter().enumerate() {
+        if b + 2 < nblocks {
+            _mm_prefetch(row.as_ptr().add((b + 2) * 98) as *const i8, _MM_HINT_T0);
+        }
         let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
-        let qs = &block[2..66];
-        let scales_and_signs = &block[66..98];
-        let xs = &x[b * 256..(b + 1) * 256];
+        let qp = block.as_ptr().add(2);
+        let sp = block.as_ptr().add(66);
+        let xb = x.as_ptr().add(b * 256);
         for ib32 in 0..8usize {
-            let aux =
-                u32::from_le_bytes(scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap());
+            let aux = i32::from_le_bytes(*sp.add(4 * ib32).cast::<[u8; 4]>()) as u32;
             let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            let qs = qp.add(ib32 * 8);
             let mut acc = _mm256_setzero_ps();
             for l in 0..4usize {
-                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as i32;
-                let g1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize];
-                let g2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize];
-                // Eight grid values as bytes: g1's four, then g2's four.
-                let bytes = (g1 as u64) | ((g2 as u64) << 32);
-                let q = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
-                let signbits = _mm256_and_si256(_mm256_set1_epi32(signs), lane_bits);
-                let sgn = _mm256_blendv_ps(
-                    one,
-                    minus_one,
-                    _mm256_castsi256_ps(_mm256_cmpgt_epi32(signbits, zero)),
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                let i1 = *qs.add(2 * l) as usize;
+                let i2 = *qs.add(2 * l + 1) as usize;
+                let q = _mm256_insertf128_ps(
+                    _mm256_castps128_ps256(_mm_loadu_ps(GRID[i1].as_ptr())),
+                    _mm_loadu_ps(GRID[i2].as_ptr()),
+                    1,
                 );
-                let qf = _mm256_mul_ps(_mm256_cvtepi32_ps(q), sgn);
-                let xv = _mm256_loadu_ps(xs[ib32 * 32 + l * 8..].as_ptr());
+                let sg = _mm256_loadu_ps(SIGNS[signs as usize].as_ptr());
+                let qf = _mm256_mul_ps(q, sg);
+                let xv = _mm256_loadu_ps(xb.add(ib32 * 32 + l * 8));
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(qf, xv));
             }
             total += hsum(acc) * db;
@@ -1189,5 +1215,275 @@ mod tests {
                 got: 10
             })
         );
+    }
+
+    /// The pre-optimization IQ kernels, verbatim, so the shipped kernels can be
+    /// held to their exact f32 summation tree (`to_bits` equality), not a
+    /// tolerance.
+    mod legacy {
+        use super::*;
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn iq3(row: &[u8], x: &[f32]) -> f32 {
+            use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+            use std::arch::x86_64::*;
+            #[inline]
+            unsafe fn hsum(v: __m256) -> f32 {
+                let hi = _mm256_extractf128_ps(v, 1);
+                let lo = _mm256_castps256_ps128(v);
+                let s = _mm_add_ps(lo, hi);
+                let s = _mm_hadd_ps(s, s);
+                let s = _mm_hadd_ps(s, s);
+                _mm_cvtss_f32(s)
+            }
+            let lane_bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            let one = _mm256_set1_ps(1.0);
+            let minus_one = _mm256_set1_ps(-1.0);
+            let zero = _mm256_setzero_si256();
+            let mut total = 0.0;
+            let (blocks, _) = row.as_chunks::<98>();
+            for (b, block) in blocks.iter().enumerate() {
+                let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                let qs = &block[2..66];
+                let scales_and_signs = &block[66..98];
+                let xs = &x[b * 256..(b + 1) * 256];
+                for ib32 in 0..8usize {
+                    let aux = u32::from_le_bytes(
+                        scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
+                    );
+                    let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                    let mut acc = _mm256_setzero_ps();
+                    for l in 0..4usize {
+                        let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as i32;
+                        let g1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize];
+                        let g2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize];
+                        let bytes = (g1 as u64) | ((g2 as u64) << 32);
+                        let q = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes as i64));
+                        let signbits = _mm256_and_si256(_mm256_set1_epi32(signs), lane_bits);
+                        let sgn = _mm256_blendv_ps(
+                            one,
+                            minus_one,
+                            _mm256_castsi256_ps(_mm256_cmpgt_epi32(signbits, zero)),
+                        );
+                        let qf = _mm256_mul_ps(_mm256_cvtepi32_ps(q), sgn);
+                        let xv = _mm256_loadu_ps(xs[ib32 * 32 + l * 8..].as_ptr());
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(qf, xv));
+                    }
+                    total += hsum(acc) * db;
+                }
+            }
+            total
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn iq4(row: &[u8], x: &[f32]) -> f32 {
+            use crate::iq_tables::KVALUES_IQ4NL;
+            use std::arch::x86_64::*;
+            #[inline]
+            unsafe fn hsum(v: __m256) -> f32 {
+                let hi = _mm256_extractf128_ps(v, 1);
+                let lo = _mm256_castps256_ps128(v);
+                let s = _mm_add_ps(lo, hi);
+                let s = _mm_hadd_ps(s, s);
+                let s = _mm_hadd_ps(s, s);
+                _mm_cvtss_f32(s)
+            }
+            let mut kv = [0u8; 16];
+            for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+                *k = v as u8;
+            }
+            let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
+            let low_mask = _mm_set1_epi8(0x0F);
+            let mut total = 0.0;
+            let (blocks, _) = row.as_chunks::<136>();
+            for (b, block) in blocks.iter().enumerate() {
+                let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+                let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+                let qs = &block[8..136];
+                let xs = &x[b * 256..(b + 1) * 256];
+                let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+                let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+                let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+                let sh = _mm_and_si128(
+                    _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+                    _mm_set1_epi32(0x0F),
+                );
+                let evens =
+                    _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+                let odds = _mm_or_si128(
+                    hi,
+                    _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+                );
+                let ls = _mm256_set_m128i(
+                    _mm_unpackhi_epi32(evens, odds),
+                    _mm_unpacklo_epi32(evens, odds),
+                );
+                let dlv = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+                    _mm256_set1_ps(d),
+                );
+                let mut dl = [0.0f32; 8];
+                _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                for ib in 0..8usize {
+                    let dlb = _mm256_set1_ps(dl[ib]);
+                    let qv = _mm_loadu_si128(qs[ib * 16..].as_ptr() as *const __m128i);
+                    let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+                    let vh =
+                        _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+                    let xb = xs[ib * 32..].as_ptr();
+                    let a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vl));
+                    let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
+                    let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
+                    let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
+                    acc0 = _mm256_add_ps(
+                        acc0,
+                        _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)),
+                    );
+                    acc0 = _mm256_add_ps(
+                        acc0,
+                        _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))),
+                    );
+                    acc1 = _mm256_add_ps(
+                        acc1,
+                        _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))),
+                    );
+                    acc1 = _mm256_add_ps(
+                        acc1,
+                        _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))),
+                    );
+                }
+                total += hsum(_mm256_add_ps(acc0, acc1));
+            }
+            total
+        }
+    }
+
+    /// Deterministic rows of `blocks` super-blocks. `scale_bits` walks a table
+    /// that deliberately includes subnormal and negative f16 scales.
+    fn fixture(ty: GgmlType, blocks: usize, seed: u32) -> (Vec<u8>, Vec<f32>) {
+        let (be, bb) = ty.block();
+        let scales = [
+            0x0001u16, 0x0200, 0x3C00, 0x8001, 0x13FF, 0xB800, 0x0401, 0x3C00,
+        ];
+        let mut src: Vec<u8> = (0..bb * blocks)
+            .map(|i| ((i as u32 * 37 + 11 + seed / 7) % 251) as u8)
+            .collect();
+        for b in 0..blocks {
+            let s = scales[(b + seed as usize) % scales.len()].to_le_bytes();
+            src[b * bb] = s[0];
+            src[b * bb + 1] = s[1];
+        }
+        let x: Vec<f32> = (0..be * blocks)
+            .map(|i| ((i as u32 * 13 + 5 + seed) % 7) as f32 * 0.25 - 0.75)
+            .collect();
+        (src, x)
+    }
+
+    /// Shipped AVX2 kernels must reproduce the pre-optimization kernels bit
+    /// for bit, subnormal scales included.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn iq_avx2_kernels_are_bit_exact_against_legacy() {
+        if !avx2_available() {
+            return;
+        }
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+            for (blocks, seed) in [(1usize, 0u32), (4, 3), (8, 5)] {
+                let (src, x) = fixture(ty, blocks, seed);
+                let new = dot_row(ty, &src, &x);
+                let old = unsafe {
+                    match ty {
+                        GgmlType::IQ3_XXS => legacy::iq3(&src, &x),
+                        _ => legacy::iq4(&src, &x),
+                    }
+                };
+                assert_eq!(
+                    new.to_bits(),
+                    old.to_bits(),
+                    "{ty:?} blocks={blocks} seed={seed}: new {new:e} ({:#010x}) != old {old:e} ({:#010x})",
+                    new.to_bits(),
+                    old.to_bits()
+                );
+            }
+        }
+    }
+
+    /// Baseline/optimized microbench: N row dots at the real MoE gate shape
+    /// (512 rows x 2048 columns). Run:
+    /// `cargo test --release --lib bench_iq_row_dots -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn bench_iq_row_dots() {
+        if !avx2_available() {
+            return;
+        }
+        use std::time::Instant;
+        const ROWS: usize = 512;
+        const COLS: usize = 2048;
+        const REPEATS: usize = 25;
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+            let (be, bb) = ty.block();
+            let nb = COLS / be;
+            let (buf, x) = fixture(ty, nb * ROWS, 1);
+            let rows: Vec<&[u8]> = (0..ROWS)
+                .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+                .collect();
+
+            let mut best_new = f64::MAX;
+            let mut best_old = f64::MAX;
+            let mut sinks = [0f32; 3];
+            for rep in 0..REPEATS {
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in &rows {
+                    acc += dot_row(ty, &r[..bb * nb], &x[..COLS]);
+                }
+                let dt = t.elapsed().as_secs_f64();
+                sinks[0] = acc;
+                if dt < best_new {
+                    best_new = dt;
+                }
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in &rows {
+                    acc += unsafe {
+                        match ty {
+                            GgmlType::IQ3_XXS => legacy::iq3(&r[..bb * nb], &x[..COLS]),
+                            _ => legacy::iq4(&r[..bb * nb], &x[..COLS]),
+                        }
+                    };
+                }
+                let dt = t.elapsed().as_secs_f64();
+                sinks[1] = acc;
+                if dt < best_old {
+                    best_old = dt;
+                }
+                sinks[2] = rep as f32;
+            }
+            // Checksums: sample row results bit patterns (deterministic).
+            let mut ck = Vec::new();
+            for r in [0usize, ROWS / 2, ROWS - 1] {
+                let v = dot_row(ty, &rows[r][..bb * nb], &x[..COLS]);
+                ck.push(format!("row{r}={:#010x}", v.to_bits()));
+            }
+            let gmac = |dt: f64| (ROWS * COLS) as f64 / dt / 1e9;
+            println!(
+                "{ty:?}: new {:.2} GMAC/s (best {:.3} ms) | legacy {:.2} GMAC/s (best {:.3} ms) | speedup {:.2}x | checksums {} | sink {:.6}/{}",
+                gmac(best_new),
+                best_new * 1e3,
+                gmac(best_old),
+                best_old * 1e3,
+                best_old / best_new,
+                ck.join(" "),
+                sinks[0],
+                sinks[2] as i32
+            );
+        }
     }
 }

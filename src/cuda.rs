@@ -45,6 +45,12 @@ pub struct CudaHead {
     /// Q8_0 fast path (same reduction tree, specialized decode); `None` when
     /// the PTX has no such symbol or the shape does not fit the fast path.
     func_q8: Option<CudaFunction>,
+    /// Q8_0 row-staged path: identical arithmetic to `func_q8`, but the row is
+    /// staged into shared memory with uint4 loads. Selected by default for the
+    /// real head shape; `func_q8`/generic stay as fallbacks and for A/B tests.
+    func_q8_rows: Option<CudaFunction>,
+    /// Dynamic shared bytes for the row-staged path (8 rows), 0 when unused.
+    shared_rows: u32,
     weights: CudaSlice<u8>,
     input: CudaSlice<f32>,
     output: CudaSlice<f32>,
@@ -70,8 +76,69 @@ impl std::fmt::Debug for CudaHead {
 /// Printed once per process: device identity and how long NVRTC took.
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// One CUDA context and one compiled kernel module, shared by every
+/// [`CudaHead`] built from it.
+///
+/// Placement of many small projections (the hyper-connection pairs: 82 sites x
+/// one down window + one up matrix) must not pay a context and an NVRTC
+/// compile per head — that is minutes of startup and 164 contexts. One device,
+/// one compile, one stream per head.
+pub struct CudaDevice {
+    ctx: Arc<CudaContext>,
+    module: Arc<cudarc::driver::CudaModule>,
+}
+
+impl CudaDevice {
+    pub fn open() -> Result<Self, String> {
+        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
+        // Capture-safe: every head's buffers live on its own created stream and
+        // none is shared, so cudarc's per-slice event tracking buys nothing and
+        // costs the graph path: each captured launch would carry a wait on an
+        // event recorded before `begin_capture`, which the driver rejects with
+        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION. Same call cudarc's own graph
+        // test makes before capturing.
+        // SAFETY: single owner per buffer (see above).
+        unsafe { ctx.disable_event_tracking() };
+        let (maj, min) = capability(&ctx);
+        let t = std::time::Instant::now();
+        let module = ctx
+            .load_module(compile(maj, min)?)
+            .map_err(|e| format!("CUDA load: {e}"))?;
+        if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
+            eprintln!(
+                "CUDA: {name} (sm_{maj}{min}), NVRTC {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(Self { ctx, module })
+    }
+
+    /// A resident projection on this device: weights uploaded once, its own
+    /// created (non-blocking, graph-capturable) stream.
+    pub fn head(&self, w: &Qt, budget: usize) -> Result<CudaHead, String> {
+        let stream = self
+            .ctx
+            .new_stream()
+            .map_err(|e| format!("CUDA stream: {e}"))?;
+        CudaHead::build(stream, self.module.clone(), w, budget)
+    }
+}
+
 impl CudaHead {
+    /// A head on its own context and module. Callers that place many
+    /// projections (the hyper-connection pairs) should open one
+    /// [`CudaDevice`] instead: each context pays its own NVRTC compile.
     pub fn new(w: &Qt, budget: usize) -> Result<Self, String> {
+        CudaDevice::open()?.head(w, budget)
+    }
+
+    fn build(
+        stream: Arc<CudaStream>,
+        module: Arc<cudarc::driver::CudaModule>,
+        w: &Qt,
+        budget: usize,
+    ) -> Result<Self, String> {
         let kind = kind_of(w.ty())?;
         let cols = w.cols();
         let rows = w.rows();
@@ -90,29 +157,6 @@ impl CudaHead {
         }
         let row_bytes = (w.data().len() / rows) as i64;
 
-        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        // A created (non-blocking) stream, not the legacy default: CUDA graph
-        // capture is rejected on the null stream (CUDA_ERROR_STREAM_CAPTURE_
-        // UNSUPPORTED), and the per-token chain is a graph candidate once the
-        // copies move out of the capture.
-        let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
-        // Capture-safe: every slice below lives on this one stream and none is
-        // shared, so cudarc's per-slice event tracking buys nothing and costs
-        // the graph path: each captured launch would carry a wait on an event
-        // recorded before `begin_capture`, which the driver rejects with
-        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION. This is the same call cudarc's
-        // own graph test makes before capturing.
-        // SAFETY: single stream, single owner per buffer (see above).
-        unsafe { ctx.disable_event_tracking() };
-
-        let (maj, min) = capability(&ctx);
-        let t = std::time::Instant::now();
-        let ptx = compile(maj, min)?;
-        let compile_ms = t.elapsed().as_secs_f64() * 1e3;
-
-        let module = ctx
-            .load_module(ptx)
-            .map_err(|e| format!("CUDA load: {e}"))?;
         let func = module
             .load_function("spile_matvec")
             .map_err(|e| format!("CUDA symbol: {e}"))?;
@@ -127,6 +171,28 @@ impl CudaHead {
             } else {
                 None
             };
+        // Row-staged Q8_0 path: the selected default for shapes where a whole
+        // row is 16-byte strided (the 248320x2048 head's 2176-byte rows) and 8
+        // rows of staging fit the 48 KiB default dynamic-shared limit. The
+        // kernel's element-to-thread map and accumulation order are the
+        // generic kernel's, so this is a pure load-path change; SPILE_Q8_BYTE
+        // forces the byte-at-a-time kernels for an A/B measurement.
+        let func_q8_rows = if kind == 3
+            && cols.is_multiple_of(256)
+            && (row_bytes as usize).is_multiple_of(16)
+            && row_bytes as usize * 8 <= 48 << 10
+            && std::env::var_os("SPILE_Q8_BYTE").is_none()
+        {
+            module.load_function("spile_matvec_q8_rows").ok()
+        } else {
+            None
+        };
+        // Dynamic shared bytes the row-staged kernel needs (8 rows).
+        let shared_rows = if func_q8_rows.is_some() {
+            (row_bytes as usize * 8) as u32
+        } else {
+            0
+        };
 
         let weights = stream
             .clone_htod(w.data())
@@ -139,9 +205,8 @@ impl CudaHead {
             .map_err(|e| format!("CUDA output: {e}"))?;
 
         if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
             eprintln!(
-                "CUDA: {name} (sm_{maj}{min}), NVRTC {compile_ms:.0} ms, {:?} {rows}x{cols}, {} packed bytes",
+                "CUDA head: {:?} {rows}x{cols}, {} packed bytes",
                 w.ty(),
                 w.data().len()
             );
@@ -151,6 +216,8 @@ impl CudaHead {
             stream,
             func,
             func_q8,
+            func_q8_rows,
+            shared_rows,
             weights,
             input,
             output,
@@ -186,6 +253,18 @@ impl CudaHead {
         }
     }
 
+    /// Whether a launch already failed and the head latched itself off; the
+    /// caller drops the placement and keeps the CPU kernel.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Resident device bytes: packed weights plus the activation and result
+    /// buffers. Used for the placement log's VRAM accounting.
+    pub fn device_bytes(&self) -> usize {
+        self.weights.len() + 4 * self.cols + 4 * self.rows
+    }
+
     fn attempt(&mut self, x: &[f32], y: &mut [f32]) -> Result<(), String> {
         let cfg = LaunchConfig {
             grid_dim: (self.grid, 1, 1),
@@ -201,9 +280,27 @@ impl CudaHead {
             .memcpy_htod(x, &mut self.input)
             .map_err(|e| format!("CUDA upload: {e}"))?;
         {
-            // The Q8_0 specialization drops the runtime `kind` argument; its
-            // grid/block and every other argument match the generic kernel.
-            if let Some(f) = &self.func_q8 {
+            if let Some(f) = &self.func_q8_rows {
+                // Row-staged path: 8 rows per block, so the grid covers
+                // ceil(rows/8) block starts and the kernel strides.
+                let cfg = LaunchConfig {
+                    grid_dim: ((self.rows.div_ceil(8) as u32).min(MAX_GRID), 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: self.shared_rows,
+                };
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(&self.weights)
+                    .arg(&self.input)
+                    .arg(&mut self.output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: same argument shapes as the generic launch; the
+                // staging buffer is sized from row_bytes (8 rows, checked at
+                // construction to fit the default dynamic-shared limit).
+                unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            } else if let Some(f) = &self.func_q8 {
                 let mut launch = stream.launch_builder(f);
                 launch
                     .arg(&self.weights)
@@ -433,6 +530,174 @@ fn launch_q8(head: &mut CudaHead, cfg: LaunchConfig) -> Result<(), String> {
     unsafe { launch.launch(cfg) }
         .map(|_| ())
         .map_err(|e| format!("CUDA launch: {e}"))
+}
+
+/// Launch one resident kernel on already-uploaded buffers: 0 = generic
+/// kind-dispatch, 1 = byte-at-a-time Q8, 2 = row-staged Q8. Used by the bit
+/// identity and bandwidth tests, which must exclude the host copies.
+#[cfg(test)]
+impl CudaHead {
+    fn launch_which(&mut self, which: u8) -> Result<(), String> {
+        let CudaHead {
+            stream,
+            func,
+            func_q8,
+            func_q8_rows,
+            weights,
+            input,
+            output,
+            rows,
+            cols,
+            row_bytes,
+            kind,
+            grid,
+            shared_rows,
+            ..
+        } = self;
+        let (cols, rows, row_bytes) = (*cols as i32, *rows as i32, *row_bytes);
+        let cfg = match which {
+            2 => LaunchConfig {
+                grid_dim: (((rows as usize).div_ceil(8) as u32).min(MAX_GRID), 1, 1),
+                block_dim: (BLOCK, 1, 1),
+                shared_mem_bytes: *shared_rows,
+            },
+            _ => LaunchConfig {
+                grid_dim: (*grid, 1, 1),
+                block_dim: (BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            },
+        };
+        match which {
+            0 => {
+                let mut launch = stream.launch_builder(func);
+                launch
+                    .arg(weights)
+                    .arg(input)
+                    .arg(output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&*kind)
+                    .arg(&rows);
+                // SAFETY: one 256-thread block per row, arguments match.
+                unsafe { launch.launch(cfg) }.map(|_| ())
+            }
+            1 => {
+                let f = func_q8.as_ref().ok_or("no byte kernel")?;
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(weights)
+                    .arg(input)
+                    .arg(output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: as above; the byte kernel shares the signature.
+                unsafe { launch.launch(cfg) }.map(|_| ())
+            }
+            _ => {
+                let f = func_q8_rows.as_ref().ok_or("no row-staged kernel")?;
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(weights)
+                    .arg(input)
+                    .arg(output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: staging buffer sized from row_bytes at construction.
+                unsafe { launch.launch(cfg) }.map(|_| ())
+            }
+        }
+        .map_err(|e| format!("CUDA launch: {e}"))
+    }
+}
+
+/// A Q8_0 tensor filled block-wise (fast enough for the 540 MB head shape).
+#[cfg(test)]
+fn q8_tensor_blocks(rows: usize, cols: usize) -> Qt {
+    use GgmlType::Q8_0;
+    let row_bytes = Q8_0.n_bytes_for(cols).unwrap();
+    let mut bytes = vec![0u8; row_bytes * rows];
+    let scale = half::f16::from_f32(0.03125).to_le_bytes();
+    let mut pat = [0u8; 32];
+    for (i, b) in pat.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    for (r, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+        for (bi, blk) in row.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            blk[0..2].copy_from_slice(&scale);
+            pat[0] = (r as u8).wrapping_add(bi as u8);
+            blk[2..34].copy_from_slice(&pat);
+        }
+    }
+    Qt::from_parts(Q8_0, rows, cols, bytes).unwrap()
+}
+
+/// The row-staged Q8_0 path must reproduce the generic kernel bit for bit at
+/// the real 248320x2048 head shape, and so must the byte-at-a-time variant:
+/// same grid/block, same per-thread accumulation order, only the loads differ.
+/// A non-zero, finite output is demanded first (zeroed buffers compare equal).
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn q8_rows_bit_exact_at_head_shape() {
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    let (n, cols) = (248320, 2048);
+    let w = q8_tensor_blocks(n, cols);
+    let mut head = CudaHead::new(&w, 2 << 30).unwrap();
+    assert!(
+        head.func_q8_rows.is_some(),
+        "row-staged path not selected at the head shape"
+    );
+    assert!(head.func_q8.is_some(), "byte kernel not loaded");
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
+    head.stream.memcpy_htod(&x, &mut head.input).unwrap();
+    let mut bits = [Vec::new(), Vec::new(), Vec::new()];
+    for (k, slot) in bits.iter_mut().enumerate() {
+        head.launch_which(k as u8).unwrap();
+        head.stream.synchronize().unwrap();
+        let mut got = vec![0.0f32; n];
+        head.stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+        assert!(
+            got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0),
+            "kernel {k} produced no real signal"
+        );
+        *slot = got.iter().map(|v| v.to_bits()).collect();
+    }
+    assert_eq!(bits[1], bits[0], "byte kernel vs generic drifted");
+    assert_eq!(bits[2], bits[0], "row-staged kernel vs generic drifted");
+}
+
+/// Bandwidth bench at the real head shape, device-resident (no htod/dtoh).
+/// Prints ms and GB/s per kernel; the 540 MB Q8_0 read at ~224 GB/s is the
+/// 2.4 ms floor the generic kernel was 6x off.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn head_shape_bandwidth() {
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    let (n, cols) = (248320, 2048);
+    let w = q8_tensor_blocks(n, cols);
+    let mut head = CudaHead::new(&w, 2 << 30).unwrap();
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
+    head.stream.memcpy_htod(&x, &mut head.input).unwrap();
+    let gb = (n * (cols / 32) * 34) as f64 / 1e9;
+    for (k, name) in ["generic", "q8_byte", "q8_rows"].into_iter().enumerate() {
+        let k = k as u8;
+        for _ in 0..3 {
+            head.launch_which(k).unwrap();
+        }
+        head.stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        const ITERS: u32 = 20;
+        for _ in 0..ITERS {
+            head.launch_which(k).unwrap();
+        }
+        head.stream.synchronize().unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+        eprintln!(
+            "head {n}x{cols} {name}: {ms:.2} ms/launch, {:.1} GB/s ({gb:.2} GB/launch)",
+            gb / (ms / 1e3)
+        );
+    }
 }
 
 /// The Q8_0 fast path must be bit-identical to the generic kernel: same grid,

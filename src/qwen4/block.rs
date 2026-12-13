@@ -27,7 +27,7 @@
 //!   the decoder layers plus the lm head.
 
 use crate::cache::ExpertCache;
-use crate::qwen4::{attention, deltanet, hc, moe, ple, LayerKind, Qwen4Model};
+use crate::qwen4::{attention, deltanet, hc, moe, ple, Hc, LayerKind, Qwen4Config, Qwen4Model};
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -132,6 +132,12 @@ pub struct ModelState {
     /// them. `None` is the plain CPU path.
     #[cfg(feature = "cuda")]
     cuda_experts: Option<moe::CudaExpertMoE>,
+    /// Hyper-connection projections resident on CUDA (`SPILE_CUDA_HC_MB`,
+    /// default off): two heads per block, indexed `layer * 2 + (attn|ffn)`.
+    /// `None` until the first step attempts placement; an empty vector means
+    /// placement was attempted and nothing was placed.
+    #[cfg(feature = "cuda")]
+    hc_gpu: Option<Vec<Option<HcGpu>>>,
     /// The PLE short-convolution history.
     ple_conv: ple::PleConvState,
 }
@@ -161,6 +167,42 @@ enum LayerState {
     CudaAttn(Box<crate::cuda_attention::CudaAttn>),
     Recurrent(deltanet::DeltaState),
     Attention(attention::AttnCache),
+}
+
+/// One hyper-connection's two resident projections: the `down_inject` down
+/// window (`lowrank` rows, split into its own tensor at placement) and `up`.
+#[cfg(feature = "cuda")]
+pub(crate) struct HcGpu {
+    down: crate::cuda::CudaHead,
+    up: crate::cuda::CudaHead,
+}
+
+/// Split the `down_inject` down rows into their own tensor and upload it, then
+/// upload `up`. Budget is the running device allowance, decremented in place.
+#[cfg(feature = "cuda")]
+fn place_hc(dev: &crate::cuda::CudaDevice, hc: &Hc, budget: &mut usize) -> Result<HcGpu, String> {
+    let lowrank = hc.up.cols();
+    let dim = hc.down_inject.cols();
+    let rows = hc.down_inject.rows();
+    if lowrank == 0 || hc.up.rows() != dim || rows < lowrank {
+        return Err("hyper-connection shape has no resident projection".into());
+    }
+    let row_bytes = hc.down_inject.data().len() / rows;
+    let need = row_bytes
+        .checked_mul(lowrank)
+        .ok_or("hyper-connection down window overflows")?;
+    let window = crate::tensor::Qt::from_parts(
+        hc.down_inject.ty(),
+        lowrank,
+        dim,
+        hc.down_inject.data()[..need].to_vec(),
+    )
+    .ok_or("hyper-connection down window is not a whole number of rows")?;
+    let down = dev.head(&window, *budget)?;
+    *budget = (*budget).saturating_sub(down.device_bytes());
+    let up = dev.head(&hc.up, *budget)?;
+    *budget = (*budget).saturating_sub(up.device_bytes());
+    Ok(HcGpu { down, up })
 }
 
 impl ModelState {
@@ -371,6 +413,93 @@ impl ModelState {
         }
         Ok(n)
     }
+    /// Place the hyper-connection projections on CUDA (`SPILE_CUDA_HC_MB`).
+    ///
+    /// Each site needs two resident matrices: the `down` rows of
+    /// `down_inject` — a *window* of a stacked tensor, copied into its own
+    /// `Qt` here because the kernel can only address row 0 of what it is
+    /// given — and the `up` matrix. Partial placement is allowed: a site that
+    /// does not fit keeps the CPU projection.
+    #[cfg(feature = "cuda")]
+    pub fn offload_cuda_hc(&mut self, model: &Qwen4Model, budget: usize) -> Result<usize, String> {
+        let dev = crate::cuda::CudaDevice::open()?;
+        let mut left = budget;
+        let mut slots = Vec::with_capacity(self.layers.len() * 2);
+        let mut placed = 0;
+        let mut bytes = 0usize;
+        for layer in model.layers.iter().take(self.layers.len()) {
+            for hc in [&layer.hc_attn, &layer.hc_ffn] {
+                match place_hc(&dev, hc, &mut left) {
+                    Ok(slot) => {
+                        bytes += slot.down.device_bytes() + slot.up.device_bytes();
+                        slots.push(Some(slot));
+                        placed += 1;
+                    }
+                    Err(e) => {
+                        if slots.iter().all(Option::is_none) {
+                            eprintln!("CUDA hc placement stopped at the first site: {e}");
+                        }
+                        slots.push(None);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "CUDA hc: {placed} of {} sites resident, {:.1} MB device ({:.1} MB left of {} MB)",
+            slots.len(),
+            bytes as f64 / (1 << 20) as f64,
+            left as f64 / (1 << 20) as f64,
+            budget / (1 << 20)
+        );
+        self.hc_gpu = Some(slots);
+        Ok(placed)
+    }
+
+    /// One hyper-connection mix: the resident site's CUDA pair when placement
+    /// succeeded, otherwise [`hc::mix`]. Any device failure latches that site
+    /// back to the CPU for the rest of the run.
+    fn hc_mix(&mut self, cfg: &Qwen4Config, hc: &Hc, stream: &[f32], site: usize) -> Vec<f32> {
+        #[cfg(feature = "cuda")]
+        if let Some(slots) = self.hc_gpu.as_mut() {
+            if let Some(plan) = slots.get_mut(site).and_then(Option::as_mut) {
+                if let Some(x) = hc::mix_cuda(cfg, hc, stream, &mut plan.down, &mut plan.up) {
+                    return x;
+                }
+            }
+            if slots.get(site).is_some_and(Option::is_some) {
+                eprintln!(
+                    "CUDA hc mix failed at site {site}; CPU fallback for the rest of the run"
+                );
+                slots[site] = None;
+            }
+        }
+        let _ = site;
+        hc::mix(cfg, hc, stream)
+    }
+
+    /// Attempt the hyper-connection placement once, reading `SPILE_CUDA_HC_MB`.
+    /// Absent or unparsable leaves every site on the CPU (the default).
+    #[cfg(feature = "cuda")]
+    fn ensure_hc_gpu(&mut self, model: &Qwen4Model) {
+        if self.hc_gpu.is_some() {
+            return;
+        }
+        let budget = std::env::var("SPILE_CUDA_HC_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|mb| mb.checked_mul(1 << 20))
+            .filter(|&b| b > 0);
+        match budget {
+            Some(bytes) => {
+                if let Err(e) = self.offload_cuda_hc(model, bytes) {
+                    eprintln!("CUDA hc placement unavailable: {e}");
+                    self.hc_gpu = Some(Vec::new());
+                }
+            }
+            None => self.hc_gpu = Some(Vec::new()),
+        }
+    }
+
     /// A fresh state for one sequence: `ctx` positions of KV cache per
     /// full-attention block, zeroed DeltaNet states, empty token history and
     /// the default expert cache.
@@ -439,6 +568,8 @@ impl ModelState {
             expert_cache,
             #[cfg(feature = "cuda")]
             cuda_experts: None,
+            #[cfg(feature = "cuda")]
+            hc_gpu: None,
             ple_conv: ple::PleConvState::new(cfg),
         }
     }
@@ -886,6 +1017,10 @@ fn step(
     // The MTP head is a separate block at the end: the lm-head forward runs
     // only the decoder layers (the reference ignores `mtp.*` in ForCausalLM).
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
+    // Hyper-connection placement is per sequence, attempted once on the first
+    // step (`SPILE_CUDA_HC_MB`, default off).
+    #[cfg(feature = "cuda")]
+    st.ensure_hc_gpu(model);
     if let Some(sink) = sink.as_mut() {
         sink(Stage::HcInit, 0, &stream);
     }
@@ -909,7 +1044,7 @@ fn step(
         // The attention half: mix the streams down, run the attention or the
         // DeltaNet, scatter the output back into every stream.
         let t = prof.then(Instant::now);
-        let x = hc::mix(cfg, &layer.hc_attn, &stream);
+        let x = st.hc_mix(cfg, &layer.hc_attn, &stream, i * 2);
         if let Some(t) = t {
             sub[SUB_ATTN_MIX] += t.elapsed().as_secs_f64();
         }
@@ -980,7 +1115,7 @@ fn step(
         // The MoE half: the same mix / run / apply.
         let t_ffn = prof.then(Instant::now);
         let t = prof.then(Instant::now);
-        let x = hc::mix(cfg, &layer.hc_ffn, &stream);
+        let x = st.hc_mix(cfg, &layer.hc_ffn, &stream, i * 2 + 1);
         if let Some(t) = t {
             sub[SUB_MOE_MIX] += t.elapsed().as_secs_f64();
         }

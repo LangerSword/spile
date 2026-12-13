@@ -114,6 +114,69 @@ extern "C" __global__ void spile_matvec(const unsigned char* __restrict__ w,
 // `__ldg` on `unsigned short*` faults on device (measured ILLEGAL_ADDRESS) —
 // never cast block pointers to wider types here.
 // Host only selects this when kind==Q8_0 and cols % 256 == 0.
+// Q8_0 row-staged path: identical arithmetic to `spile_matvec_q8` (256 threads
+// per row, j = tid + 256k, same 8-warp shared reduce) but the row is first
+// streamed into shared memory with one 16-byte vector load per thread instead
+// of four single-byte global loads per element. ROWS_PER_BLOCK rows are staged
+// behind one barrier so a block keeps 8 * row_bytes bytes of loads in flight,
+// which is what the byte-at-a-time kernel lacks at the 248320x2048 head shape.
+//
+// Alignment: the staged copy addresses every row at `rr * row_bytes` inside a
+// 16-byte aligned `__shared__` array, and the global source at
+// `row * row_bytes`; the host only selects this kernel when row_bytes % 16 == 0
+// (the 248320x2048 head has a 2176-byte stride, a multiple of 16). Every load is
+// a uint4 from a whole number of 16-byte groups, so no uchar4/uchar2 cast and no
+// `__ldg` on a narrow type is used anywhere: the 2-byte block scale is still
+// read byte-wise via spile_half_at (wave 11: `__ldg ushort*` faults on device).
+#define SPILE_Q8_ROWS 8
+
+extern "C" __global__ void spile_matvec_q8_rows(const unsigned char* __restrict__ w,
+                                              const float* __restrict__ x,
+                                              float* __restrict__ y, int cols,
+                                              long long row_bytes, int rows) {
+    __shared__ float warp_sums[8];
+    extern __shared__ __align__(16) unsigned char sbuf[];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int lanes = blockDim.x >> 5;
+    const int inblk = tid & 31;                     // fixed byte inside a block
+    const int first = wid * 34 + 2 + inblk;         // first quant byte
+    const int nk = cols >> 8;                        // 256-wide steps
+    const int per_row = (int)(row_bytes >> 4);      // uint4 groups per row
+    const uint4* __restrict__ src = (const uint4*)w;
+    uint4* __restrict__ dst = (uint4*)sbuf;
+    for (int r0 = blockIdx.x * SPILE_Q8_ROWS; r0 < rows; r0 += gridDim.x * SPILE_Q8_ROWS) {
+        const int n = min(SPILE_Q8_ROWS, rows - r0);
+        __syncthreads();                            // prior iteration's reads done
+        const int total = n * per_row;
+        const uint4* s = src + (long long)r0 * per_row;
+        #pragma unroll 4
+        for (int i = tid; i < total; i += blockDim.x) dst[i] = s[i];
+        __syncthreads();
+        for (int rr = 0; rr < n; ++rr) {
+            const unsigned char* rowp = sbuf + rr * row_bytes;
+            float sum = 0.0f;
+            for (int k = 0; k < nk; ++k) {
+                const int off = first + k * 272;   // 8 blocks * 34 bytes per step
+                float sc = spile_half_at(rowp, wid * 34 + k * 272);
+                int q = (int)(signed char)rowp[off];
+                float xa = x[tid + (k << 8)];
+                sum += sc * (float)q * xa;
+            }
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) warp_sums[wid] = sum;
+            __syncthreads();
+            if (wid == 0) {
+                float v = (lane < lanes) ? warp_sums[lane] : 0.0f;
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+                if (lane == 0) y[r0 + rr] = v;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 extern "C" __global__ void spile_matvec_q8(const unsigned char* __restrict__ w,
                                           const float* __restrict__ x,
                                           float* __restrict__ y, int cols,
