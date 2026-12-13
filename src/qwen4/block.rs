@@ -40,11 +40,74 @@ fn times() -> &'static Mutex<[f64; 3]> {
     TIMES.get_or_init(|| Mutex::new([0.0; 3]))
 }
 
+/// Sub-phase timers inside the attention half (and its MoE mirror), in seconds.
+/// Only touched when `SPILE_PROFILE` is set; each call site is one
+/// `Instant::now()` pair around work that already exists.
+pub(crate) const SUB_SLOTS: usize = 8;
+pub(crate) const SUB_PLE: usize = 0;
+pub(crate) const SUB_ATTN_MIX: usize = 1;
+pub(crate) const SUB_ATTN_COMPUTE: usize = 2;
+pub(crate) const SUB_ATTN_APPLY: usize = 3;
+pub(crate) const SUB_EMBED: usize = 4;
+pub(crate) const SUB_MOE_MIX: usize = 5;
+pub(crate) const SUB_MOE_COMPUTE: usize = 6;
+pub(crate) const SUB_MOE_APPLY: usize = 7;
+
+/// The names, in slot order, as the profile printout labels them.
+const SUB_NAMES: [&str; SUB_SLOTS] = [
+    "ple",
+    "attn.mix",
+    "attn.compute",
+    "attn.apply",
+    "embed",
+    "moe.mix",
+    "moe.compute",
+    "moe.apply",
+];
+
+static SUBTIMES: OnceLock<Mutex<[f64; SUB_SLOTS]>> = OnceLock::new();
+
+fn subtimes() -> &'static Mutex<[f64; SUB_SLOTS]> {
+    SUBTIMES.get_or_init(|| Mutex::new([0.0; SUB_SLOTS]))
+}
+
+/// How many token forwards the timers above have covered.
+static FORWARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn add_sub(local: &[f64; SUB_SLOTS]) {
+    let mut t = subtimes().lock().unwrap();
+    for (dst, v) in t.iter_mut().zip(local) {
+        *dst += v;
+    }
+    FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Read and reset the phase timers: `[attn, moe, head]` seconds.
+///
+/// Under `SPILE_PROFILE` this also prints the sub-phase table of the attention
+/// half (ms per token over the forwards since the last reset), which is what
+/// tells host-side glue apart from the device steps it waits on.
 pub fn take_times() -> [f64; 3] {
     let mut t = times().lock().unwrap();
     let out = *t;
     *t = [0.0; 3];
+    drop(t);
+    let sub = *subtimes().lock().unwrap();
+    *subtimes().lock().unwrap() = [0.0; SUB_SLOTS];
+    let n = FORWARDS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if n > 0 && out.iter().sum::<f64>() > 0.0 {
+        let per_ms = |v: f64| v * 1e3 / n as f64;
+        let accounted = sub[SUB_PLE..=SUB_ATTN_APPLY].iter().sum::<f64>();
+        eprintln!("  attn sub-phases over {n} forwards (ms/token):");
+        for (slot, name) in SUB_NAMES.iter().enumerate() {
+            eprintln!("    {name:<14} {:7.2}", per_ms(sub[slot]));
+        }
+        eprintln!(
+            "    {:<14} {:7.2}",
+            "attn.other",
+            per_ms(out[0] - accounted).max(0.0)
+        );
+    }
     out
 }
 
@@ -795,11 +858,19 @@ fn step(
 
     // 1. The token embedding row, one full copy per hyper-connection stream
     //    (the reference's `hidden_states.repeat(1, 1, hc_count)`).
+    let prof = std::env::var_os("SPILE_PROFILE").is_some();
+    // Sub-phase timers: local accumulators folded into the statics once per
+    // forward, so the shared mutex is taken once and not once per block.
+    let mut sub = [0.0f64; SUB_SLOTS];
+    let t = prof.then(Instant::now);
     let mut stream = vec![0.0f32; cfg.hc_count * cfg.hidden];
     let mut emb = vec![0.0f32; cfg.hidden];
     model.token_embd.row(token as usize, &mut emb);
     for s in stream.chunks_exact_mut(cfg.hidden) {
         s.copy_from_slice(&emb);
+    }
+    if let Some(t) = t {
+        sub[SUB_EMBED] += t.elapsed().as_secs_f64();
     }
     let mut skip = 0;
     if let Some((id, recurrent, residual)) = st.prefix.take() {
@@ -815,7 +886,6 @@ fn step(
     // The MTP head is a separate block at the end: the lm-head forward runs
     // only the decoder layers (the reference ignores `mtp.*` in ForCausalLM).
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
-    let prof = std::env::var_os("SPILE_PROFILE").is_some();
     if let Some(sink) = sink.as_mut() {
         sink(Stage::HcInit, 0, &stream);
     }
@@ -823,9 +893,13 @@ fn step(
         let t_attn = prof.then(Instant::now);
         // The PLE delta lands on the streams before the hyper-connections.
         if cfg.ple_layers.contains(&(i as u32)) {
+            let t = prof.then(Instant::now);
             let delta = ple::forward(cfg, &model.ple, &st.tokens, &stream, pos, &mut st.ple_conv);
             for (s, d) in stream.iter_mut().zip(&delta) {
                 *s += d;
+            }
+            if let Some(t) = t {
+                sub[SUB_PLE] += t.elapsed().as_secs_f64();
             }
             if let Some(sink) = sink.as_mut() {
                 sink(Stage::PleDelta, i, &stream);
@@ -834,10 +908,15 @@ fn step(
 
         // The attention half: mix the streams down, run the attention or the
         // DeltaNet, scatter the output back into every stream.
+        let t = prof.then(Instant::now);
         let x = hc::mix(cfg, &layer.hc_attn, &stream);
+        if let Some(t) = t {
+            sub[SUB_ATTN_MIX] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::AttnMix, i, &x);
         }
+        let t = prof.then(Instant::now);
         let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
             #[cfg(feature = "gpu")]
             (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
@@ -883,20 +962,32 @@ fn step(
             }
             _ => unreachable!("the layer state and the layer kind disagree"),
         };
+        if let Some(t) = t {
+            sub[SUB_ATTN_COMPUTE] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::AttnOut, i, &y);
         }
+        let t = prof.then(Instant::now);
         stream = hc::apply(cfg, &layer.hc_attn, &stream, &y);
+        if let Some(t) = t {
+            sub[SUB_ATTN_APPLY] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::AttnCombine, i, &stream);
         }
 
         // The MoE half: the same mix / run / apply.
         let t_ffn = prof.then(Instant::now);
+        let t = prof.then(Instant::now);
         let x = hc::mix(cfg, &layer.hc_ffn, &stream);
+        if let Some(t) = t {
+            sub[SUB_MOE_MIX] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnMix, i, &x);
         }
+        let t = prof.then(Instant::now);
         let y = {
             #[cfg(feature = "cuda")]
             {
@@ -914,10 +1005,17 @@ fn step(
                 moe::forward_cached(cfg, &layer.moe, &x, &mut st.expert_cache, i as u16)
             }
         };
+        if let Some(t) = t {
+            sub[SUB_MOE_COMPUTE] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnOut, i, &y);
         }
+        let t = prof.then(Instant::now);
         stream = hc::apply(cfg, &layer.hc_ffn, &stream, &y);
+        if let Some(t) = t {
+            sub[SUB_MOE_APPLY] += t.elapsed().as_secs_f64();
+        }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnCombine, i, &stream);
         }
@@ -927,6 +1025,9 @@ fn step(
             t[0] += (t1 - t0).as_secs_f64();
             t[1] += (now - t1).as_secs_f64();
         }
+    }
+    if prof {
+        add_sub(&sub);
     }
 
     if !project {

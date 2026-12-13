@@ -122,6 +122,28 @@ fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
     (sizes, offsets)
 }
 
+/// The per-call, config-only half of the hash: the multipliers and each head's
+/// prime-sized table slice. It depends on nothing but [`Qwen4Config`], so a
+/// [`PleConvState`] computes it once instead of once per token per PLE layer
+/// (the prime walk is a lot of trial division).
+#[derive(Clone)]
+struct Derived {
+    multipliers: Vec<u64>,
+    sizes: Vec<usize>,
+    offsets: Vec<usize>,
+}
+
+impl Derived {
+    fn new(cfg: &Qwen4Config) -> Self {
+        let (sizes, offsets) = head_ranges(cfg);
+        Self {
+            multipliers: layer_multipliers(cfg),
+            sizes,
+            offsets,
+        }
+    }
+}
+
 /// One hashed table row per n-gram head, for the token at `end` of `token_ids`.
 ///
 /// Empty when there is no token to hash. Missing predecessors (before the
@@ -129,7 +151,12 @@ fn head_ranges(cfg: &Qwen4Config) -> (Vec<usize>, Vec<usize>) {
 /// window resets every older position to EOS too - both exactly as the
 /// reference's `set_input` does. The current token's own EOS does not cut its
 /// context.
-fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize> {
+fn ngram_row_ids(
+    cfg: &Qwen4Config,
+    derived: &Derived,
+    token_ids: &[u32],
+    end: usize,
+) -> Vec<usize> {
     let heads = head_count(cfg);
     if token_ids.is_empty() || heads == 0 {
         return Vec::new();
@@ -150,8 +177,8 @@ fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize>
         cut = cut || t.is_none() || t == Some(eos);
         ctx[s] = if cut { eos } else { t.unwrap_or(eos) };
     }
-    let multipliers = layer_multipliers(cfg);
-    let (sizes, offsets) = head_ranges(cfg);
+    let multipliers = &derived.multipliers;
+    let (sizes, offsets) = (&derived.sizes, &derived.offsets);
     let mut ids = Vec::with_capacity(heads);
     for ngram in 2..=n_gram {
         let mut mixed = ctx[0].wrapping_mul(multipliers[0]);
@@ -174,7 +201,8 @@ fn ngram_row_ids(cfg: &Qwen4Config, token_ids: &[u32], end: usize) -> Vec<usize>
 /// signature does not take; [`forward`] gathers them.
 pub fn ngram_embedding(cfg: &Qwen4Config, token_ids: &[u32]) -> Vec<f32> {
     let end = token_ids.len().saturating_sub(1);
-    ngram_row_ids(cfg, token_ids, end)
+    let derived = Derived::new(cfg);
+    ngram_row_ids(cfg, &derived, token_ids, end)
         .into_iter()
         .map(|id| id as f32)
         .collect()
@@ -215,17 +243,49 @@ fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, eps: f32) -> Vec<f3
 #[derive(Clone)]
 pub struct PleConvState {
     hist: Vec<f32>,
+    /// The checkpoint's `conv1d` weights, dequantized once instead of once per
+    /// token (`hc_dim` rows read out of the tensor every call otherwise).
+    /// Shared by clones so a state snapshot stays cheap.
+    conv_w: std::sync::Arc<Vec<f32>>,
+    /// The tensor `conv_w` came from (address and shape), to rebuild if a
+    /// different model ever runs through this state.
+    conv_key: (usize, usize, usize),
+    /// The config-only hash constants, computed on first use.
+    derived: Option<Derived>,
 }
 
 impl PleConvState {
     pub fn new(cfg: &Qwen4Config) -> Self {
         Self {
             hist: vec![0.0; cfg.hc_count * cfg.hidden * Self::taps(cfg)],
+            conv_w: std::sync::Arc::new(Vec::new()),
+            conv_key: (0, 0, 0),
+            derived: None,
         }
     }
 
     fn taps(cfg: &Qwen4Config) -> usize {
         cfg.ple_conv.saturating_sub(1) * cfg.ple_ngram.max(1)
+    }
+
+    /// The `conv1d` weights as `[channel][tap]` f32, dequantized on the first
+    /// token and reused after that. The values are exactly what
+    /// `w.conv1d.row(channel, ..)` returns, so this is bit-identical.
+    fn conv_weights(&mut self, w: &Ple, channels: usize, kernel: usize) -> &[f32] {
+        let key = (
+            std::ptr::from_ref(&w.conv1d) as usize,
+            w.conv1d.rows(),
+            w.conv1d.cols(),
+        );
+        if self.conv_key != key || self.conv_w.len() != channels * kernel {
+            let mut conv_w = vec![0.0; channels * kernel];
+            for (channel, taps) in conv_w.chunks_mut(kernel).enumerate() {
+                w.conv1d.row(channel, taps);
+            }
+            self.conv_w = std::sync::Arc::new(conv_w);
+            self.conv_key = key;
+        }
+        &self.conv_w[..]
     }
 }
 
@@ -261,7 +321,13 @@ pub fn forward(
 
     // 1. The n-gram embedding: one table row per head, concatenated. The table
     //    is the huge global embedding, so it is read row by row, never expanded.
-    let ids = ngram_row_ids(cfg, token_ids, pos);
+    let ids = {
+        if conv.derived.is_none() {
+            conv.derived = Some(Derived::new(cfg));
+        }
+        let derived = conv.derived.as_ref().expect("just filled");
+        ngram_row_ids(cfg, derived, token_ids, pos)
+    };
     let mut emb = vec![0.0; emb_dim];
     for (head, chunk) in emb.chunks_mut(head_dim).enumerate() {
         let Some(&id) = ids.get(head) else {
@@ -325,15 +391,13 @@ pub fn forward(
     let kernel = cfg.ple_conv;
     let dilation = cfg.ple_ngram.max(1);
     let taps_n = PleConvState::taps(cfg);
+    let mut hist = std::mem::take(&mut conv.hist);
     assert_eq!(
-        conv.hist.len(),
+        hist.len(),
         hc_dim * taps_n,
         "the conv state belongs to another config"
     );
-    let mut conv_w = vec![0.0; hc_dim * kernel];
-    for (channel, taps) in conv_w.chunks_mut(kernel).enumerate() {
-        w.conv1d.row(channel, taps);
-    }
+    let conv_w = conv.conv_weights(w, hc_dim, kernel);
 
     // 7. The block adds this to its hidden state.
     let mut out = gated;
@@ -341,9 +405,9 @@ pub fn forward(
         let base = channel * taps_n;
         let taps = &conv_w[channel * kernel..(channel + 1) * kernel];
         // Record this position, then read every tap: out[c] = sum_k w[k] * h[t - (K-1-k)*d].
-        conv.hist.copy_within(base + 1..base + taps_n, base);
+        hist.copy_within(base + 1..base + taps_n, base);
         if taps_n > 0 {
-            conv.hist[base + taps_n - 1] = normalized;
+            hist[base + taps_n - 1] = normalized;
         }
         let mut acc = 0.0;
         for (k, &weight) in taps.iter().enumerate() {
@@ -351,11 +415,12 @@ pub fn forward(
             if lag == 0 {
                 acc += weight * normalized;
             } else if lag < taps_n {
-                acc += weight * conv.hist[base + taps_n - 1 - lag];
+                acc += weight * hist[base + taps_n - 1 - lag];
             }
         }
         *o += silu(acc);
     }
+    conv.hist = hist;
     let _ = pos;
     out
 }

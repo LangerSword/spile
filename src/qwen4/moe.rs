@@ -79,8 +79,37 @@ fn route(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<(usize, f32)> {
     picked.iter().map(|&e| (e, probs[e] / total)).collect()
 }
 
+/// Rows per parallel item in the grouped routed path.
+///
+/// Each item holds `n` (expert row, gate+up) dots, so `2 * n` independent
+/// reduction chains are in flight in one thread. `SPILE_MOE_GROUPED=1` turns
+/// the path on, `SPILE_MOE_ROWS` picks the count (2..=8, default 2); unset
+/// leaves the one-row-per-item path.
+fn moe_rows_per_item() -> usize {
+    static R: OnceLock<usize> = OnceLock::new();
+    *R.get_or_init(|| {
+        if std::env::var("SPILE_MOE_GROUPED").as_deref() != Ok("1") {
+            return 1;
+        }
+        std::env::var("SPILE_MOE_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(2)
+    })
+}
+
 /// One token through the MoE: the routed experts plus the gated shared expert.
 pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
+    forward_rows(cfg, w, x, moe_rows_per_item())
+}
+
+/// [`forward`] with `rows_per_item` expert rows handled per parallel item.
+///
+/// Grouping only changes which items a thread owns: every element is still one
+/// `dot_row` over the same row window against the same input, so the result is
+/// bit-identical to the one-row path.
+fn forward_rows(cfg: &Qwen4Config, w: &Moe, x: &[f32], rows_per_item: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
     let prof = profiling();
@@ -96,37 +125,74 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
     // Two parallel regions across all experts; preserve route order for reduction.
     let f = cfg.ffn_expert;
     let hidden = cfg.hidden;
+    // A grouping that would straddle an expert's row window is not usable: the
+    // down dot reads the group's own activated row, so fall back to one row.
+    let r = if rows_per_item > 1
+        && f.is_multiple_of(rows_per_item)
+        && hidden.is_multiple_of(rows_per_item)
+    {
+        rows_per_item
+    } else {
+        1
+    };
+    let picks: Vec<usize> = picked.iter().map(|&(e, _)| e).collect();
     let dot = |t: &Qt, r: usize, input: &[f32]| {
         let stride = t.ty().n_bytes_for(t.cols()).unwrap();
         dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
     };
     let t = prof.then(Instant::now);
     let mut activated = vec![0.; picked.len() * f];
-    activated
-        .par_iter_mut()
-        .with_min_len(32)
-        .enumerate()
-        .for_each(|(i, y)| {
-            let row = picked[i / f].0 * f + i % f;
-            *y = silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x);
-        });
+    // gate and up of one row are independent dots, so an item with `r` rows
+    // keeps `2 * r` chains in flight and the out-of-order engine can overlap
+    // the per-group horizontal sums a single chain has to serialise.
+    let gate_up_at = |i: usize| -> f32 {
+        let row = picks[i / f] * f + i % f;
+        silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x)
+    };
+    if r == 1 {
+        activated
+            .par_iter_mut()
+            .with_min_len(32)
+            .enumerate()
+            .for_each(|(i, y)| *y = gate_up_at(i));
+    } else {
+        activated
+            .par_chunks_mut(r)
+            .enumerate()
+            .for_each(|(j, slot)| {
+                let base = j * r;
+                for (k, y) in slot.iter_mut().enumerate() {
+                    *y = gate_up_at(base + k);
+                }
+            });
+    }
     if let Some(t) = t {
         times.gate_up = t.elapsed().as_secs_f64();
     }
     let t = prof.then(Instant::now);
     let mut outputs = vec![0.; picked.len() * hidden];
-    outputs
-        .par_iter_mut()
-        .with_min_len(64)
-        .enumerate()
-        .for_each(|(i, y)| {
-            let slot = i / hidden;
-            *y = dot(
-                &w.down_exps,
-                picked[slot].0 * hidden + i % hidden,
-                &activated[slot * f..(slot + 1) * f],
-            );
+    let down_at = |i: usize| -> f32 {
+        let slot = i / hidden;
+        dot(
+            &w.down_exps,
+            picks[slot] * hidden + i % hidden,
+            &activated[slot * f..(slot + 1) * f],
+        )
+    };
+    if r == 1 {
+        outputs
+            .par_iter_mut()
+            .with_min_len(64)
+            .enumerate()
+            .for_each(|(i, y)| *y = down_at(i));
+    } else {
+        outputs.par_chunks_mut(r).enumerate().for_each(|(j, slot)| {
+            let base = j * r;
+            for (k, y) in slot.iter_mut().enumerate() {
+                *y = down_at(base + k);
+            }
         });
+    }
     if let Some(t) = t {
         times.down = t.elapsed().as_secs_f64();
     }
