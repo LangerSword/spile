@@ -11,6 +11,16 @@
 //! next request that starts with the same tokens, so only the new suffix is
 //! processed; `SPILE_PREFIX_MIN` (default 1024) is the shortest prefix worth
 //! keeping.
+//!
+//! Long prefills are *checkpointed*: `SPILE_PREFILL_CHECKPOINT_TOKENS`
+//! (default 1024, `0` = off, the pre-wave-22 behaviour) stores the prefix
+//! snapshot every that many tokens instead of only once at the end, and the
+//! timeout path stores whatever it reached. A request killed by
+//! `SPILE_SERVE_MAX_SECS` therefore resumes from its furthest checkpoint
+//! rather than restarting from token 0, and a longer cap (or a later turn whose
+//! prompt starts the same way) picks up the progress. One slot, overwritten in
+//! place: memory is unchanged (the snapshot is a full-capacity KV clone, so it
+//! already cost the same before checkpoints existed).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -122,6 +132,62 @@ impl PrefixCache {
         );
         false
     }
+
+    /// Store the state at `pos` (the state covering `tokens[..pos]`) as this
+    /// server's prefix, so the next request with the same prefix resumes here.
+    /// Same rules as the original end-of-prefill store: a prefix shorter than
+    /// `prefix_min` is not worth a 1.3 GiB clone, an unusable cache is off, and
+    /// an MTP draft carries state the snapshot does not cover. Returns whether
+    /// a snapshot was taken.
+    fn store(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        st: &ModelState,
+        prefix_min: usize,
+        why: &str,
+    ) -> bool {
+        if pos < prefix_min || !self.usable() || st.draft_stats().is_some() {
+            return false;
+        }
+        let Some(snap) = st.snapshot_state() else {
+            // Device-resident layers: the snapshot API cannot see their state.
+            return false;
+        };
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((tokens[..pos].to_vec(), snap));
+        eprintln!("prefix cache: stored {pos} tokens ({why})");
+        true
+    }
+}
+
+/// `SPILE_PREFILL_CHECKPOINT_TOKENS`: how many prefilled tokens may pass
+/// between prefix snapshots (`0` disables checkpointing, leaving only the
+/// end-of-prefill store — the pre-wave-22 behaviour).
+fn checkpoint_interval_from_env() -> usize {
+    parse_checkpoint(
+        std::env::var("SPILE_PREFILL_CHECKPOINT_TOKENS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Unset or unparsable → the default; `0` → off; a number → itself.
+fn parse_checkpoint(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+}
+
+/// Whether a checkpoint is due at `pos`: the interval is on, `pos` is at least
+/// `prefix_min` (worth cloning), `pos` advanced `interval` past the last
+/// checkpoint, and `pos` is *before* the final position (which the regular
+/// end-of-prefill store covers — checkpointing there would clone twice).
+fn checkpoint_due(
+    interval: usize,
+    last: usize,
+    pos: usize,
+    prefill_end: usize,
+    prefix_min: usize,
+) -> bool {
+    interval > 0 && pos >= prefix_min && pos < prefill_end && pos - last >= interval
 }
 
 struct Shared {
@@ -134,6 +200,12 @@ struct Shared {
     /// `SPILE_SERVE_MAX_SECS`, `SPILE_PREFILL_CHUNK`, ...) are read from here,
     /// never from `std::env`.
     config: Config,
+    /// `SPILE_PREFILL_CHECKPOINT_TOKENS` (default 1024, `0` = off): store the
+    /// prefix snapshot every this many prefilled tokens, and once on the
+    /// timeout path, so a cap-killed prefill leaves resumable progress behind.
+    /// Read once in [`run`] next to `Config::from_env` (`Config` lives in a
+    /// file another lane owns this wave, so this one knob stays local).
+    prefill_checkpoint: usize,
     /// Serializes generation; health/probe routes bypass it so a long
     /// generation never makes the server look dead to monitors.
     gen_lock: std::sync::Mutex<()>,
@@ -143,9 +215,11 @@ struct Shared {
 
 /// Serve forever. Returns only on a bind/accept failure.
 pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
-    // The one environment read in this module: every `SPILE_*` knob the server
-    // honours comes from here.
+    // The one `Config` read in this module: every `SPILE_*` knob the server
+    // honours comes from here, plus the prefill-checkpoint interval below,
+    // which `Config` does not carry yet (see `Shared::prefill_checkpoint`).
     let config = Config::from_env();
+    let prefill_checkpoint = checkpoint_interval_from_env();
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let mut model = Qwen4Model::load(&g, Some(file.mapping()))?;
@@ -177,13 +251,18 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("expert cache size overflow")?;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     eprintln!(
-        "spile serve: {} listening on {}:{} ctx={} kv={} bytes expert_cache={} MiB",
+        "spile serve: {} listening on {}:{} ctx={} kv={} bytes expert_cache={} MiB prefill_checkpoint={}",
         path.display(),
         cfg.host,
         cfg.port,
         cfg.ctx,
         kv_bytes,
-        cfg.cache_mb
+        cfg.cache_mb,
+        if prefill_checkpoint == 0 {
+            "off".to_string()
+        } else {
+            format!("{prefill_checkpoint} tokens")
+        }
     );
     let shared = std::sync::Arc::new(Shared {
         model,
@@ -192,6 +271,7 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         cache_bytes,
         half,
         config,
+        prefill_checkpoint,
         gen_lock: std::sync::Mutex::new(()),
         prefix_cache: PrefixCache::new(),
     });
@@ -273,6 +353,7 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
             sh.half,
             &sh.config,
             &sh.prefix_cache,
+            sh.prefill_checkpoint,
             &body,
         ),
         ("POST", "/completion") => match completion_args(&body) {
@@ -291,6 +372,7 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
                     sampler,
                     &stop_ids,
                     &sh.prefix_cache,
+                    sh.prefill_checkpoint,
                 ) {
                     Ok((content, n, secs, _)) => {
                         let body = format!(
@@ -365,6 +447,7 @@ fn generate(
     sampler: Sampler,
     stop_ids: &[u32],
     prefix: &PrefixCache,
+    checkpoint: usize,
 ) -> Result<(String, usize, f64, usize), String> {
     if tokens.is_empty() {
         return Err("empty prompt".into());
@@ -425,20 +508,42 @@ fn generate(
     // generation lock (and the whole server) for hours.
     let max_secs = config.serve_max_secs;
     let mut pos = start;
-    let mut logits: Vec<f32> = Vec::new();
     // Explicit chunk semantics: `SPILE_PREFILL_CHUNK` > 0 selects the batched
     // prefill and is its chunk size; unset or 0 keeps the per-token loop. The
     // chunk path is skipped for an MTP draft (it owns the last token itself,
     // which would move the snapshot boundary).
     let prefill_chunk = config.prefill_chunk;
     let chunked = prefill_chunk.is_some() && prefill_end > start && st.draft_stats().is_none();
+    // Furthest position a prefix snapshot was taken at this request. Only a
+    // successful store moves it, so a state the snapshot API cannot see (device
+    // layers) is retried at the next interval instead of silently skipped.
+    let mut last_checkpoint = start;
     if chunked {
-        if started.elapsed().as_secs_f64() > max_secs {
-            return Err("generation timed out during prefill".into());
+        // Batched prefill in checkpoint-sized steps: `prefill_tokens` is the
+        // batched form of the per-token loop and chunk-size independent (see
+        // its doc and `chunked_prefill_matches_sequential`), so calling it per
+        // step leaves the state exactly as one whole-prompt call would. The
+        // step is the chunk size, narrowed to the checkpoint interval so a
+        // snapshot is never more than one step stale.
+        let step = match (prefill_chunk, checkpoint) {
+            (Some(chunk), 0) => chunk,
+            (Some(chunk), n) => chunk.min(n).max(1),
+            (None, _) => usize::MAX,
+        };
+        while pos < prefill_end {
+            if started.elapsed().as_secs_f64() > max_secs {
+                break;
+            }
+            let end = pos.saturating_add(step).min(prefill_end);
+            block::prefill_tokens(model, &tokens[pos..end], pos, &mut st);
+            st.check().map_err(|e| e.to_string())?;
+            pos = end;
+            if checkpoint_due(checkpoint, last_checkpoint, pos, prefill_end, prefix_min)
+                && prefix.store(&tokens, pos, &st, prefix_min, "checkpoint")
+            {
+                last_checkpoint = pos;
+            }
         }
-        block::prefill_tokens(model, &tokens[start..prefill_end], start, &mut st);
-        st.check().map_err(|e| e.to_string())?;
-        pos = prefill_end;
     } else {
         while pos < prefill_end {
             if started.elapsed().as_secs_f64() > max_secs {
@@ -447,21 +552,28 @@ fn generate(
             block::prefill_token(model, tokens[pos], pos, &mut st);
             st.check().map_err(|e| e.to_string())?;
             pos += 1;
-        }
-    }
-    if pos == prefill_end {
-        // MTP drafts carry state the snapshot does not cover, so they are
-        // never cached (serve never enables a draft; this keeps that honest).
-        if prefill_end >= prefix_min && prefix.usable() && st.draft_stats().is_none() {
-            if let Some(snap) = st.snapshot_state() {
-                *prefix.slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some((tokens[..prefill_end].to_vec(), snap));
-                eprintln!("prefix cache: stored {} tokens", prefill_end);
+            if checkpoint_due(checkpoint, last_checkpoint, pos, prefill_end, prefix_min)
+                && prefix.store(&tokens, pos, &st, prefix_min, "checkpoint")
+            {
+                last_checkpoint = pos;
             }
         }
-        logits = block::forward(model, tokens[prefill_end], prefill_end, &mut st);
-        st.check().map_err(|e| e.to_string())?;
     }
+    if pos < prefill_end {
+        // Timed out mid-prefill: keep the furthest progress so the identical
+        // request (with a cap that fits, or a later turn on the same preamble)
+        // resumes there instead of re-prefilling from token 0.
+        if checkpoint > 0 && pos > last_checkpoint {
+            prefix.store(&tokens, pos, &st, prefix_min, "timeout");
+        }
+        return Err("generation timed out during prefill".into());
+    }
+    // Prefill complete: the state exactly before the last token is what this
+    // server caches (too short a prompt, or a state a snapshot cannot see,
+    // stores nothing and still answers).
+    prefix.store(&tokens, prefill_end, &st, prefix_min, "prefill complete");
+    let mut logits = block::forward(model, tokens[prefill_end], prefill_end, &mut st);
+    st.check().map_err(|e| e.to_string())?;
     if logits.is_empty() {
         return Err("generation timed out during prefill".into());
     }
@@ -605,6 +717,7 @@ fn chat(
     half: bool,
     config: &Config,
     prefix: &PrefixCache,
+    checkpoint: usize,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let msgs = json_messages(body);
@@ -666,6 +779,7 @@ fn chat(
         request_sampler(body),
         &stop_ids,
         prefix,
+        checkpoint,
     ) {
         Ok((content, done, _secs, ptoks)) => {
             if stream {
@@ -832,4 +946,40 @@ fn json_num(body: &str, key: &str) -> Option<f64> {
 pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (cfg, path) = parse_args(args).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     run(&path, &cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_interval_reads_off_as_zero_and_junk_as_default() {
+        assert_eq!(parse_checkpoint(None), 1024, "unset keeps the default");
+        assert_eq!(parse_checkpoint(Some("")), 1024, "blank keeps the default");
+        assert_eq!(
+            parse_checkpoint(Some("off")),
+            1024,
+            "junk keeps the default"
+        );
+        assert_eq!(parse_checkpoint(Some("0")), 0, "0 disables checkpointing");
+        assert_eq!(parse_checkpoint(Some(" 2048 ")), 2048, "whitespace trimmed");
+    }
+
+    #[test]
+    fn checkpoint_is_due_on_the_interval_and_not_at_the_end() {
+        let (min, end) = (1024usize, 6000usize);
+        // off never fires, however far pos got
+        assert!(!checkpoint_due(0, 0, 5000, end, min));
+        // below prefix_min is not worth a full-capacity KV clone
+        assert!(!checkpoint_due(1024, 0, 1023, end, min));
+        // fires exactly on the interval, not one token early
+        assert!(checkpoint_due(1024, 0, 1024, end, min));
+        assert!(!checkpoint_due(1024, 1024, 2047, end, min));
+        assert!(checkpoint_due(1024, 1024, 2048, end, min));
+        // the final position belongs to the end-of-prefill store (one clone)
+        assert!(!checkpoint_due(1024, 0, end, end, min));
+        // a restored start counts from the restore position
+        assert!(checkpoint_due(1024, 3000, 4024, 5000, min));
+        assert!(!checkpoint_due(1024, 3000, 4023, 5000, min));
+    }
 }

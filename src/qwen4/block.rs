@@ -808,13 +808,20 @@ pub fn prefill_tokens_with(
     if tokens.is_empty() {
         return Vec::new();
     }
-    let mode = grouped.map(|g| {
-        if g {
+    let mode = match grouped {
+        Some(true) => moe::Routed::Grouped,
+        Some(false) => moe::Routed::PerToken,
+        // Default: do NOT group. Measured on the 3050 at chunk 64 (128-token
+        // prompt, 2 rounds, ids bit-identical): grouped 308 ms/token versus
+        // per-token 149 versus sequential 161. Grouping the picks by expert is
+        // 2.07x slower than looping the experts per token, and it is what made
+        // `SPILE_PREFILL_CHUNK` a 2x pessimization. `SPILE_PREFILL_GROUPED=1`
+        // still selects it for anyone rerunning the ablation.
+        None if std::env::var("SPILE_PREFILL_GROUPED").as_deref() == Ok("1") => {
             moe::Routed::Grouped
-        } else {
-            moe::Routed::PerToken
         }
-    });
+        None => moe::Routed::PerToken,
+    };
     let cfg = &model.cfg;
     if st.failed {
         return Vec::new();
@@ -846,7 +853,12 @@ pub fn prefill_tokens_with(
 
     let mut logits = Vec::new();
     let mut history = st.tokens.clone();
+    // Sub-phase accumulation for `SPILE_PROFILE`. The sequential `step` fills
+    // these per token; the chunked path had no readout at all, which is why its
+    // slowdown was never attributed to a phase.
+    let mut sub = [0.0f64; SUB_SLOTS];
     let chunks = tokens.len().div_ceil(chunk);
+
     for (ci, part) in tokens.chunks(chunk).enumerate() {
         let base = start_pos + ci * chunk;
         let n = part.len();
@@ -864,6 +876,7 @@ pub fn prefill_tokens_with(
         }
 
         // The embedding row of every chunk token, repeated per stream.
+        let t_emb = prof.then(Instant::now);
         let mut streams = vec![0.0f32; n * hc_dim];
         let mut emb = vec![0.0f32; hidden];
         for (j, &token) in part.iter().enumerate() {
@@ -871,6 +884,9 @@ pub fn prefill_tokens_with(
             for s in streams[j * hc_dim..(j + 1) * hc_dim].chunks_exact_mut(hidden) {
                 s.copy_from_slice(&emb);
             }
+        }
+        if let Some(t0) = t_emb {
+            sub[SUB_EMBED] += t0.elapsed().as_secs_f64();
         }
 
         // Every block, in order: the chunk rows of a layer are all final before
@@ -892,8 +908,16 @@ pub fn prefill_tokens_with(
                     }
                 }
             }
+            if let Some(t0) = t_attn {
+                sub[SUB_PLE] += t0.elapsed().as_secs_f64();
+            }
 
+            let t_mix = prof.then(Instant::now);
             let x = hc::mix_batch(cfg, &layer.hc_attn, &streams, n);
+            if let Some(t0) = t_mix {
+                sub[SUB_ATTN_MIX] += t0.elapsed().as_secs_f64();
+            }
+            let t_cmp = prof.then(Instant::now);
             let mut y = vec![0.0f32; n * hidden];
             for j in 0..n {
                 let xj = &x[j * hidden..(j + 1) * hidden];
@@ -931,23 +955,38 @@ pub fn prefill_tokens_with(
                 };
                 y[j * hidden..(j + 1) * hidden].copy_from_slice(&out);
             }
+            if let Some(t0) = t_cmp {
+                sub[SUB_ATTN_COMPUTE] += t0.elapsed().as_secs_f64();
+            }
+            let t_apply = prof.then(Instant::now);
             streams = hc::apply_batch(cfg, &layer.hc_attn, &streams, &y, n);
+            if let Some(t0) = t_apply {
+                sub[SUB_ATTN_APPLY] += t0.elapsed().as_secs_f64();
+            }
 
             let t_ffn = prof.then(Instant::now);
             let x = hc::mix_batch(cfg, &layer.hc_ffn, &streams, n);
-            let y = match mode {
-                Some(mode) => moe::forward_chunk_mode(
-                    cfg,
-                    &layer.moe,
-                    &x,
-                    n,
-                    &mut st.expert_cache,
-                    i as u16,
-                    mode,
-                ),
-                None => moe::forward_chunk(cfg, &layer.moe, &x, n, &mut st.expert_cache, i as u16),
-            };
+            if let Some(t0) = t_ffn {
+                sub[SUB_MOE_MIX] += t0.elapsed().as_secs_f64();
+            }
+            let t_moe = prof.then(Instant::now);
+            let y = moe::forward_chunk_mode(
+                cfg,
+                &layer.moe,
+                &x,
+                n,
+                &mut st.expert_cache,
+                i as u16,
+                mode,
+            );
+            if let Some(t0) = t_moe {
+                sub[SUB_MOE_COMPUTE] += t0.elapsed().as_secs_f64();
+            }
+            let t_apply = prof.then(Instant::now);
             streams = hc::apply_batch(cfg, &layer.hc_ffn, &streams, &y, n);
+            if let Some(t0) = t_apply {
+                sub[SUB_MOE_APPLY] += t0.elapsed().as_secs_f64();
+            }
             if let (Some(t0), Some(t1)) = (t_attn, t_ffn) {
                 let now = Instant::now();
                 let mut t = times().lock().unwrap();
@@ -968,6 +1007,15 @@ pub fn prefill_tokens_with(
                 times().lock().unwrap()[2] += t0.elapsed().as_secs_f64();
             }
         }
+    }
+    if prof {
+        add_sub(&sub);
+        // `add_sub` counts one forward per call, but a chunked call covers
+        // `tokens.len()` token-forwards; keep the per-token denominator honest.
+        FORWARDS.fetch_add(
+            tokens.len() as u64 - 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     st.tokens = history;
     logits
@@ -1859,6 +1907,12 @@ mod tests {
                     }
                 };
                 *slot = started.elapsed().as_secs_f64();
+                // Dump and reset the sub-phase table so each arm's breakdown
+                // stands alone (the chunked arms had no readout before).
+                if std::env::var_os("SPILE_PROFILE").is_some() {
+                    eprintln!("  --- arm {arm} done ---");
+                    let _ = take_times();
+                }
                 let stats = state.expert_cache_stats();
                 assert!(stats.hits + stats.misses > 0);
                 logits.push(got);

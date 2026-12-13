@@ -39,6 +39,7 @@ wedging the host machine or silently answering wrong.
 |---|---|---|
 | R4.1 | A ~28k-token agent prompt reaches first token in minutes, not an hour | remote timing of a 4096-token prefill, sequential vs chunked |
 | R4.2 | Repeated requests with a shared prefix reuse cached prefill state | serve prefix-cache hit: second identical request ≥5× faster, byte-identical content |
+| R4.3 | A prefill killed by the per-request cap leaves resumable progress behind, so an identical retry resumes instead of restarting at token 0 | `SPILE_PREFILL_CHECKPOINT_TOKENS` (default 1024, `0` = off): three identical requests on a live serve under a cap that cannot cover the prompt — log shows `restored 178 tokens` → `restored 373 tokens` → completion |
 
 ### R5 — Serving surface
 
@@ -86,6 +87,61 @@ wedging the host machine or silently answering wrong.
 | ON3 | Sustained-soak duration for R7.2 | **Still undecided.** 30 min chosen by the owner. Wave 21 got **14.3 min of continuous exclusive-serve sampling** (two segments: 5.7 min, then 8.6 min after an external kill), 27 samples, `Anonymous` flat at 2.44-2.79 GiB — **no leak, but no 30-min run either**. Wave 20 reached 3.7 min. See R7 evidence. |
 
 ## Evidence (recorded outcomes, newest first)
+
+### 2026-12-14 — wave 22 lane C: checkpointed prefill, cap-killed prefills resume (`cbbd634` + uncommitted `src/serve.rs`, no commits)
+
+Host: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), 15.7 GB RAM. Test instance (never prod): the
+wave-22 lane-C binary `~/.cache/spile-bench/spile-serve-w21c` (release, `--features cuda`, built from
+`cbbd634` + the change below; `CARGO_TARGET_DIR` lane-local, `CARGO_BUILD_JOBS=2`), on **port 8081**,
+ctx 8192, `SPILE_KV=f16`, `RAYON_NUM_THREADS=6`, `--expert-cache-mb 512`, **no `SPILE_CUDA_*`** (device-
+resident layers make `ModelState::snapshot_state` return `None`, so the prefix cache needs an all-CPU
+state), `SPILE_PREFIX_MIN=64`, `SPILE_PREFILL_CHECKPOINT_TOKENS=64`, `SPILE_SERVE_MAX_SECS=60`.
+Prompt: 563 tokens of deterministic repeated text. Raw evidence:
+`spile-lanes22/laneC/evidence.md`, `resume.log`.
+
+- **Mechanism (R4.3).** `generate()` now stores the prefix snapshot (`tokens[..pos]` +
+  `st.snapshot_state()`) every `SPILE_PREFILL_CHECKPOINT_TOKENS` tokens (default 1024, `0` = the old
+  end-of-prefill-only behaviour) instead of only once at `prefill_end`, and once more on the timeout path
+  for whatever it reached. One slot, overwritten in place — the memory story is unchanged (the snapshot
+  was already a full-capacity KV clone; `src/serve.rs:85-88`, `src/qwen4/block.rs:637-651`). The chunked
+  path (`SPILE_PREFILL_CHUNK`) runs in checkpoint-sized steps so it checkpoints too; `prefill_tokens` is
+  chunk-size independent (`block.rs:781-787`), so the state is identical to one whole-prompt call.
+- **MET end-to-end, one process, three identical requests under a cap that cannot cover the prompt.**
+  Attempt 1: `400 generation timed out during prefill` after 60.2 s, log `stored 64 tokens (checkpoint)`,
+  `stored 128 (checkpoint)`, `stored 178 (timeout)`. Attempt 2: **`restored 178 tokens, prefill 386 left`**,
+  timed out at 60.3 s after storing 242/306/370 and `stored 373 (timeout)` — i.e. it advanced 195 tokens
+  instead of re-doing 178. Attempt 3: **`restored 373 tokens, prefill 191 left`**, ran to
+  `stored 563 tokens (prefill complete)`, HTTP 200 in 60.6 s (cap hit during decode, so an empty
+  completion — pre-existing cap behaviour, not the cache). Tokens prefilled in total: 178 + 195 + 190 =
+  563, **zero repeated**. Without checkpoints each attempt restarted at 0 and none of the three could
+  ever finish (measured prefill 3.6-4.6 tok/s, 563 tokens ≈ 125-155 s > 60 s cap).
+- **Checkpoint on the timeout path alone (attempt 1) is what makes progress monotone** — with a
+  checkpoint interval of 64 the last 50 tokens of every attempt would otherwise be lost, and after a cap
+  of 60 s the request never reaches a 1024-token boundary at all (the reason the default interval is
+  documented as ~100-230 s of prefill, not a fixed fraction).
+- **Cost.** One clone per checkpoint: `kv=178263040 bytes` (170 MiB) at ctx 8192, ~10-20 ms memcpy;
+  at prod ctx 65536 the same clone is 1.33 GiB (~100 ms, wave-21 accounting), i.e. <0.2% of the 100-230 s
+  of prefill between checkpoints at 4.4-10 tok/s. Bounded: one slot, overwritten.
+- **The checkpoint lives in process memory, not on disk.** Verified the negative: a test instance
+  restarted with the same env re-prefilled all 563 tokens (`stored 563 (prefill complete)`, no `restored`
+  line, 153 s). So a cap change that requires a serve restart cannot resume — resume works across
+  requests *within* one process, which is the case that was broken (Hermes retrying the same session).
+- **Prod was not exercised, and was found down mid-run.** `/health` on the forward (18096) was 200 at
+  04:04 and the prod port 8080 was healthy before the probe. After the probe, **no `spile-serve` was
+  running on 8080** — no OOM (`journalctl -k` clean; the only kernel lines are another workload's
+  `drop_caches: 3`), no core, the prod log ending on clean `/health` `/props` `/slots` polls. Lane C's
+  test instance used a different binary name (`spile-serve-w21c`) and its pidfile; the prod stop matches
+  a sibling `scripts/serve-msi.sh` run (`pkill -x spile-serve`). Prod was restored with the
+  **already-deployed binary** (no rebuild, so the uncommitted lane change did not reach production),
+  same env as `serve-msi.sh`, and `/health` on 8080 and on the 18096 forward both answer 200.
+- **UNVERIFIED.** (a) A 28k-token prompt with the default 1024-token interval — the brief's `N>1500`
+  restore number needs ~11 min of prefill at 4.4 tok/s, outside this lane's budget; the mechanism was
+  proved at 563 tokens / 64-token interval. (b) Prod-context (ctx 65536, CUDA head) checkpoint cost —
+  the prod log carries **0** `prefix cache:` lines over its whole history (and 0 prefill timeouts),
+  which is what `snapshot_state` returning `None` for device-resident layers predicts: prod launches with
+  `SPILE_CUDA_DELTA_MB=1536`, so neither checkpoints nor the R4.2 prefix reuse are live in production
+  until the state is all-CPU or the snapshot learns device layers. (c) Abandoned-connection resume: the
+  server never aborts on client disconnect, so "abandoned" was only exercised as a cap timeout.
 
 ### 2026-12-14 — wave 21: 30-min exclusive serve soak, RSS private-vs-shared split (`9557e37`, no commits)
 
