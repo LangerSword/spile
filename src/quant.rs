@@ -618,7 +618,9 @@ unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
 /// adjacent blocks are therefore decoded side by side and the two independent
 /// chains are interleaved in the instruction stream; `total` still takes the
 /// per-block partial sums in block order, so the f32 summation tree - and the
-/// bits - are exactly the single-block kernel's.
+/// bits - are exactly the single-block kernel's. (Four blocks were measured
+/// too - see `tests::iq4_variants::four_block` - and came out neutral, so the
+/// shipped width stays at two.)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
@@ -1604,6 +1606,355 @@ mod tests {
                 ck.join(" "),
                 sinks[0],
                 sinks[2] as i32
+            );
+        }
+    }
+
+    /// An AVX2 row-dot kernel: `(quantized row, x) -> f32`.
+    type Kernel = unsafe fn(&[u8], &[f32]) -> f32;
+
+    /// Round-2 IQ4_XS candidates. Two ideas from the wave-17 plan:
+    ///
+    /// 1. `wide_table`: per 32-value group, pre-widen the 16-entry codebook
+    ///    once (`tbl[i] = KVALUES[i] as f32 * dl`, one f32 mul each) and then
+    ///    multiply by `x` only - one mul per value instead of two. The float
+    ///    table has to be indexed, and AVX2 has no float byte-shuffle, so the
+    ///    widen also costs a `vpermps` pair plus a blend per 8 values.
+    /// 2. `four_block`: four adjacent blocks decoded side by side instead of
+    ///    two, so four independent add chains (eight accumulators) feed the FP
+    ///    pipes. Measured neutral against the shipped two-block version.
+    /// 3. `wide_table` is rejected: it is bit-exact but a third slower, since
+    ///    indexing a float table costs a `vpermps` pair plus a blend per eight
+    ///    values - more than the multiply it removes.
+    mod iq4_variants {
+        use super::*;
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn four_block(row: &[u8], x: &[f32]) -> f32 {
+            use crate::iq_tables::KVALUES_IQ4NL;
+            use std::arch::x86_64::*;
+            #[inline]
+            unsafe fn hsum(v: __m256) -> f32 {
+                let hi = _mm256_extractf128_ps(v, 1);
+                let lo = _mm256_castps256_ps128(v);
+                let s = _mm_add_ps(lo, hi);
+                let s = _mm_hadd_ps(s, s);
+                let s = _mm_hadd_ps(s, s);
+                _mm_cvtss_f32(s)
+            }
+            let mut kv = [0u8; 16];
+            for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+                *k = v as u8;
+            }
+            let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
+            let low_mask = _mm_set1_epi8(0x0F);
+
+            // Identical arithmetic to the shipped two-block macro, two more
+            // copies of the chain in flight. Measured neutral on Zen 4, so it
+            // is kept here as evidence and not shipped.
+            macro_rules! block_accs {
+                ($block:expr, $xp:expr) => {{
+                    let block: &[u8] = $block;
+                    let xp: *const f32 = $xp;
+                    let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                    let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+                    let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+                    let qp = block.as_ptr().add(8);
+                    let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+                    let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+                    let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+                    let sh = _mm_and_si128(
+                        _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+                        _mm_set1_epi32(0x0F),
+                    );
+                    let evens =
+                        _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+                    let odds = _mm_or_si128(
+                        hi,
+                        _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+                    );
+                    let ls = _mm256_set_m128i(
+                        _mm_unpackhi_epi32(evens, odds),
+                        _mm_unpacklo_epi32(evens, odds),
+                    );
+                    let dlv = _mm256_mul_ps(
+                        _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+                        _mm256_set1_ps(d),
+                    );
+                    let mut dl = [0.0f32; 8];
+                    _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+                    let mut acc0 = _mm256_setzero_ps();
+                    let mut acc1 = _mm256_setzero_ps();
+                    for ib in 0..8usize {
+                        let dlb = _mm256_set1_ps(dl[ib]);
+                        let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
+                        let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+                        let vh =
+                            _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+                        let xb = xp.add(ib * 32);
+                        let a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vl));
+                        let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
+                        let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
+                        let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
+                        acc0 = _mm256_add_ps(
+                            acc0,
+                            _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)),
+                        );
+                        acc0 = _mm256_add_ps(
+                            acc0,
+                            _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))),
+                        );
+                        acc1 = _mm256_add_ps(
+                            acc1,
+                            _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))),
+                        );
+                        acc1 = _mm256_add_ps(
+                            acc1,
+                            _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))),
+                        );
+                    }
+                    (acc0, acc1)
+                }};
+            }
+
+            let mut total = 0.0;
+            let (blocks, _) = row.as_chunks::<136>();
+            let n = blocks.len();
+            let xp = x.as_ptr();
+            let mut b = 0;
+            while b + 3 < n {
+                if b + 8 < n {
+                    _mm_prefetch(row.as_ptr().add((b + 8) * 136) as *const i8, _MM_HINT_T0);
+                }
+                let (a0, a1) = block_accs!(&blocks[b], xp.add(b * 256));
+                let (c0, c1) = block_accs!(&blocks[b + 1], xp.add(b * 256 + 256));
+                let (e0, e1) = block_accs!(&blocks[b + 2], xp.add(b * 256 + 512));
+                let (g0, g1) = block_accs!(&blocks[b + 3], xp.add(b * 256 + 768));
+                total += hsum(_mm256_add_ps(a0, a1));
+                total += hsum(_mm256_add_ps(c0, c1));
+                total += hsum(_mm256_add_ps(e0, e1));
+                total += hsum(_mm256_add_ps(g0, g1));
+                b += 4;
+            }
+            while b < n {
+                let (a0, a1) = block_accs!(&blocks[b], xp.add(b * 256));
+                total += hsum(_mm256_add_ps(a0, a1));
+                b += 1;
+            }
+            total
+        }
+
+        /// Pre-widened per-group value tables: `tbl[i] = kv[i] * dl` (one f32
+        /// mul per codebook entry, rounded exactly as the shipped kernel's
+        /// `cvtepi32_ps(q) * dlb`), then one mul per value against `x`.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn wide_table(row: &[u8], x: &[f32]) -> f32 {
+            use crate::iq_tables::KVALUES_IQ4NL;
+            use std::arch::x86_64::*;
+            #[inline]
+            unsafe fn hsum(v: __m256) -> f32 {
+                let hi = _mm256_extractf128_ps(v, 1);
+                let lo = _mm256_castps256_ps128(v);
+                let s = _mm_add_ps(lo, hi);
+                let s = _mm_hadd_ps(s, s);
+                let s = _mm_hadd_ps(s, s);
+                _mm_cvtss_f32(s)
+            }
+            let mut kv_i32 = [0i32; 16];
+            for i in 0..16 {
+                kv_i32[i] = KVALUES_IQ4NL[i] as i32;
+            }
+            let low_mask = _mm_set1_epi8(0x0F);
+            let seven = _mm256_set1_epi32(7);
+            let mut total = 0.0;
+            let (blocks, _) = row.as_chunks::<136>();
+            for (b, block) in blocks.iter().enumerate() {
+                let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+                let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+                let qp = block.as_ptr().add(8);
+                let xs = x[b * 256..].as_ptr();
+                let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+                let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+                let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+                let sh = _mm_and_si128(
+                    _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+                    _mm_set1_epi32(0x0F),
+                );
+                let evens =
+                    _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+                let odds = _mm_or_si128(
+                    hi,
+                    _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+                );
+                let ls = _mm256_set_m128i(
+                    _mm_unpackhi_epi32(evens, odds),
+                    _mm_unpacklo_epi32(evens, odds),
+                );
+                let dlv = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+                    _mm256_set1_ps(d),
+                );
+                let mut dl = [0.0f32; 8];
+                _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                for (ib, &dlb) in dl.iter().enumerate() {
+                    // One widen per (group, block): the eight groups each carry
+                    // their own 16-entry scaled codebook.
+                    let mut tbl_lo = [0.0f32; 8];
+                    let mut tbl_hi = [0.0f32; 8];
+                    for (i, kv) in kv_i32[..8].iter().enumerate() {
+                        tbl_lo[i] = *kv as f32 * dlb;
+                        tbl_hi[i] = kv_i32[i + 8] as f32 * dlb;
+                    }
+                    let tlo = _mm256_loadu_ps(tbl_lo.as_ptr());
+                    let thi = _mm256_loadu_ps(tbl_hi.as_ptr());
+                    let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
+                    // Index space is the 4-bit nibble itself (0..15); the value
+                    // table is the widened codebook entry for that nibble.
+                    let nl = _mm_and_si128(qv, low_mask);
+                    let nh = _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask);
+                    let xb = xs.add(ib * 32);
+                    macro_rules! chunk {
+                        ($src:expr, $acc:ident, $off:expr) => {{
+                            let idx = _mm256_cvtepu8_epi32($src);
+                            let m = _mm256_castsi256_ps(_mm256_cmpgt_epi32(idx, seven));
+                            let i3 = _mm256_and_si256(idx, seven);
+                            let l = _mm256_permutevar8x32_ps(tlo, i3);
+                            let h = _mm256_permutevar8x32_ps(thi, i3);
+                            let v = _mm256_blendv_ps(l, h, m);
+                            $acc = _mm256_add_ps(
+                                $acc,
+                                _mm256_mul_ps(v, _mm256_loadu_ps(xb.add($off))),
+                            );
+                        }};
+                    }
+                    chunk!(nl, acc0, 0);
+                    chunk!(_mm_srli_si128(nl, 8), acc0, 8);
+                    chunk!(nh, acc1, 16);
+                    chunk!(_mm_srli_si128(nh, 8), acc1, 24);
+                }
+                total += hsum(_mm256_add_ps(acc0, acc1));
+            }
+            total
+        }
+    }
+
+    /// Every round-2 candidate must match the shipped kernel bit for bit on
+    /// rows that cover all 16 codebook entries, subnormal scales (0x0001),
+    /// negative scales and multiblock rows.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn iq4_round2_candidates_are_bit_exact() {
+        if !avx2_available() {
+            return;
+        }
+        for (blocks, seed) in [
+            (1usize, 0u32),
+            (2, 1),
+            (3, 3),
+            (4, 5),
+            (5, 7),
+            (8, 1),
+            (13, 11),
+        ] {
+            let (src, x) = fixture(GgmlType::IQ4_XS, blocks, seed);
+            let shipped = dot_row(GgmlType::IQ4_XS, &src, &x);
+            // Force every codebook entry and a few hostile scale words into
+            // the first block so the table's edge entries are exercised.
+            let mut s2 = src.clone();
+            for b in 0..blocks {
+                let base = b * 136;
+                for i in 0..128 {
+                    s2[base + 8 + i] = (i as u8 ^ (i as u8 >> 4)) | ((15 - (i as u8 & 15)) << 4);
+                }
+                s2[base] = [0x01, 0x00][b % 2];
+                s2[base + 1] = [0x00, 0x80][b % 2];
+                s2[base + 2] = 0xFF;
+                s2[base + 3] = 0xFF;
+            }
+            for (name, f) in [
+                ("four_block", iq4_variants::four_block as Kernel),
+                ("wide_table", iq4_variants::wide_table as Kernel),
+            ] {
+                for (tag, buf) in [("fixture", &src), ("edges", &s2)] {
+                    let got = unsafe { f(&buf[..], &x) };
+                    let want = dot_row(GgmlType::IQ4_XS, &buf[..], &x);
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{name}/{tag} blocks={blocks} seed={seed}: {got:e} ({:#010x}) != shipped {want:e} ({:#010x})",
+                        got.to_bits(),
+                        want.to_bits()
+                    );
+                    let _ = shipped;
+                }
+            }
+        }
+    }
+
+    /// Interleaved best-of-25 comparison of the shipped IQ4_XS kernel against
+    /// both round-2 candidates, same binary, same rows. Run:
+    /// `cargo test --release --lib bench_iq4_round2 -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn bench_iq4_round2() {
+        if !avx2_available() {
+            return;
+        }
+        use std::time::Instant;
+        const ROWS: usize = 512;
+        const COLS: usize = 2048;
+        const REPEATS: usize = 25;
+        let ty = GgmlType::IQ4_XS;
+        let (be, bb) = ty.block();
+        let nb = COLS / be;
+        let (buf, x) = fixture(ty, nb * ROWS, 1);
+        let rows: Vec<&[u8]> = (0..ROWS)
+            .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+            .collect();
+        let kernels: [(&str, Kernel); 4] = [
+            ("shipped", dot_iq4_xs_avx2),
+            ("legacy", legacy::iq4),
+            ("four_block", iq4_variants::four_block),
+            ("wide_table", iq4_variants::wide_table),
+        ];
+        let mut best = [f64::MAX; 4];
+        let mut sums = [0f32; 4];
+        for _rep in 0..REPEATS {
+            for (k, (_name, f)) in kernels.iter().enumerate() {
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in &rows {
+                    acc += unsafe { f(&r[..bb * nb], &x[..COLS]) };
+                }
+                let dt = t.elapsed().as_secs_f64();
+                sums[k] = acc;
+                if dt < best[k] {
+                    best[k] = dt;
+                }
+            }
+        }
+        for (k, (name, _)) in kernels.iter().enumerate() {
+            let gmac = (ROWS * COLS) as f64 / best[k] / 1e9;
+            println!(
+                "IQ4_XS {name:>10}: {:6.2} GMAC/s (best {:.4} ms) checksum {:#010x} vs shipped {:.3}x",
+                gmac,
+                best[k] * 1e3,
+                sums[k].to_bits(),
+                best[0] / best[k]
+            );
+        }
+        for r in [0usize, ROWS / 2, ROWS - 1] {
+            println!(
+                "  row{r} shipped={:#010x} four_block={:#010x} wide_table={:#010x}",
+                dot_row(ty, &rows[r][..bb * nb], &x[..COLS]).to_bits(),
+                unsafe { iq4_variants::four_block(&rows[r][..bb * nb], &x[..COLS]) }.to_bits(),
+                unsafe { iq4_variants::wide_table(&rows[r][..bb * nb], &x[..COLS]) }.to_bits()
             );
         }
     }

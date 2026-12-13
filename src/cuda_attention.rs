@@ -13,17 +13,21 @@
 //! |---|---|
 //! | `q`/`k`/`v` matvecs (F32/F16/Q4_0/Q8_0/Q6_K/Q5_K) | device, resident weights |
 //! | per-head centred RMS norm of q and k | device (`spile_attn_prep`) |
-//! | partial rotary cos/sin table for `pos` | host (tiny), uploaded |
+//! | partial rotary cos/sin table | device, resident for every `pos < ctx` |
 //! | rotary rotation of q and k | device (`spile_attn_prep`) |
 //! | K/V row append | device-to-device (`spile_attn_append`) |
 //! | GQA softmax + weighted V sum + sigmoid gate | device (`spile_attn_core`) |
 //! | `o` matvec | device, resident weights |
 //! | block input `x` up, block output `y` down | host bus |
 //!
-//! The rotary table stays on the host on purpose: `theta.powf(...)` then
-//! `cos`/`sin` has no bit-identical device twin, and it is `rope_dim/2` values
-//! per step, so paying the upload removes a whole class of divergence from the
-//! CPU reference.
+//! The rotary table is built on the host and uploaded once per construction,
+//! not once per step. `theta.powf(...)` then `cos`/`sin` has no bit-identical
+//! device twin, so the table has to come from the host; building all `ctx`
+//! rows at `new` and indexing row `pos` through a `CudaView` keeps the exact
+//! `f32` values the per-step upload used to carry (same expression, same
+//! order) while removing two stream-ordered copies from every step. The cost
+//! is `2 * ctx * rope_dim/2 * 4` bytes per layer, charged in
+//! [`CudaAttn::bytes`] so placement stays honest.
 //!
 //! Out of scope: nothing. Two paths, chosen per step exactly where the CPU
 //! reference chooses between them:
@@ -112,9 +116,6 @@ struct Indexer {
     pending: CudaSlice<f32>,
     /// One pooled key per complete block: `blocks * hd` floats.
     pooled: CudaSlice<f32>,
-    /// Block-start rotary table (the pooled key turns at `len - ratio`).
-    bcos: CudaSlice<f32>,
-    bsin: CudaSlice<f32>,
     /// The current indexer query, raw then normed and rotated.
     q_raw: CudaSlice<f32>,
     q: CudaSlice<f32>,
@@ -177,6 +178,32 @@ fn needs_index(c: &Qwen4Config, ratio: usize, ctx: usize) -> bool {
     ratio != 0 && ctx / ratio > c.indexer_top_k / ratio
 }
 
+/// The whole rotary table for every position the plan can reach, as two
+/// row-major `ctx x table` arrays: row `pos` holds the `(cos, sin)` pair that
+/// position turns with.
+///
+/// The per-element expression is the one `step` used to run for a single
+/// position (`theta.powf(-i/table)`, then `pos * freq` and `cos`/`sin` in
+/// `f32`), so a resident row is bit-identical to the row that used to be
+/// built and uploaded on the token that needed it. Hoisting the frequency out
+/// of the position loop only removes redundant `powf` calls, not arithmetic.
+fn rope_all(theta: f32, table: usize, ctx: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut freq = Vec::with_capacity(table);
+    for i in 0..table {
+        freq.push(theta.powf(-(i as f32) / table as f32));
+    }
+    let mut cos = Vec::with_capacity(ctx * table);
+    let mut sin = Vec::with_capacity(ctx * table);
+    for pos in 0..ctx {
+        for &f in &freq {
+            let angle = pos as f32 * f;
+            cos.push(angle.cos());
+            sin.push(angle.sin());
+        }
+    }
+    (cos, sin)
+}
+
 /// One full-attention layer resident on the device.
 pub struct CudaAttn {
     stream: Arc<CudaStream>,
@@ -207,6 +234,12 @@ pub struct CudaAttn {
     y: CudaSlice<f32>,
     q_norm: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
+    /// The whole rotary table, row-major `ctx x rope_table`: row `pos` is the
+    /// `(cos, sin)` pair the step at that position turns with. Uploaded once
+    /// per construction, so a step costs no rotary copy at all; the kernels
+    /// read it through an offset view (`CudaView`), which keeps their indexing
+    /// (`cos[i]` for `i < rope_half`) and therefore their arithmetic exactly
+    /// as it was when the row was staged fresh every token.
     cos: CudaSlice<f32>,
     sin: CudaSlice<f32>,
     /// Pinned staging for the per-token host rows.
@@ -216,11 +249,10 @@ pub struct CudaAttn {
     /// starts, and the dtoh blocks until the copy lands. At ten attention
     /// steps per token this file used to do four such copies per step (block
     /// input, cos, sin, output row), each one a stream-wide bubble between
-    /// kernels. Pinned memory keeps every copy stream-ordered and lets the
-    /// only drain be the explicit one that the returned row requires.
+    /// kernels. The rotary pair is resident now; the block input and the
+    /// output row stay pinned, so the only drain left is the explicit one the
+    /// returned row requires.
     x_host: PinnedHostSlice<f32>,
-    cos_host: PinnedHostSlice<f32>,
-    sin_host: PinnedHostSlice<f32>,
     y_host: PinnedHostSlice<f32>,
     /// The core kernel's score row when `len` outgrows the static shared array:
     /// `n_heads` rows of `ctx` floats, one per query head.
@@ -238,7 +270,6 @@ pub struct CudaAttn {
     /// frequency denominator is this, never the (possibly smaller) pair count.
     rope_table: usize,
     eps: f32,
-    theta: f32,
     q_rows: usize,
     q_row_bytes: i64,
     k_rows: usize,
@@ -284,6 +315,10 @@ impl std::fmt::Debug for CudaAttn {
 /// Printed once per process: device identity and how long NVRTC took.
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Printed once per process: the resident rotary table's shape and cost, so a
+/// run's log proves the per-step upload is gone rather than assuming it.
+static ROPE_ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Host-side split of one `step`, gated by `SPILE_ATTN_HOST=1`.
 ///
 /// `Phases` keeps one bucket for the whole device window, which cannot say
@@ -292,7 +327,8 @@ static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// wall clock per step:
 ///
 /// - `upload`: the block activation's htod copy;
-/// - `rot`: the rotary table's htod copies;
+/// - `rot`: the rotary table's htod copies - zero now that the table is
+///   resident (the slot stays so the line's shape, and the A/B, do not move);
 /// - `submit`: everything between the copies and the readback - pure submit
 ///   cost while `sync_phases` is off, which is the production setting;
 /// - `readback`: dtoh plus the stream drain that makes the row valid.
@@ -435,6 +471,9 @@ impl CudaAttn {
             + w.v.data().len().next_multiple_of(4)
             + w.o.data().len().next_multiple_of(4);
         // x + qraw + q + krow + vrow + kc + vc + attn + y + norms + rope + srow
+        //
+        // The rotary term is the *whole* `ctx x rope_table` pair, not one row:
+        // both tables are resident from construction so no step uploads one.
         let table = (c.rope_dim / 2).max(1);
         let mut floats = c.hidden
             + 2 * q_row
@@ -443,20 +482,16 @@ impl CudaAttn {
             + 2 * ctx * kv_row
             + 2 * q_row
             + 2 * hd
-            + 2 * table
+            + 2 * ctx * table
             + srow_len(c, ctx);
         if sparse {
             let idx_hd = c.indexer_key_dim;
             let blocks = ctx / ratio;
             weights +=
                 w.idx_q.data().len().next_multiple_of(4) + w.idx_k.data().len().next_multiple_of(4);
-            // key_raw + pending + pooled + bcos + bsin + q_raw + q + scores
-            floats += idx_hd
-                + idx_hd
-                + blocks * idx_hd
-                + 2 * table
-                + 2 * c.indexer_heads * idx_hd
-                + blocks;
+            // key_raw + pending + pooled + q_raw + q + scores
+            // (the block-start rotary row is a view of the resident table)
+            floats += idx_hd + idx_hd + blocks * idx_hd + 2 * c.indexer_heads * idx_hd + blocks;
             // mark (blocks i32) + tokens (ctx + 1 i32)
             floats += blocks + ctx + 1;
         }
@@ -494,7 +529,12 @@ impl CudaAttn {
         // every slice in this block, so the tracking only produces waits on
         // events recorded before `begin_capture`, which the driver rejects as
         // CUDA_ERROR_STREAM_CAPTURE_ISOLATION on the first captured launch.
-        let stream = crate::cuda_common::make_stream(dev)?;
+        //
+        // `SPILE_DEVICE_TOKEN_MB` swaps that per-component stream for the one
+        // process-wide token stream, so this block serializes on the same
+        // stream as the output heads instead of racing a second queue onto a
+        // device that only ever runs one block at a time.
+        let stream = crate::cuda::token_stream(dev)?;
         let (module, compiled) = crate::cuda_common::module_cached(
             SOURCE,
             dev,
@@ -545,15 +585,18 @@ impl CudaAttn {
         let y = zeros(cfg.hidden)?;
         let q_norm = floats(&w.q_norm)?;
         let k_norm = floats(&w.k_norm)?;
-        let cos = floats(&vec![0.; rope_table])?;
-        let sin = floats(&vec![0.; rope_table])?;
+        // The rotary table is resident for the whole context: built here once
+        // (same `f32` expression the per-token path used) and uploaded once
+        // per layer, so a step reads the row it needs through a view.
+        let (cos_tab, sin_tab) = rope_all(cfg.theta, rope_table, ctx);
+        let cos = floats(&cos_tab)?;
+        let sin = floats(&sin_tab)?;
+        drop((cos_tab, sin_tab));
         let srow = zeros(srow_len(cfg, ctx))?;
         // Pinned staging: plain (not write-combined) so the dtoh readback is
         // not slowed by the WC mapping, matching the DeltaNet block.
         let pinned = |n: usize| crate::cuda_common::pinned_f32(dev, n);
         let x_host = pinned(cfg.hidden)?;
-        let cos_host = pinned(rope_table)?;
-        let sin_host = pinned(rope_table)?;
         let y_host = pinned(cfg.hidden)?;
 
         // The sparse indexer, only when some step can overflow its budget.
@@ -577,8 +620,6 @@ impl CudaAttn {
                 key_raw: zeros(ihd)?,
                 pending: zeros(ihd)?,
                 pooled: zeros(blocks * ihd)?,
-                bcos: zeros(rope_table)?,
-                bsin: zeros(rope_table)?,
                 q_raw: zeros(heads * ihd)?,
                 q: zeros(heads * ihd)?,
                 scores: zeros(blocks)?,
@@ -618,6 +659,13 @@ impl CudaAttn {
             }
         }
 
+        if !ROPE_ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "CUDA attention: rotary table resident, {ctx} positions x {rope_table} entries, {:.2} MB per layer, no per-step rotary upload",
+                (2 * ctx * rope_table * 4) as f64 / (1 << 20) as f64
+            );
+        }
+
         Ok(Self {
             stream,
             matvec,
@@ -643,8 +691,6 @@ impl CudaAttn {
             cos,
             sin,
             x_host,
-            cos_host,
-            sin_host,
             y_host,
             srow,
             hidden: cfg.hidden,
@@ -657,7 +703,6 @@ impl CudaAttn {
             rope_half,
             rope_table,
             eps: cfg.eps,
-            theta: cfg.theta,
             q_rows,
             q_row_bytes: (w.q.data().len() / q_rows) as i64,
             k_rows: w.k.rows(),
@@ -818,38 +863,19 @@ impl CudaAttn {
         self.phases[0] += now.elapsed().as_secs_f64() * 1e3;
         now = std::time::Instant::now();
 
-        // 1. Host-owned rotary table for this position, then the device-side
-        //    per-head norm and rotation of q and k. The table is `rope_dim / 2`
-        //    entries; `rope_half` of them turn (`min(rope_dim, head_dim) / 2`).
+        // 1. Rotary: the table is resident, so this step only takes the two offset
+        //    views of row `pos` and runs the device-side per-head norm and
+        //    rotation of q and k. The table is `rope_dim / 2` entries wide;
+        //    `rope_half` of them turn (`min(rope_dim, head_dim) / 2`).
         let table = self.rope_table;
         let half = self.rope_half;
         let prof = glue::on();
         let t_rope = prof.then(std::time::Instant::now);
-        let (mut cos, mut sin) = (Vec::with_capacity(table), Vec::with_capacity(table));
-        for i in 0..table {
-            let freq = self.theta.powf(-(i as f32) / table as f32);
-            let angle = pos as f32 * freq;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-        }
+        let off = pos * table;
+        let cos = self.cos.slice(off..off + table);
+        let sin = self.sin.slice(off..off + table);
         if let Some(t) = t_rope {
             glue::add(glue::ATTN_ROPE_TABLE, t);
-        }
-        if table > 0 {
-            self.cos_host
-                .as_mut_slice()
-                .map_err(|e| format!("CUDA pinned cos: {e}"))?
-                .copy_from_slice(&cos);
-            self.sin_host
-                .as_mut_slice()
-                .map_err(|e| format!("CUDA pinned sin: {e}"))?
-                .copy_from_slice(&sin);
-            stream
-                .memcpy_htod(&self.cos_host, &mut self.cos)
-                .map_err(|e| format!("CUDA upload: {e}"))?;
-            stream
-                .memcpy_htod(&self.sin_host, &mut self.sin)
-                .map_err(|e| format!("CUDA upload: {e}"))?;
         }
         hs.charge(hostprof::ROT);
         {
@@ -870,8 +896,8 @@ impl CudaAttn {
             l.arg(&self.qraw)
                 .arg(&gate_stride)
                 .arg(&self.q_norm)
-                .arg(&self.cos)
-                .arg(&self.sin)
+                .arg(&cos)
+                .arg(&sin)
                 .arg(&mut self.q)
                 .arg(&hd)
                 .arg(&hd)
@@ -887,8 +913,8 @@ impl CudaAttn {
             l.arg(&self.krow)
                 .arg(&hd)
                 .arg(&self.k_norm)
-                .arg(&self.cos)
-                .arg(&self.sin)
+                .arg(&cos)
+                .arg(&sin)
                 .arg(&mut self.kout)
                 .arg(&hd)
                 .arg(&hd)
@@ -959,24 +985,12 @@ impl CudaAttn {
             }
             if len.is_multiple_of(self.ratio) {
                 // The pooled key turns at the block-start position, not at this
-                // token's: a second, tiny host-built table.
+                // token's: the same resident table, one row earlier.
                 let half = ix.rope_half;
-                if half > 0 {
-                    let start = (len - self.ratio) as f32;
-                    let (mut bc, mut bs) = (Vec::with_capacity(table), Vec::with_capacity(table));
-                    for i in 0..table {
-                        let freq = self.theta.powf(-(i as f32) / table as f32);
-                        let angle = start * freq;
-                        bc.push(angle.cos());
-                        bs.push(angle.sin());
-                    }
-                    stream
-                        .memcpy_htod(&bc, &mut ix.bcos)
-                        .map_err(|e| format!("CUDA upload: {e}"))?;
-                    stream
-                        .memcpy_htod(&bs, &mut ix.bsin)
-                        .map_err(|e| format!("CUDA upload: {e}"))?;
-                }
+                let start = len - self.ratio;
+                let boff = start * table;
+                let bcos = self.cos.slice(boff..boff + table);
+                let bsin = self.sin.slice(boff..boff + table);
                 let cfg = LaunchConfig {
                     grid_dim: (1, 1, 1),
                     block_dim: (1, 1, 1),
@@ -989,8 +1003,8 @@ impl CudaAttn {
                 let mut l = stream.launch_builder(&ix.pool);
                 l.arg(&mut ix.pending)
                     .arg(&ix.k_norm)
-                    .arg(&ix.bcos)
-                    .arg(&ix.bsin)
+                    .arg(&bcos)
+                    .arg(&bsin)
                     .arg(&mut ix.pooled)
                     .arg(&block)
                     .arg(&ihd)
@@ -1023,8 +1037,8 @@ impl CudaAttn {
                 l.arg(&ix.q_raw)
                     .arg(&ihd)
                     .arg(&ix.q_norm)
-                    .arg(&self.cos)
-                    .arg(&self.sin)
+                    .arg(&cos)
+                    .arg(&sin)
                     .arg(&mut ix.q)
                     .arg(&ihd)
                     .arg(&ihd)
@@ -2410,6 +2424,45 @@ mod tests {
                 per.iter().all(|v| v.is_finite()),
                 "ctx {ctx}: phase timings must be finite"
             );
+        }
+    }
+
+    /// The resident table must be bit-identical to the per-position table the
+    /// per-step code used to build: same expression, same evaluation order, so
+    /// every row has to match on the raw `f32` bits, not merely within a
+    /// tolerance. This is the entire correctness argument for making the table
+    /// resident, and it needs no device.
+    #[test]
+    fn resident_rope_rows_are_bit_identical_to_per_step_tables() {
+        for (theta, table, ctx) in [
+            (10_000.0f32, 32usize, 64usize),
+            (1_000_000.0, 64, 129),
+            (10_000.0, 1, 8),
+            // A 7-entry table exercises the odd-width path the real model's
+            // rope_dim/2 = 64 does not.
+            (5_000.0, 7, 33),
+        ] {
+            let (cos, sin) = rope_all(theta, table, ctx);
+            assert_eq!(cos.len(), ctx * table);
+            assert_eq!(sin.len(), ctx * table);
+            for pos in 0..ctx {
+                for i in 0..table {
+                    // Verbatim the per-step loop, one position at a time.
+                    let freq = theta.powf(-(i as f32) / table as f32);
+                    let angle = pos as f32 * freq;
+                    let (c, s) = (cos[pos * table + i], sin[pos * table + i]);
+                    assert_eq!(
+                        c.to_bits(),
+                        angle.cos().to_bits(),
+                        "cos pos {pos} entry {i} (theta {theta}, table {table})"
+                    );
+                    assert_eq!(
+                        s.to_bits(),
+                        angle.sin().to_bits(),
+                        "sin pos {pos} entry {i} (theta {theta}, table {table})"
+                    );
+                }
+            }
         }
     }
 }

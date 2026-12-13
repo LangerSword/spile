@@ -395,6 +395,7 @@ impl ModelState {
         // up (its KV buffers are sized for the rounded value, positions
         // only ever reach the true capacity).
         let ctx = self.capacity.next_power_of_two().max(2);
+        let budget0 = budget;
         let mut plans = vec![];
         for (i, layer) in model.layers.iter().take(self.layers.len()).enumerate() {
             if !matches!(self.layers[i], LayerState::Attention(_)) {
@@ -424,6 +425,19 @@ impl ModelState {
         if n == 0 {
             return Err("no attention block fits on CUDA".into());
         }
+        // Placement evidence: how much of the budget these blocks took, that
+        // the resident rotary tables are part of it, and which queue the steps
+        // will run on. `SPILE_DEVICE_TOKEN_MB` is read once, process-wide.
+        eprintln!(
+            "CUDA attention placement: {n} layers resident, {:.1} MB of {:.1} MB (rotary tables resident), {}",
+            (budget0 - budget) as f64 / (1 << 20) as f64,
+            budget0 as f64 / (1 << 20) as f64,
+            if crate::cuda::token_stream_shared() {
+                "shared per-token stream"
+            } else {
+                "per-layer stream"
+            }
+        );
         for (i, plan) in plans {
             self.layers[i] = LayerState::CudaAttn(Box::new(plan));
         }

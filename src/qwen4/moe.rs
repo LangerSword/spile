@@ -1558,4 +1558,157 @@ mod tests {
         }
         assert!(cache.stats().evictions > 0);
     }
+
+    /// Host glue cost of one MoE block's non-dot work, at production shapes.
+    ///
+    /// The `moe.mix` profile slot wraps `hc_mix` (block.rs), not this file, so
+    /// before optimizing "router + silu + accumulate + joins" we need to know
+    /// what that work actually costs. This times the pieces `forward_cached_ex`
+    /// and `add_shared` spend outside the dots: the router's allocate, softmax
+    /// and top-k select, the per-layer buffer allocations, the shared-expert
+    /// scaling dot (a serial f32 chain the vectorizer cannot reassociate), the
+    /// routed accumulate and shared add over `hidden`, and silu times up.
+    /// Run: `cargo test --release --lib bench_route_glue_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_route_glue_cost() {
+        use std::time::Instant;
+        let hidden = 2048usize;
+        let ffn_shared = 2048usize;
+        let k = 8usize;
+        const ITERS: usize = 2000;
+        for n_experts in [128usize, 256] {
+            let logits: Vec<f32> = (0..n_experts)
+                .map(|i| ((i as u32 * 37 % 1000) as f32) * 0.01 - 4.0)
+                .collect();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let mut sink = 0.0f32;
+                for _ in 0..ITERS {
+                    // exactly route()'s body, minus gate_inp.matvec
+                    let mut probs = logits.clone();
+                    softmax(&mut probs);
+                    let mut order: Vec<usize> = (0..n_experts).collect();
+                    order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+                    let picked = &order[..k.min(n_experts)];
+                    let total: f32 = picked.iter().map(|&e| probs[e]).sum();
+                    let v: Vec<(usize, f32)> =
+                        picked.iter().map(|&e| (e, probs[e] / total)).collect();
+                    sink += v[0].1;
+                }
+                let dt = t.elapsed().as_secs_f64() / ITERS as f64;
+                if dt < best {
+                    best = dt;
+                }
+                std::hint::black_box(sink);
+            }
+            println!(
+                "route ({} experts, k={k}): {:.3} us/layer  ({:.3} ms over 40 layers)",
+                n_experts,
+                best * 1e6,
+                best * 1e3 * 40.0
+            );
+        }
+
+        // add_shared's three buffers, allocated and zeroed per layer.
+        let mut best_alloc = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                let g = vec![0.0f32; ffn_shared];
+                let u = vec![0.0f32; ffn_shared];
+                let d = vec![0.0f32; hidden];
+                std::hint::black_box((g, u, d));
+            }
+            let dt = t.elapsed().as_secs_f64() / ITERS as f64;
+            best_alloc = best_alloc.min(dt);
+        }
+        println!(
+            "add_shared allocs (2x{ffn_shared} + {hidden} f32): {:.3} us/layer  ({:.3} ms over 40 layers)",
+            best_alloc * 1e6,
+            best_alloc * 1e3 * 40.0
+        );
+
+        // The shared-expert gate projection to one value: a scalar serial chain.
+        let shexp: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.01).sin()).collect();
+        let x: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.02).cos()).collect();
+        let mut best_dot = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let mut sink = 0.0;
+            for _ in 0..ITERS {
+                let v: f32 = shexp.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                sink += v;
+            }
+            let dt = t.elapsed().as_secs_f64() / ITERS as f64;
+            best_dot = best_dot.min(dt);
+            std::hint::black_box(sink);
+        }
+        println!(
+            "gate_inp_shexp dot ({hidden}): {:.3} us/layer  ({:.3} ms over 40 layers)",
+            best_dot * 1e6,
+            best_dot * 1e3 * 40.0
+        );
+
+        // The accumulate loops: weighted routed sum then the shared add.
+        let mut acc = vec![0.0f32; hidden];
+        let out_init = vec![0.0f32; hidden];
+        let prod: Vec<f32> = (0..k * hidden).map(|i| (i as f32 * 0.001).sin()).collect();
+        let down: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.003).cos()).collect();
+        let mut best_join = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                let mut out = out_init.clone();
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                for slot in 0..k {
+                    let base = slot * hidden;
+                    for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
+                        *a += p;
+                    }
+                }
+                for (o, a) in out.iter_mut().zip(acc.iter()) {
+                    *o += a;
+                }
+                for (o, d) in out.iter_mut().zip(down.iter()) {
+                    *o += 0.5 * d;
+                }
+                std::hint::black_box(&out);
+            }
+            let dt = t.elapsed().as_secs_f64() / ITERS as f64;
+            best_join = best_join.min(dt);
+        }
+        println!(
+            "accumulate+join (k={k}, hidden={hidden}): {:.3} us/layer  ({:.3} ms over 40 layers)",
+            best_join * 1e6,
+            best_join * 1e3 * 40.0
+        );
+
+        // silu over the shared expert's activation width.
+        let gates: Vec<f32> = (0..ffn_shared)
+            .map(|i| (i as f32 * 0.01).sin() * 4.0)
+            .collect();
+        let ups: Vec<f32> = (0..ffn_shared).map(|i| (i as f32 * 0.013).cos()).collect();
+        let mut best_silu = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..ITERS {
+                let mut g = gates.clone();
+                for (g, u) in g.iter_mut().zip(ups.iter()) {
+                    *g = silu(*g) * u;
+                }
+                sink += g[0];
+            }
+            let dt = t.elapsed().as_secs_f64() / ITERS as f64;
+            best_silu = best_silu.min(dt);
+            std::hint::black_box(sink);
+        }
+        println!(
+            "silu*up ({ffn_shared}): {:.3} us/layer  ({:.3} ms over 40 layers)",
+            best_silu * 1e6,
+            best_silu * 1e3 * 40.0
+        );
+    }
 }

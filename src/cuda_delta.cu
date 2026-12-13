@@ -238,7 +238,14 @@ extern "C" __global__ void spile_delta_matvec_q6(const unsigned char* __restrict
 // blocks are only 2-byte aligned inside a row, so every quant byte and every
 // f16 scale is still read byte-wise (`__ldg ushort*` faulted on device in
 // wave 11) -- here from shared, at the same offsets as the byte kernel.
-template <int ROWS>
+// `PAD` widens the shared row stride without touching any load offset inside a
+// row: both real strides (2176, 4352) are multiples of 512 B, so every row of a
+// block starts on the same 128-byte phase and all warps decoding a block hit the
+// same banks with the same byte offsets. A 16-byte pad moves each row four banks
+// over, which is why the pad variant can win while the bytes it reads -- and so
+// the sum -- stay bit-identical. PAD must be a multiple of 16 to keep the uint4
+// addressing aligned.
+template <int ROWS, int PAD>
 __device__ __forceinline__ void matvec_body_q8_rows(const unsigned char* __restrict__ w,
                                                     const float* __restrict__ x,
                                                     float* __restrict__ y, int cols,
@@ -249,18 +256,21 @@ __device__ __forceinline__ void matvec_body_q8_rows(const unsigned char* __restr
     const int wid = tid >> 5;
     const int warps = blockDim.x >> 5;
     const int per_row = (int)(row_bytes >> 4);      // uint4 groups per row
+    const int stride = (int)row_bytes + PAD;        // shared row stride
     const uint4* __restrict__ src = (const uint4*)w;
     uint4* __restrict__ dst = (uint4*)sbuf;
     for (int r0 = blockIdx.x * ROWS; r0 < rows; r0 += gridDim.x * ROWS) {
         const int n = min(ROWS, rows - r0);
         __syncthreads();                            // prior iteration's reads done
-        const int total = n * per_row;
-        const uint4* s = src + (long long)r0 * per_row;
-        #pragma unroll 4
-        for (int i = tid; i < total; i += blockDim.x) dst[i] = s[i];
+        for (int rr = 0; rr < n; ++rr) {
+            const uint4* s = src + (long long)(r0 + rr) * per_row;
+            uint4* d = dst + (long long)rr * (stride >> 4);
+            #pragma unroll 4
+            for (int i = tid; i < per_row; i += blockDim.x) d[i] = s[i];
+        }
         __syncthreads();
         for (int rr = wid; rr < n; rr += warps) {
-            const unsigned char* rowp = sbuf + (int)((long long)rr * row_bytes);
+            const unsigned char* rowp = sbuf + (int)((long long)rr * stride);
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             int j = lane;
             for (int blk = 0; j + 96 < cols; j += 128, blk += 4) {
@@ -282,15 +292,20 @@ __device__ __forceinline__ void matvec_body_q8_rows(const unsigned char* __restr
     }
 }
 
-#define SPILE_DELTA_Q8_ROWS_VARIANT(r)                                          \
-    extern "C" __global__ void spile_delta_matvec_q8s##r(                       \
-        const unsigned char* __restrict__ w, const float* __restrict__ x,       \
+#define SPILE_DELTA_Q8_ROWS_SYM(name, r, p)                                      \
+    extern "C" __global__ void name(                                             \
+        const unsigned char* __restrict__ w, const float* __restrict__ x,        \
         float* __restrict__ y, int cols, long long row_bytes, int kind, int rows) { \
-        matvec_body_q8_rows<r>(w, x, y, cols, row_bytes, rows);                 \
+        matvec_body_q8_rows<r, p>(w, x, y, cols, row_bytes, rows);               \
     }
-SPILE_DELTA_Q8_ROWS_VARIANT(4)
-SPILE_DELTA_Q8_ROWS_VARIANT(8)
-SPILE_DELTA_Q8_ROWS_VARIANT(16)
+SPILE_DELTA_Q8_ROWS_SYM(spile_delta_matvec_q8s4, 4, 0)
+SPILE_DELTA_Q8_ROWS_SYM(spile_delta_matvec_q8s8, 8, 0)
+SPILE_DELTA_Q8_ROWS_SYM(spile_delta_matvec_q8s16, 16, 0)
+// The bank-padded depths: 8 rows is the staged depth that wins on the real qkv
+// shape, 4 the fallback when 8 rows do not fit the shared window. Opt-in until
+// a solo A/B says otherwise.
+SPILE_DELTA_Q8_ROWS_SYM(spile_delta_matvec_q8s8p16, 8, 16)
+SPILE_DELTA_Q8_ROWS_SYM(spile_delta_matvec_q8s4p16, 4, 16)
 
 extern "C" __global__ void spile_delta_matvec_q8(const unsigned char* __restrict__ w,
                                                  const float* __restrict__ x,

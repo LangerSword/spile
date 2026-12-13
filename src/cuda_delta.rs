@@ -75,6 +75,9 @@ pub struct CudaDelta {
     /// per launch only for a shape whose rows are 16-byte aligned and fit in
     /// the 48 KiB shared window.
     matvec_q8s: [Option<CudaFunction>; 3],
+    /// `spile_delta_matvec_q8s{4,8}p16`: the same staged kernel with a 16-byte
+    /// shared row stride pad. Bit-identical; only the bank phase per row moves.
+    matvec_q8s_pad: [Option<CudaFunction>; 2],
     /// `SPILE_DELTA_STAGE`: 0 forces the byte kernel, 4/8/16 force that many
     /// staged rows, unset picks the largest size that fits.
     stage_mode: i32,
@@ -361,16 +364,23 @@ impl CudaDelta {
         for (slot, rows) in matvec_q8s.iter_mut().zip([4u32, 8, 16]) {
             *slot = optional(&format!("spile_delta_matvec_q8s{rows}"));
         }
-        // Off by default: UNVERIFIED win. The staged path is bit-exact, but the
-        // projection's measured time on this shared 4 GiB 3050 swings 294-651 us
-        // for the *identical* byte kernel across runs (see evidence.md), so a
-        // staged-vs-byte gap inside that band is not attributable to the kernel.
-        // Within one run, two warm passes agreed on stage8 = 351.8/352.8 us vs
-        // byte 515.0/522.5 us (1.46x); the next run measured byte 293.9 us vs
-        // stage8 355.8 us. Other lanes were running CUDA tests on the same GPU,
-        // which is the likely cause. `SPILE_DELTA_STAGE=8` opts in, `=auto`
-        // applies the shape heuristic, 4/16 pin a depth, 0/unset pins the byte
-        // kernel. Re-measure on an exclusive GPU before registering it.
+        let mut matvec_q8s_pad: [Option<CudaFunction>; 2] = Default::default();
+        for (slot, rows) in matvec_q8s_pad.iter_mut().zip([4u32, 8]) {
+            *slot = optional(&format!("spile_delta_matvec_q8s{rows}p16"));
+        }
+        // Off by default, and now measured: the solo A/B on an exclusive
+        // RTX 5060 (no compute co-tenant; the 3050 host has neither the repo nor
+        // nvcc, so the wave-16/17 numbers above stay UNVERIFIED) ran byte /
+        // stage8 / stage16 / stage8p16 at the real Q8_0 shapes, 3 rounds,
+        // launch order reversed each round, 30 launches per arm after a 20-launch
+        // ramp. qkv 12288x2048: byte 231.1/163.4/264.1, stage8 233.0/274.7/233.1,
+        // stage16 449.3/437.3/471.1, stage8p16 286.3/251.1/243.1 us; ssm_out
+        // 2048x4096: byte 102.4/70.5/98.5, stage8 197.4/191.1/191.5 us. So
+        // staging is NOT a win here -- byte beats stage8 in 2 of 3 proj rounds
+        // and roughly ties the third, stage16 costs 1.9x, and `out` loses 2x to
+        // staging in every round. `SPILE_DELTA_STAGE=8` remains opt-in for a
+        // machine where it wins; `=auto` applies the shape heuristic, 4/16 pin a
+        // depth, 0/unset pins the byte kernel.
         let stage_mode = match std::env::var("SPILE_DELTA_STAGE") {
             Ok(s) if s.trim() == "auto" => -1,
             Ok(s) => s
@@ -465,6 +475,7 @@ impl CudaDelta {
             matvec,
             matvec_k,
             matvec_q8s,
+            matvec_q8s_pad,
             stage_mode,
             beta,
             beta_k,
@@ -739,10 +750,15 @@ impl CudaDelta {
     /// - `rows * ROWS` must fit the 48 KiB default dynamic shared window;
     /// - the projection must be tall (`rows >= 4 * cols`). Staging pays for the
     ///   shared copy out of a wider load footprint and a re-read of the
-    ///   activation per row, which at the real shapes only the tall qkv
+    ///   re-read of the activation per row, which at the real shapes only the tall qkv
     ///   projection (12288x2048) recovers; the square-ish ssm_out (2048x4096)
     ///   measured 1.2-1.4x SLOWER staged (289.7/337.6 us vs 236.1 us byte on
     ///   the 3050), so it keeps the byte kernel.
+    ///
+    /// The solo 5060 A/B (`bench_stage_ab_solo`, 3 reversed rounds) does not
+    /// reproduce even the tall-shape gain: byte 231.1/163.4/264.1 us vs stage8
+    /// 233.0/274.7/233.1 us, i.e. no arm wins consistently. Nothing here should
+    /// be read as "staging pays at 12288x2048" until a machine shows it.
     fn staged_rows(&self, row_bytes: i64, rows: usize, cols: usize) -> Option<usize> {
         const LIMIT: usize = 48 * 1024;
         let rb = usize::try_from(row_bytes).ok()?;
@@ -767,17 +783,51 @@ impl CudaDelta {
 
     /// The row-staged Q8_0 launch: one block stages `staged` rows into shared
     /// with uint4 loads, then each warp decodes its row out of shared with the
-    /// same accumulation order as the byte kernel.
+    /// same accumulation order as the byte kernel. `pad` widens the shared row
+    /// stride; no production path passes a non-zero pad (see
+    /// `launch_matvec_staged_pad`).
     fn launch_matvec_staged(&mut self, out: bool, staged: usize) -> Result<(), String> {
-        let idx = match staged {
-            4 => 0,
-            8 => 1,
-            16 => 2,
-            _ => return Err(format!("no staged kernel for {staged} rows")),
+        self.launch_matvec_staged_pad(out, staged, 0)
+    }
+
+    /// Same, with `pad` extra bytes of shared row stride. Both real strides are
+    /// multiples of 512 B, so at pad 0 every row of a block starts on the same
+    /// 128-byte phase and the block's warps contend on the same banks; a 16-byte
+    /// pad staggers them by four banks. The bytes read are unchanged, so the
+    /// result stays bit-identical to the byte kernel.
+    ///
+    /// Measured negative on the solo 5060 at the real qkv shape: stage8p16 ran
+    /// 251 us (median of 3 reversed rounds) against stage8's 233 us and byte's
+    /// 231 us, and was neutral on `out` (189-194 vs 191-192 us). A 16-byte pad
+    /// does not move the projection, so the shared bank phase is not what bounds
+    /// it. The arm is kept only as the probe a deeper pad sweep would start
+    /// from; nothing selects it.
+    fn launch_matvec_staged_pad(
+        &mut self,
+        out: bool,
+        staged: usize,
+        pad: usize,
+    ) -> Result<(), String> {
+        let f = if pad == 0 {
+            let idx = match staged {
+                4 => 0,
+                8 => 1,
+                16 => 2,
+                _ => return Err(format!("no staged kernel for {staged} rows")),
+            };
+            self.matvec_q8s[idx]
+                .clone()
+                .ok_or_else(|| format!("CUDA symbol spile_delta_matvec_q8s{staged}"))?
+        } else {
+            let idx = match staged {
+                4 => 0,
+                8 => 1,
+                _ => return Err(format!("no padded staged kernel for {staged} rows")),
+            };
+            self.matvec_q8s_pad[idx]
+                .clone()
+                .ok_or_else(|| format!("CUDA symbol spile_delta_matvec_q8s{staged}p{pad}"))?
         };
-        let f = self.matvec_q8s[idx]
-            .clone()
-            .ok_or_else(|| format!("CUDA symbol spile_delta_matvec_q8s{staged}"))?;
         let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
         let cfg = LaunchConfig {
             grid_dim: (
@@ -786,7 +836,7 @@ impl CudaDelta {
                 1,
             ),
             block_dim: (BLOCK, 1, 1),
-            shared_mem_bytes: (staged * row_bytes as usize) as u32,
+            shared_mem_bytes: (staged * (row_bytes as usize + pad)) as u32,
         };
         let (cols, rows) = (cols as i32, rows_total as i32);
         let stream = self.stream.clone();
@@ -1784,6 +1834,122 @@ mod tests {
                     rsp = staged
                 );
                 assert_eq!(bad, 0, "staged{staged} is not bit-identical ({out})");
+            }
+        }
+    }
+
+    /// Solo-GPU A/B of the Q8_0 projection: the byte kernel against each staged
+    /// depth and the bank-padded stage8, three interleaved rounds with the order
+    /// reversed every round -- a clock drift or a co-tenant then shows up as an
+    /// order effect instead of a kernel win. One machine-readable line per arm.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn bench_stage_ab_solo() {
+        use std::time::Instant;
+        fn go(g: &mut CudaDelta, out: bool, staged: usize, pad: usize) -> Result<(), String> {
+            match (staged, pad) {
+                (0, _) => g.launch_matvec_block(out, false, BLOCK),
+                (_, 0) => g.launch_matvec_staged(out, staged),
+                _ => g.launch_matvec_staged_pad(out, staged, pad),
+            }
+        }
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        gpu.stage_mode = 0; // the byte arm must really be the byte kernel
+        let it = 30usize;
+        for out in [false, true] {
+            let (rows_total, cols, row_bytes, _) = gpu.matvec_shape(out);
+            let name = if out { "out" } else { "proj" };
+            let mib = (rows_total * row_bytes as usize) as f64 / 1048576.0;
+            let all = [
+                ("byte", 0usize, 0usize),
+                ("stage8", 8, 0),
+                ("stage16", 16, 0),
+                ("stage8p16", 8, 16),
+            ];
+            let arms: Vec<(&str, usize, usize)> = all
+                .into_iter()
+                .filter(|(_, r, p)| *r == 0 || r * (row_bytes as usize + p) <= 48 * 1024)
+                .collect();
+            println!(
+                "ABHEAD {name} {rows_total}x{cols} row_bytes={row_bytes} {mib:.1} MiB arms={}",
+                arms.len()
+            );
+            // Ramp the clock on every arm before timing anything.
+            for (_, staged, pad) in &arms {
+                for _ in 0..20 {
+                    go(&mut gpu, out, *staged, *pad).unwrap();
+                }
+            }
+            gpu.stream.synchronize().unwrap();
+            for round in 0..3 {
+                let order: Vec<(&str, usize, usize)> = if round % 2 == 0 {
+                    arms.clone()
+                } else {
+                    let mut v = arms.clone();
+                    v.reverse();
+                    v
+                };
+                for (label, staged, pad) in order {
+                    // Errors are checked every launch: a launch that fails still
+                    // measures as a fast arm otherwise.
+                    gpu.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..it {
+                        go(&mut gpu, out, staged, pad).unwrap();
+                    }
+                    gpu.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    println!(
+                        "AB {name} r{round} {label:<10} {us:8.1} us {:6.1} GB/s",
+                        mib * 1048576.0 / (us * 1e3)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bank-padded staged variants must match the byte kernel bit for bit
+    /// too: the pad only moves each shared row's bank phase, not one quant byte
+    /// or f16 scale that is read.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn proj_staged_pad_bits_match_byte() {
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        assert!(
+            gpu.matvec_q8s_pad.iter().any(|f| f.is_some()),
+            "padded staged symbols missing from the module"
+        );
+        for out in [false, true] {
+            let (rows_total, _, row_bytes, _) = gpu.matvec_shape(out);
+            gpu.stage_mode = 0;
+            gpu.launch_matvec_block(out, false, BLOCK).unwrap();
+            let mut base = vec![0f32; rows_total];
+            gpu.stream
+                .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut base)
+                .unwrap();
+            for (staged, pad) in [(4usize, 16usize), (8, 16)] {
+                if staged * (row_bytes as usize + pad) > 48 * 1024 {
+                    continue;
+                }
+                gpu.launch_matvec_staged_pad(out, staged, pad).unwrap();
+                let mut got = vec![0f32; rows_total];
+                gpu.stream
+                    .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut got)
+                    .unwrap();
+                let bad = got
+                    .iter()
+                    .zip(&base)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                println!(
+                    "{} staged{staged}p{pad} bits differing {bad}/{rows_total}",
+                    if out { "out" } else { "proj" }
+                );
+                assert_eq!(bad, 0, "staged{staged}p{pad} is not bit-identical ({out})");
             }
         }
     }

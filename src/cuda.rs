@@ -118,9 +118,10 @@ impl CudaDevice {
     }
 
     /// A resident projection on this device: weights uploaded once, its own
-    /// created (non-blocking, graph-capturable) stream.
+    /// created (non-blocking, graph-capturable) stream - or the process-wide
+    /// per-token stream when `SPILE_DEVICE_TOKEN_MB` is set.
     pub fn head(&self, w: &Qt, budget: usize) -> Result<CudaHead, String> {
-        let stream = crate::cuda_common::make_stream(&self.ctx)?;
+        let stream = token_stream(&self.ctx)?;
         CudaHead::build(stream, self.module.clone(), w, budget)
     }
 }
@@ -332,6 +333,57 @@ impl CudaHead {
             .map_err(|e| format!("CUDA readback: {e}"))?;
         Ok(())
     }
+}
+
+/// `SPILE_DEVICE_TOKEN_MB` opts every per-token device component onto one
+/// process-wide stream instead of one stream per component.
+///
+/// A token touches the attention block, the output head and (outside this
+/// file) the DeltaNet block, strictly in sequence; with a stream per component
+/// every hand-off is a queue switch, and the per-stream idle gap lands in the
+/// submit time of whichever block follows it. Opting in puts them on the one
+/// queue the device already runs in order.
+///
+/// Unset (the default) keeps the per-component stream, so placement, graph
+/// capture and the un-instrumented behaviour are exactly what they were. Read
+/// like `SPILE_Q8_FAST`: once per process in a shipped build, per call under
+/// `cfg(test)` so a test can flip it between cases.
+///
+/// TODO(parent): migrate this into `Config` (config.rs) with the
+/// other placement knobs; it is read from the environment here because that
+/// file is not this lane's.
+pub fn token_stream_shared() -> bool {
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SPILE_DEVICE_TOKEN_MB").is_some())
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("SPILE_DEVICE_TOKEN_MB").is_some()
+    }
+}
+
+/// A stream for one per-token component: the process-wide shared one when
+/// [`token_stream_shared`] is on, otherwise a fresh created stream.
+///
+/// Sharing the queue only changes *ordering* of work that was already issued
+/// in this order by the caller; every component stays the single owner of its
+/// own buffers, which is this file's and the attention block's existing
+/// invariant.
+pub fn token_stream(ctx: &Arc<CudaContext>) -> Result<Arc<CudaStream>, String> {
+    if !token_stream_shared() {
+        return crate::cuda_common::make_stream(ctx);
+    }
+    static SHARED_STREAM: std::sync::OnceLock<Result<Arc<CudaStream>, String>> =
+        std::sync::OnceLock::new();
+    SHARED_STREAM
+        .get_or_init(|| {
+            let s = crate::cuda_common::make_stream(ctx)?;
+            eprintln!("CUDA: SPILE_DEVICE_TOKEN_MB set, one shared per-token stream");
+            Ok(s)
+        })
+        .clone()
 }
 
 /// Which matvec specializations to bind, resolved once per construction site.
