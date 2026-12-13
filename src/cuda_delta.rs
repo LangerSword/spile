@@ -23,8 +23,6 @@ const SOURCE: &str = include_str!("cuda_delta.cu");
 /// Threads per block for the projection: eight warps, one row each, so the row
 /// loop needs no block barrier at all.
 const BLOCK: u32 = 256;
-/// One row per warp.
-const WARPS: usize = (BLOCK / 32) as usize;
 /// Threads for the beta/alpha head kernel: a hidden-wide dot per block.
 const BETA_BLOCK: u32 = 256;
 /// The projection grid is capped; the kernel strides over rows.
@@ -243,6 +241,15 @@ impl CudaDelta {
         let mut beta_k: [Option<CudaFunction>; 6] = Default::default();
         for (k, slot) in matvec_k.iter_mut().enumerate() {
             *slot = optional(&format!("spile_delta_matvec_k{k}"));
+        }
+        // The per-chunk decode specializations (Q8_0, Q6_K) are drop-in
+        // alternatives for the same launch signature, so they take the KIND
+        // slots; an image without them keeps the plain KIND variant.
+        if let Some(f) = optional("spile_delta_matvec_q8") {
+            matvec_k[3] = Some(f);
+        }
+        if let Some(f) = optional("spile_delta_matvec_q6") {
+            matvec_k[4] = Some(f);
         }
         for (k, slot) in beta_k.iter_mut().enumerate() {
             *slot = optional(&format!("spile_delta_beta_k{k}"));
@@ -471,6 +478,13 @@ impl CudaDelta {
     /// `qkv_gate @ x` into `proj`, or `ssm_out @ value` into `y` when `out`.
     /// `generic` forces the runtime-kind kernel.
     fn launch_matvec(&mut self, out: bool, generic: bool) -> Result<(), String> {
+        self.launch_matvec_block(out, generic, BLOCK)
+    }
+
+    /// Same launch with an explicit block size, so the bench can sweep the
+    /// warps-per-block mapping (each warp still owns one row).
+    fn launch_matvec_block(&mut self, out: bool, generic: bool, block: u32) -> Result<(), String> {
+        let warps = (block / 32) as usize;
         let (rows_total, cols, row_bytes, kind) = if out {
             (
                 self.out_rows,
@@ -494,11 +508,11 @@ impl CudaDelta {
         };
         let cfg = LaunchConfig {
             grid_dim: (
-                rows_total.div_ceil(WARPS).min(MAX_GRID as usize) as u32,
+                rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,
                 1,
                 1,
             ),
-            block_dim: (BLOCK, 1, 1),
+            block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
         let (cols, rows) = (cols as i32, rows_total as i32);
@@ -1157,6 +1171,11 @@ mod tests {
             stage!("proj:gen", m, {
                 let _ = gpu.stage_proj_generic();
             });
+            for b in [64u32, 128, 256, 512, 1024] {
+                stage!(format!("proj@{b}"), m, {
+                    let _ = gpu.launch_matvec_block(false, false, b);
+                });
+            }
             stage!("conv", m, {
                 let _ = gpu.stage_conv();
             });
@@ -1204,6 +1223,48 @@ mod tests {
                 "   CPU forward {cstep:8.1} us/block, {:.1} ms/token @30 blocks",
                 cstep * 30. / 1e3
             );
+        }
+    }
+
+    /// The per-chunk decode specializations (Q6_K, Q8_0) must reproduce the
+    /// runtime-kind kernel **bit for bit** -- they keep the same four
+    /// accumulators, the same j/j+32/j+64/j+96 slots and the same
+    /// `(d*sc)*(q-32)` product, so every bit of every output row must agree.
+    /// This is the strict check behind "the arithmetic did not move".
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn proj_specialized_bits_match_generic() {
+        let c = real_cfg();
+        for qkv_ty in [GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q5_K] {
+            let w = real_weights(&c, qkv_ty);
+            let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+            let mut a = vec![0f32; gpu.qkv_rows];
+            let mut b = vec![0f32; gpu.qkv_rows];
+            gpu.stage_proj().unwrap();
+            gpu.stream.memcpy_dtoh(&gpu.proj, &mut a).unwrap();
+            gpu.stage_proj_generic().unwrap();
+            gpu.stream.memcpy_dtoh(&gpu.proj, &mut b).unwrap();
+            let bad = a
+                .iter()
+                .zip(&b)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!("{qkv_ty:?}: proj bits differing {bad}/{}", a.len());
+            assert_eq!(bad, 0, "{qkv_ty:?} proj is not bit-identical");
+            // `out` is Q8_0 in every fixture, so it exercises the q8 kernel.
+            let mut oa = vec![0f32; gpu.out_rows];
+            let mut ob = vec![0f32; gpu.out_rows];
+            gpu.launch_matvec(true, false).unwrap();
+            gpu.stream.memcpy_dtoh(&gpu.y, &mut oa).unwrap();
+            gpu.launch_matvec(true, true).unwrap();
+            gpu.stream.memcpy_dtoh(&gpu.y, &mut ob).unwrap();
+            let obad = oa
+                .iter()
+                .zip(&ob)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!("{qkv_ty:?}: out bits differing {obad}/{}", oa.len());
+            assert_eq!(obad, 0, "{qkv_ty:?} out is not bit-identical");
         }
     }
 

@@ -475,6 +475,21 @@ fn load_qwen4(
             eprintln!("attention on CPU: build with --features cuda");
         }
     }
+    if let Ok(value) = std::env::var("SPILE_CUDA_EXPERT_MB") {
+        let bytes = value
+            .parse::<usize>()?
+            .checked_mul(1 << 20)
+            .ok_or("CUDA expert budget overflow")?;
+        if bytes > 0 {
+            #[cfg(feature = "cuda")]
+            match st.enable_cuda_experts(bytes) {
+                Ok(()) => eprintln!("CUDA expert: {} MiB routed-expert slab", bytes >> 20),
+                Err(e) => eprintln!("experts on CPU: {e}"),
+            }
+            #[cfg(not(feature = "cuda"))]
+            eprintln!("experts on CPU: build with --features cuda");
+        }
+    }
     spile::qwen4::block::take_times();
     let started = std::time::Instant::now();
     let mut pos = 0usize;
@@ -613,6 +628,19 @@ fn load_qwen4(
                 "  {name:8} {:8.1} ms {:5.1}%",
                 v * 1e3,
                 100.0 * v / total.max(1e-9)
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(c) = st.cuda_expert_stats() {
+            eprintln!(
+                "  cuda experts: {} hits {} uploads {} evictions {} refusals {} batches ({} staged), {} MiB resident",
+                c.hits,
+                c.uploads,
+                c.evictions,
+                c.refuses,
+                c.batches,
+                c.staged,
+                c.bytes_used / (1024 * 1024)
             );
         }
     }

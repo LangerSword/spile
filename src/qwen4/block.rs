@@ -65,6 +65,10 @@ pub struct ModelState {
     tokens: Vec<u32>,
     /// Hot experts kept in RAM; a miss pages them in from the model mapping.
     expert_cache: ExpertCache,
+    /// Routed experts resident on CUDA, when `SPILE_CUDA_EXPERT_MB` enabled
+    /// them. `None` is the plain CPU path.
+    #[cfg(feature = "cuda")]
+    cuda_experts: Option<moe::CudaExpertMoE>,
     /// The PLE short-convolution history.
     ple_conv: ple::PleConvState,
 }
@@ -370,6 +374,8 @@ impl ModelState {
             layers,
             tokens: Vec::with_capacity(cfg.ple_ngram.max(1)),
             expert_cache,
+            #[cfg(feature = "cuda")]
+            cuda_experts: None,
             ple_conv: ple::PleConvState::new(cfg),
         }
     }
@@ -377,6 +383,22 @@ impl ModelState {
     /// Hit/miss counters of the expert cache so far.
     pub fn expert_cache_stats(&self) -> crate::cache::CacheStats {
         self.expert_cache.stats()
+    }
+
+    /// Keep routed experts resident on CUDA, over `bytes` of device weights
+    /// (`SPILE_CUDA_EXPERT_MB`). Fails only when a CUDA context cannot be
+    /// created; the registry itself falls back per block, so a later device
+    /// error never fails generation.
+    #[cfg(feature = "cuda")]
+    pub fn enable_cuda_experts(&mut self, bytes: usize) -> Result<(), String> {
+        self.cuda_experts = Some(moe::CudaExpertMoE::new(bytes)?);
+        Ok(())
+    }
+
+    /// CUDA expert registry counters, when the device path is enabled.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_expert_stats(&self) -> Option<crate::cuda_expert::RegistryStats> {
+        self.cuda_experts.as_ref().map(moe::CudaExpertMoE::stats)
     }
 
     /// Shrink (or slowly regrow) the expert-cache budget for the caller's
@@ -875,7 +897,23 @@ fn step(
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnMix, i, &x);
         }
-        let y = moe::forward_cached(cfg, &layer.moe, &x, &mut st.expert_cache, i as u16);
+        let y = {
+            #[cfg(feature = "cuda")]
+            {
+                moe::forward_cached_ex(
+                    cfg,
+                    &layer.moe,
+                    &x,
+                    &mut st.expert_cache,
+                    i as u16,
+                    st.cuda_experts.as_mut(),
+                )
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                moe::forward_cached(cfg, &layer.moe, &x, &mut st.expert_cache, i as u16)
+            }
+        };
         if let Some(sink) = sink.as_mut() {
             sink(Stage::FfnOut, i, &y);
         }

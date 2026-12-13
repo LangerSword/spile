@@ -120,6 +120,111 @@ __device__ __forceinline__ void matvec_body(const unsigned char* __restrict__ w,
     }
 }
 
+// Q6_K specialization of the same warp-per-row walk. `spile_w<4>` decodes one
+// element at a time, which means: two 64-bit superblock divisions, four byte
+// loads for q, one for the scale, two for the f16 d (through the subnormal
+// loop) -- per element, even though a whole 128-element chunk of a lane's
+// stride falls inside ONE 256-element superblock. Here the lane decodes its
+// four elements of the chunk (g = 0..3, l = lane) from two ql bytes, one qh
+// byte and four scale bytes, with the superblock's d decoded once:
+//
+//   ql[h*64 + (g%2)*32 + lane]  -> g = 0 (low nibble), g = 2 (high nibble)
+//   ql[h*64 + 32 + lane]        -> g = 1, g = 3
+//   qh[h*32 + lane] >> 2g       -> the 2 high bits of every g
+//   scale[(i/16)%16]            -> 8h + (lane>>4) + 2g, all < 16
+//
+// The accumulation is untouched: same four accumulators, same j/j+32/j+64/j+96
+// slots, same (d*sc)*(q-32) expression, same shuffle tree -- so the result is
+// bit-identical to `matvec_body<4>` (checked by the delta tests), and every
+// load stays a single scalar byte at a proven-good offset (no wider cast).
+__device__ __forceinline__ void matvec_body_q6(const unsigned char* __restrict__ w,
+                                               const float* __restrict__ x,
+                                               float* __restrict__ y, int cols,
+                                               long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int chunk = 0; j + 96 < cols; j += 128, ++chunk) {
+            const int b = (chunk >> 1) * 210;  // superblock of this chunk
+            const int h = chunk & 1;           // first or second 128 half
+            const unsigned char* ql = rowp + b + h * 64;
+            const unsigned char* qh = rowp + b + 128 + h * 32;
+            const unsigned char* sc = rowp + b + 192;
+            const int lo0 = (int)ql[lane];
+            const int lo1 = (int)ql[lane + 32];
+            const int hi = (int)qh[lane];
+            const int si = (h << 3) + (lane >> 4);
+            const float d = spile_half_at(rowp, b + 208);
+            const float ca = d * (float)(int)(signed char)sc[si];
+            const float cb = d * (float)(int)(signed char)sc[si + 2];
+            const float cc = d * (float)(int)(signed char)sc[si + 4];
+            const float cd = d * (float)(int)(signed char)sc[si + 6];
+            s0 += (ca * (float)(((lo0 & 15) | ((hi & 3) << 4)) - 32)) * __ldg(x + j);
+            s1 += (cb * (float)(((lo1 & 15) | (((hi >> 2) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 32);
+            s2 += (cc * (float)(((lo0 >> 4) | (((hi >> 4) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 64);
+            s3 += (cd * (float)(((lo1 >> 4) | (((hi >> 6) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 96);
+        }
+        for (; j < cols; j += 32) s0 += spile_w<4>(rowp, j) * x[j];
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+// Q8_0 specialization: one 32-element block per 34 bytes, so a 128-element
+// chunk is four consecutive blocks and the lane reads four d's and four signed
+// bytes instead of re-deriving (i/32)*34 per element. Same accumulator slots
+// and the same d*q product as `matvec_body<3>`.
+__device__ __forceinline__ void matvec_body_q8(const unsigned char* __restrict__ w,
+                                               const float* __restrict__ x,
+                                               float* __restrict__ y, int cols,
+                                               long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int blk = 0; j + 96 < cols; j += 128, blk += 4) {
+            const unsigned char* p0 = rowp + blk * 34;
+            s0 += (spile_half_at(p0, 0) * (float)(int)(signed char)p0[2 + lane]) *
+                  __ldg(x + j);
+            s1 += (spile_half_at(p0, 34) * (float)(int)(signed char)p0[36 + lane]) *
+                  __ldg(x + j + 32);
+            s2 += (spile_half_at(p0, 68) * (float)(int)(signed char)p0[70 + lane]) *
+                  __ldg(x + j + 64);
+            s3 += (spile_half_at(p0, 102) * (float)(int)(signed char)p0[104 + lane]) *
+                  __ldg(x + j + 96);
+        }
+        for (; j < cols; j += 32) s0 += spile_w<3>(rowp, j) * x[j];
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q6(const unsigned char* __restrict__ w,
+                                                 const float* __restrict__ x,
+                                                 float* __restrict__ y, int cols,
+                                                 long long row_bytes, int kind, int rows) {
+    matvec_body_q6(w, x, y, cols, row_bytes, rows);
+}
+
+extern "C" __global__ void spile_delta_matvec_q8(const unsigned char* __restrict__ w,
+                                                 const float* __restrict__ x,
+                                                 float* __restrict__ y, int cols,
+                                                 long long row_bytes, int kind, int rows) {
+    matvec_body_q8(w, x, y, cols, row_bytes, rows);
+}
+
 // The runtime-kind kernel stays as the fallback and as the bench's "before".
 extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,

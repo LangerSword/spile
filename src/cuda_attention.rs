@@ -386,7 +386,16 @@ impl CudaAttn {
         );
 
         let dev = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        let stream = dev.default_stream();
+        // Created stream, not the legacy default: capture on the null stream
+        // fails CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and this block issues
+        // ~10 kernels per token (the obvious graph-capture target).
+        let stream = dev.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
+        // Capture-safe: one stream owns every slice in this block, so cudarc's
+        // per-slice event tracking only produces waits on events recorded
+        // before `begin_capture` — which the driver rejects as
+        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION on the first captured launch.
+        // SAFETY: single stream, single owner per buffer (see above).
+        unsafe { dev.disable_event_tracking() };
         let (maj, min) = capability(&dev);
         let (ptx, compiled) = ptx_image(maj, min)?;
         let module = dev

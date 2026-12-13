@@ -1,11 +1,15 @@
 //! The routed-expert MoE and its always-on shared expert.
 
 use crate::cache::ExpertCache;
+#[cfg(feature = "cuda")]
+use crate::cuda_expert::{CudaExpertRegistry, RegistryStats};
 use crate::ops::{silu, softmax};
 use crate::quant::{dot_row, GgmlType};
 use crate::qwen4::{Moe, Qwen4Config};
 use crate::tensor::Qt;
 use rayon::prelude::*;
+#[cfg(feature = "cuda")]
+use std::collections::HashMap;
 
 /// `1 / (1 + e^-x)`.
 fn sigmoid(x: f32) -> f32 {
@@ -293,6 +297,171 @@ pub fn forward_cached(
         *o += scale * d;
     }
     out
+}
+
+/// The always-on shared expert, added onto an already accumulated routed sum.
+#[cfg(feature = "cuda")]
+fn add_shared(cfg: &Qwen4Config, w: &Moe, x: &[f32], out: &mut [f32]) {
+    let mut gate = vec![0.0f32; cfg.ffn_shared];
+    let mut up = vec![0.0f32; cfg.ffn_shared];
+    w.gate_sh.matvec(x, &mut gate);
+    w.up_sh.matvec(x, &mut up);
+    for (g, u) in gate.iter_mut().zip(up.iter()) {
+        *g = silu(*g) * u;
+    }
+    let mut down = vec![0.0f32; cfg.hidden];
+    w.down_sh.matvec(&gate, &mut down);
+    let gate_val: f32 = w
+        .gate_inp_shexp
+        .iter()
+        .zip(x.iter())
+        .map(|(a, b)| a * b)
+        .sum();
+    let scale = sigmoid(gate_val);
+    for (o, d) in out.iter_mut().zip(down.iter()) {
+        *o += scale * d;
+    }
+}
+
+/// One expert's three projections as standalone tensors, the shape the CUDA
+/// registry resolves a pick through.
+#[cfg(feature = "cuda")]
+struct ExpertWindow {
+    gate: Qt,
+    up: Qt,
+    down: Qt,
+}
+
+/// Copy one expert's row windows out of the stacked tensors.
+///
+/// Only called when the device admits a pick it does not already hold a window
+/// for; a resident expert reuses the window it was admitted with, so a decode
+/// token never memcpys a resident expert's weights.
+#[cfg(feature = "cuda")]
+fn expert_window(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    e: usize,
+    layout: &ExpertLayout,
+) -> Option<ExpertWindow> {
+    let window = |t: &Qt, rows: usize, start_row: usize, row_bytes: usize| -> Option<Qt> {
+        let off = start_row.checked_mul(row_bytes)?;
+        let len = rows.checked_mul(row_bytes)?;
+        let bytes = t.data().get(off..off.checked_add(len)?)?.to_vec();
+        Qt::from_parts(t.ty(), rows, t.cols(), bytes)
+    };
+    Some(ExpertWindow {
+        gate: window(
+            &w.gate_exps,
+            cfg.ffn_expert,
+            e * cfg.ffn_expert,
+            layout.gate_row_bytes,
+        )?,
+        up: window(
+            &w.up_exps,
+            cfg.ffn_expert,
+            e * cfg.ffn_expert,
+            layout.up_row_bytes,
+        )?,
+        down: window(
+            &w.down_exps,
+            cfg.hidden,
+            e * cfg.hidden,
+            layout.down_row_bytes,
+        )?,
+    })
+}
+
+/// The routed MoE on the CUDA expert registry, behind `SPILE_CUDA_EXPERT_MB`.
+///
+/// Holds the byte-budgeted registry plus one host window per expert the device
+/// has been given, so a hit costs no copy (the registry only reads the window
+/// on admission). Windows are dropped for experts that are no longer resident
+/// whenever the map grows past the residency count.
+#[cfg(feature = "cuda")]
+pub struct CudaExpertMoE {
+    reg: CudaExpertRegistry,
+    windows: HashMap<(u16, usize), ExpertWindow>,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaExpertMoE {
+    /// A device registry over `bytes` of expert weights. An empty or invalid
+    /// budget leaves the caller on the CPU path.
+    pub fn new(bytes: usize) -> Result<Self, String> {
+        Ok(Self {
+            reg: CudaExpertRegistry::new(bytes)?,
+            windows: HashMap::new(),
+        })
+    }
+
+    pub fn stats(&self) -> RegistryStats {
+        self.reg.stats()
+    }
+
+    /// `sum_e weight_e * expert_e(x)` on the device, or `None` if any pick
+    /// cannot be served (shape, budget, or a device error), which leaves the
+    /// whole block to the caller's CPU path.
+    fn run(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &Moe,
+        block: u16,
+        picks: &[(usize, f32)],
+        x: &[f32],
+    ) -> Option<Vec<f32>> {
+        let layout = ExpertLayout::of(w);
+        let mut fresh = false;
+        for &(e, _) in picks {
+            if self.windows.contains_key(&(block, e)) {
+                continue;
+            }
+            if self.reg.is_refused(block, e) {
+                return None;
+            }
+            let win = expert_window(cfg, w, e, &layout)?;
+            self.windows.insert((block, e), win);
+            fresh = true;
+        }
+        if fresh && self.windows.len() > self.reg.len() + 16 {
+            let reg = &self.reg;
+            self.windows.retain(|(b, e), _| reg.is_resident(*b, *e));
+        }
+        let windows = &self.windows;
+        self.reg.run_topk(
+            block,
+            picks,
+            &|b, e| windows.get(&(b, e)).map(|w| (&w.gate, &w.up, &w.down)),
+            x,
+        )
+    }
+}
+
+/// [`forward_cached`] with an optional CUDA expert registry.
+///
+/// With `cuda == None` this is exactly [`forward_cached`] (the CPU path is
+/// untouched). With a registry it tries the whole routed batch on the device
+/// first -- even when the RAM expert cache is disabled (`--expert-cache-mb 0`),
+/// which is what the cache-off decode configuration needs -- and falls back to
+/// the unchanged CPU path for the block on any CUDA refusal or error.
+#[cfg(feature = "cuda")]
+pub fn forward_cached_ex(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    x: &[f32],
+    cache: &mut ExpertCache,
+    block: u16,
+    cuda: Option<&mut CudaExpertMoE>,
+) -> Vec<f32> {
+    let Some(cuda) = cuda else {
+        return forward_cached(cfg, w, x, cache, block);
+    };
+    let picked = route(cfg, w, x);
+    if let Some(mut out) = cuda.run(cfg, w, block, &picked, x) {
+        add_shared(cfg, w, x, &mut out);
+        return out;
+    }
+    forward_cached(cfg, w, x, cache, block)
 }
 
 /// Router logits for a chunk: `logits[t * n_experts + e]`.

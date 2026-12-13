@@ -91,7 +91,19 @@ impl CudaHead {
         let row_bytes = (w.data().len() / rows) as i64;
 
         let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        let stream = ctx.default_stream();
+        // A created (non-blocking) stream, not the legacy default: CUDA graph
+        // capture is rejected on the null stream (CUDA_ERROR_STREAM_CAPTURE_
+        // UNSUPPORTED), and the per-token chain is a graph candidate once the
+        // copies move out of the capture.
+        let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
+        // Capture-safe: every slice below lives on this one stream and none is
+        // shared, so cudarc's per-slice event tracking buys nothing and costs
+        // the graph path: each captured launch would carry a wait on an event
+        // recorded before `begin_capture`, which the driver rejects with
+        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION. This is the same call cudarc's
+        // own graph test makes before capturing.
+        // SAFETY: single stream, single owner per buffer (see above).
+        unsafe { ctx.disable_event_tracking() };
 
         let (maj, min) = capability(&ctx);
         let t = std::time::Instant::now();
@@ -450,13 +462,13 @@ fn q8_fast_path_bit_exact() {
     }
 }
 
-/// CUDA-graph assessment for the per-token launch/sync tax: capture N launches
-/// of the resident Q8 kernel into a graph, replay it, and compare wall time and
-/// output against N direct launches. Everything stays device-resident here (no
-/// htod/dtoh), which is exactly the constraint for capturing the delta chain:
-/// a capture that contains `memcpy_htod` from pageable host memory is invalid,
-/// so the chain only becomes graphed once the activation is pinned or the
-/// per-token copies are replaced with graph-node parameter updates.
+/// CUDA-graph capture and replay on the head's *created* stream: capture N
+/// launches of the resident Q8 kernel into a graph, replay it 100x against 800
+/// direct launches, and bit-compare logits plus per-token wall time.
+///
+/// Everything stays device-resident here (no htod/dtoh) because a capture that
+/// contains an async copy from pageable host memory is invalid — that is the
+/// remaining constraint before the delta chain itself can be graphed.
 #[test]
 #[ignore = "requires CUDA hardware and NVRTC"]
 fn graph_capture_replay() {
@@ -465,10 +477,10 @@ fn graph_capture_replay() {
     let (n, cols) = (4096, 2048);
     let w = q8_tensor(n, cols);
     let mut head = CudaHead::new(&w, 512 << 20).unwrap();
-    if head.func_q8.is_none() {
-        eprintln!("no Q8 fast path; skipping graph test");
-        return;
-    }
+    assert!(
+        head.func_q8.is_some(),
+        "Q8 fast path not selected; graph test measures that kernel"
+    );
     let cfg = LaunchConfig {
         grid_dim: (head.grid, 1, 1),
         block_dim: (BLOCK, 1, 1),
@@ -476,59 +488,81 @@ fn graph_capture_replay() {
     };
     let stream = head.stream.clone();
     const REPEAT: usize = 8;
-    // Warm.
-    launch_q8(&mut head, cfg).unwrap();
-    stream.synchronize().unwrap();
-
-    let t = std::time::Instant::now();
+    // The capture must stay device-resident, but the *activation* still has to
+    // be a real vector: with the zero-initialized input every row multiplies to
+    // zero and a graph that did nothing would compare bit-equal.
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
+    stream
+        .memcpy_htod(&x, &mut head.input)
+        .expect("activation upload");
+    // Warm, then take the direct-launch reference and its time.
     for _ in 0..REPEAT {
         launch_q8(&mut head, cfg).unwrap();
     }
-    stream.synchronize().unwrap();
-    let plain = t.elapsed();
-    let mut want = vec![0.; n];
-    stream.memcpy_dtoh(&head.output, &mut want).unwrap();
+    stream.synchronize().expect("warm sync");
 
-    // Capture requires a non-default stream; CudaHead rides the legacy
-    // default stream, so on current backends this errors and the graph
-    // question stays open until the head moves to a created stream.
-    if let Err(e) = stream.begin_capture(Mode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
-        eprintln!("graph capture unavailable on this stream: {e}");
-        return;
-    }
-    for _ in 0..REPEAT {
-        launch_q8(&mut head, cfg).unwrap();
-    }
-    let graph = stream
-        .end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
-        .unwrap()
-        .expect("capture produced no graph");
-    graph.upload().unwrap();
-    stream.synchronize().unwrap();
-
-    let t = std::time::Instant::now();
-    for _ in 0..100 {
-        graph.launch().unwrap();
-    }
-    stream.synchronize().unwrap();
-    let replay = t.elapsed() / 100;
     let t = std::time::Instant::now();
     for _ in 0..100 {
         for _ in 0..REPEAT {
             launch_q8(&mut head, cfg).unwrap();
         }
     }
-    stream.synchronize().unwrap();
+    stream.synchronize().expect("plain sync");
     let launches = t.elapsed() / 100;
+
+    let mut want = vec![0.; n];
+    stream
+        .memcpy_dtoh(&head.output, &mut want)
+        .expect("reference readback");
+    // A faulted kernel leaves zeroed buffers behind: two zero vectors compare
+    // bit-equal and would fake graph identity, so demand a real signal first.
+    assert!(
+        want.iter().all(|v| v.is_finite()),
+        "reference logits contain non-finite values"
+    );
+    assert!(
+        want.iter().any(|v| *v != 0.0),
+        "reference logits are all zero; kernel did not run"
+    );
+
+    // Capture on the created stream. This is the assertion the previous wave
+    // could not make: on the legacy default stream it fails with
+    // CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED.
+    stream
+        .begin_capture(Mode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .expect("begin_capture on the head's created stream");
+    for _ in 0..REPEAT {
+        launch_q8(&mut head, cfg).unwrap();
+    }
+    let graph = stream
+        .end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+        .expect("end_capture")
+        .expect("capture produced no graph");
+    graph.upload().expect("graph upload");
+    stream.synchronize().expect("graph sync");
+
+    // Zero the output first: a replay that silently did nothing must not pass.
+    stream.memset_zeros(&mut head.output).expect("memset");
+    let t = std::time::Instant::now();
+    for _ in 0..100 {
+        graph.launch().unwrap();
+    }
+    stream.synchronize().expect("replay sync");
+    let replay = t.elapsed() / 100;
+
     let mut got = vec![0.; n];
-    graph.launch().unwrap();
-    stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+    stream
+        .memcpy_dtoh(&head.output, &mut got)
+        .expect("replay readback");
     assert_eq!(
         want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "graph replay changed the logits"
     );
     eprintln!(
-        "graph: {REPEAT} launches {launches:?}/token vs one replay {replay:?}/token (first {plain:?})"
+        "graph: {REPEAT} launches {:?}/token ({:.1} us per launch) vs one replay {:?}/token",
+        launches,
+        launches.as_secs_f64() * 1e6 / REPEAT as f64,
+        replay
     );
 }
