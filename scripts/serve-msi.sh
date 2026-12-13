@@ -34,7 +34,7 @@ echo "starting spile serve on $REMOTE_HOST..."
 ssh -F "$SSH_CFG" "$REMOTE_HOST" "
 set -eu
 mkdir -p ~/.cache/spile-bench
-setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-6} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_CUDA_DELTA_MB=$CUD SPILE_CUDA_MB=$HEAD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
+setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-6} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_SERVE_MAX_SECS=${SPILE_SERVE_MAX_SECS:-3600} SPILE_CUDA_DELTA_MB=$CUD SPILE_CUDA_MB=${SPIKE_CUDA_HEAD_MB:-768} ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
 echo \$! > ~/.cache/spile-bench/spile-serve.pid
 for i in \$(seq 1 60); do
   curl -fsS http://127.0.0.1:$PORT/health >/dev/null 2>&1 && break
