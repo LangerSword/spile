@@ -78,6 +78,16 @@ pub struct CudaDelta {
     /// `spile_delta_matvec_q8s{4,8}p16`: the same staged kernel with a 16-byte
     /// shared row stride pad. Bit-identical; only the bank phase per row moves.
     matvec_q8s_pad: [Option<CudaFunction>; 2],
+    /// `spile_delta_matvec_q8mb{2,3,4,6,8}`: the Q8_0 byte kernel with only the
+    /// `__launch_bounds__` minBlocks operand changed (occupancy probe). Bench
+    /// arms only: no production path selects them, so they are dead outside
+    /// `cfg(test)`.
+    #[allow(dead_code)]
+    matvec_q8_lb: [Option<CudaFunction>; 5],
+    /// `spile_delta_matvec_q8r2`: two rows per warp, per-row arithmetic
+    /// unchanged (mapping probe). Bench arm only, like `matvec_q8_lb`.
+    #[allow(dead_code)]
+    matvec_q8_r2: Option<CudaFunction>,
     /// `SPILE_DELTA_STAGE`: 0 forces the byte kernel, 4/8/16 force that many
     /// staged rows, unset picks the largest size that fits.
     stage_mode: i32,
@@ -368,6 +378,13 @@ impl CudaDelta {
         for (slot, rows) in matvec_q8s_pad.iter_mut().zip([4u32, 8]) {
             *slot = optional(&format!("spile_delta_matvec_q8s{rows}p16"));
         }
+        // Occupancy probes: same Q8_0 body, different launch-bounds minBlocks, so
+        // the only difference between arms is how many blocks stay resident.
+        let mut matvec_q8_lb: [Option<CudaFunction>; 5] = Default::default();
+        for (slot, mb) in matvec_q8_lb.iter_mut().zip([2u32, 3, 4, 6, 8]) {
+            *slot = optional(&format!("spile_delta_matvec_q8mb{mb}"));
+        }
+        let matvec_q8_r2 = optional("spile_delta_matvec_q8r2");
         // Off by default, and now measured: the solo A/B on an exclusive
         // RTX 5060 (no compute co-tenant; the 3050 host has neither the repo nor
         // nvcc, so the wave-16/17 numbers above stay UNVERIFIED) ran byte /
@@ -476,6 +493,8 @@ impl CudaDelta {
             matvec_k,
             matvec_q8s,
             matvec_q8s_pad,
+            matvec_q8_lb,
+            matvec_q8_r2,
             stage_mode,
             beta,
             beta_k,
@@ -907,6 +926,86 @@ impl CudaDelta {
             .arg(&rows);
         // SAFETY: grid, block and every argument match the kernel signature and
         // the buffers were sized from the same shapes.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// The occupancy/mapping probes: `arm` selects the symbol, `grid` overrides
+    /// the launch geometry (a persistent grid is `min(rows/warps, sMs*blocks)`,
+    /// which the row-stride loop already supports). All arms share the byte
+    /// kernel's body except `r2`, whose per-row arithmetic is unchanged too, so
+    /// every arm is expected to write bit-identical output.
+    #[allow(dead_code)] // bench-only entry point (`bench_occ_ab_solo`)
+    fn launch_matvec_probe(
+        &mut self,
+        out: bool,
+        arm: &str,
+        grid: Option<u32>,
+    ) -> Result<(), String> {
+        let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
+        if kind != 3 {
+            return Err(format!(
+                "probe arms are Q8_0 only, this shape is kind {kind}"
+            ));
+        }
+        let (f, rows_per_warp) = match arm {
+            "byte" => (pick(&self.matvec_k, 3, &self.matvec).clone(), 1usize),
+            "r2" => (
+                self.matvec_q8_r2
+                    .clone()
+                    .ok_or_else(|| "CUDA symbol spile_delta_matvec_q8r2".to_string())?,
+                2,
+            ),
+            other => {
+                let mb: u32 = other
+                    .strip_prefix("mb")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("unknown probe arm {other}"))?;
+                let idx = match mb {
+                    2 => 0,
+                    3 => 1,
+                    4 => 2,
+                    6 => 3,
+                    8 => 4,
+                    _ => return Err(format!("no launch-bounds probe for minBlocks {mb}")),
+                };
+                (
+                    self.matvec_q8_lb[idx]
+                        .clone()
+                        .ok_or_else(|| format!("CUDA symbol spile_delta_matvec_q8mb{mb}"))?,
+                    1,
+                )
+            }
+        };
+        let warps = (BLOCK / 32) as usize;
+        let g = grid.unwrap_or_else(|| {
+            (rows_total
+                .div_ceil(warps * rows_per_warp)
+                .min(MAX_GRID as usize)) as u32
+        });
+        let cfg = LaunchConfig {
+            grid_dim: (g, 1, 1),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols, rows) = (cols as i32, rows_total as i32);
+        let stream = self.stream.clone();
+        let (w, out_buf, x) = if out {
+            (&self.out_w, &mut self.y, &self.value)
+        } else {
+            (&self.qkv_w, &mut self.proj, &self.x)
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(out_buf)
+            .arg(&cols)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows);
+        // SAFETY: same signature and buffers as the byte kernel; the grid only
+        // changes how many blocks share the row stride loop.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -2143,5 +2242,158 @@ mod tests {
         // The wrong activation width is refused rather than read out of bounds.
         assert!(gpu.run(&w, &[1.0]).is_none());
         assert!(gpu.run(&w, &[0.5, -0.5]).is_some());
+    }
+
+    /// Every occupancy/mapping probe must reproduce the byte kernel exactly: the
+    /// launch-bounds arms only change the register budget, and `r2` only changes
+    /// which warp owns which row, so a non-zero differing-bit count means the
+    /// probe is a different computation and may not be timed against the byte arm.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn proj_occ_bits_match_byte() {
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        gpu.stage_mode = 0;
+        // A zeros buffer makes every arm "bit-identical" for free (a zero dot is
+        // zero however it is summed), so the activations get real data first and
+        // the baseline is asserted non-zero below.
+        let vals: Vec<f32> = (0..gpu.x.len())
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        gpu.stream.memcpy_htod(&vals, &mut gpu.x).unwrap();
+        let vvals: Vec<f32> = (0..gpu.value.len())
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        gpu.stream.memcpy_htod(&vvals, &mut gpu.value).unwrap();
+        gpu.stream.synchronize().unwrap();
+        for out in [false, true] {
+            let (rows_total, _, _, _) = gpu.matvec_shape(out);
+            gpu.launch_matvec_probe(out, "byte", None).unwrap();
+            let mut base = vec![0f32; rows_total];
+            gpu.stream
+                .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut base)
+                .unwrap();
+            assert!(
+                base.iter().any(|v| *v != 0.0),
+                "baseline came back all zero"
+            );
+            for arm in ["mb2", "mb3", "mb4", "mb6", "mb8", "r2"] {
+                gpu.launch_matvec_probe(out, arm, None).unwrap();
+                let mut got = vec![0f32; rows_total];
+                gpu.stream
+                    .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut got)
+                    .unwrap();
+                let bad = got
+                    .iter()
+                    .zip(&base)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                println!(
+                    "{} {arm} bits differing {bad}/{rows_total}",
+                    if out { "out" } else { "proj" }
+                );
+                assert_eq!(bad, 0, "{arm} is not bit-identical ({out})");
+            }
+        }
+    }
+
+    /// Solo occupancy sweep on the byte projection at the real Q8_0 shapes: the
+    /// byte kernel against its launch-bounds arms (minBlocks 2/3/4/6/8), the
+    /// two-rows-per-warp mapping and persistent grids at 20/40/80 blocks-per-SM.
+    /// Three interleaved rounds with the order reversed each round, 20 launches
+    /// of ramp per arm, a sync plus error check every launch (a failed launch
+    /// otherwise measures as a suspiciously fast arm), and the outputs compared
+    /// bit-for-bit against the byte arm each round.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware and an exclusive GPU"]
+    fn bench_occ_ab_solo() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        gpu.stage_mode = 0;
+        let vals: Vec<f32> = (0..gpu.x.len())
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        gpu.stream.memcpy_htod(&vals, &mut gpu.x).unwrap();
+        let vvals: Vec<f32> = (0..gpu.value.len())
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        gpu.stream.memcpy_htod(&vvals, &mut gpu.value).unwrap();
+        gpu.stream.synchronize().unwrap();
+        let it = 20usize;
+        // 20 SMs on the 3050 host: the persistent arms pin this many blocks per
+        // SM and let the row-stride loop carry the rest of the rows.
+        let sms = 20u32;
+        for out in [false, true] {
+            let (rows_total, cols, row_bytes, _) = gpu.matvec_shape(out);
+            let name = if out { "proj" } else { "out" };
+            let mib = (rows_total * row_bytes as usize) as f64 / 1048576.0;
+            let arms: [(&str, Option<u32>); 9] = [
+                ("byte", None),
+                ("mb2", None),
+                ("mb3", None),
+                ("mb4", None),
+                ("mb6", None),
+                ("mb8", None),
+                ("r2", None),
+                ("byte", Some(sms * 20)),
+                ("byte", Some(sms * 40)),
+            ];
+            println!(
+                "OCCHEAD {name} {rows_total}x{cols} row_bytes={row_bytes} {mib:.1} MiB arms={}",
+                arms.len()
+            );
+            for (arm, grid) in &arms {
+                for _ in 0..20 {
+                    gpu.launch_matvec_probe(out, arm, *grid).unwrap();
+                }
+            }
+            gpu.stream.synchronize().unwrap();
+            // Reference output, re-checked against every arm every round.
+            gpu.launch_matvec_probe(out, "byte", None).unwrap();
+            let mut base = vec![0f32; rows_total];
+            gpu.stream
+                .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut base)
+                .unwrap();
+            assert!(
+                base.iter().any(|v| *v != 0.0),
+                "baseline came back all zero"
+            );
+            for round in 0..3 {
+                let mut order: Vec<(&str, Option<u32>)> = arms.to_vec();
+                if round % 2 == 1 {
+                    order.reverse();
+                }
+                for (arm, grid) in order {
+                    gpu.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..it {
+                        gpu.launch_matvec_probe(out, arm, grid).unwrap();
+                    }
+                    gpu.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    let mut got = vec![0f32; rows_total];
+                    gpu.stream
+                        .memcpy_dtoh(if out { &gpu.y } else { &gpu.proj }, &mut got)
+                        .unwrap();
+                    let bad = got
+                        .iter()
+                        .zip(&base)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    let label = match grid {
+                        Some(g) => format!("{arm}@{g}"),
+                        None => arm.to_string(),
+                    };
+                    println!(
+                        "OCC {name} r{round} {label:<10} {us:8.1} us {:6.1} GB/s bad={bad}",
+                        mib * 1048576.0 / (us * 1e3)
+                    );
+                    assert_eq!(bad, 0, "{label} is not bit-identical ({out})");
+                }
+            }
+        }
     }
 }

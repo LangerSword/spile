@@ -314,6 +314,70 @@ extern "C" __global__ void spile_delta_matvec_q8(const unsigned char* __restrict
     matvec_body_q8(w, x, y, cols, row_bytes, rows);
 }
 
+// Occupancy probes for the Q8_0 byte kernel. The body is the byte kernel's,
+// unchanged; only the second `__launch_bounds__` operand moves, which caps
+// registers per thread at 65536/(threads*minBlocks). That is the one knob that
+// changes how many blocks stay resident without touching a single float
+// operation, so every arm here must be bit-identical to `spile_delta_matvec_q8`
+// (checked by `proj_occ_bits_match_byte`).
+#define SPILE_DELTA_Q8_LB(name, mb)                                             \
+    extern "C" __global__ void __launch_bounds__(256, mb) name(                 \
+        const unsigned char* __restrict__ w, const float* __restrict__ x,       \
+        float* __restrict__ y, int cols, long long row_bytes, int kind, int rows) { \
+        matvec_body_q8(w, x, y, cols, row_bytes, rows);                         \
+    }
+SPILE_DELTA_Q8_LB(spile_delta_matvec_q8mb2, 2)
+SPILE_DELTA_Q8_LB(spile_delta_matvec_q8mb3, 3)
+SPILE_DELTA_Q8_LB(spile_delta_matvec_q8mb4, 4)
+SPILE_DELTA_Q8_LB(spile_delta_matvec_q8mb6, 6)
+SPILE_DELTA_Q8_LB(spile_delta_matvec_q8mb8, 8)
+
+// Two rows per warp. Each row is still walked by all 32 lanes in the byte
+// kernel's exact order (j = lane + 32 step, four accumulator slots, same
+// (d*q)*x product, same shuffle tree), so every output stays bit-identical; the
+// change is that one warp owns a row pair, which halves the grid at a fixed
+// block size. That is the mapping probe: row-level parallelism per block vs
+// launch/dispatch overhead.
+__device__ __forceinline__ void matvec_body_q8_r2(const unsigned char* __restrict__ w,
+                                                  const float* __restrict__ x,
+                                                  float* __restrict__ y, int cols,
+                                                  long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int pair = blockIdx.x * warps + (threadIdx.x >> 5); pair * 2 < rows;
+         pair += gridDim.x * warps) {
+        for (int k = 0; k < 2; ++k) {
+            const int row = pair * 2 + k;
+            if (row >= rows) break;
+            const unsigned char* rowp = w + (long long)row * row_bytes;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int j = lane;
+            for (int blk = 0; j + 96 < cols; j += 128, blk += 4) {
+                const unsigned char* p0 = rowp + blk * 34;
+                s0 += (spile_half_at(p0, 0) * (float)(int)(signed char)p0[2 + lane]) *
+                      __ldg(x + j);
+                s1 += (spile_half_at(p0, 34) * (float)(int)(signed char)p0[36 + lane]) *
+                      __ldg(x + j + 32);
+                s2 += (spile_half_at(p0, 68) * (float)(int)(signed char)p0[70 + lane]) *
+                      __ldg(x + j + 64);
+                s3 += (spile_half_at(p0, 102) * (float)(int)(signed char)p0[104 + lane]) *
+                      __ldg(x + j + 96);
+            }
+            for (; j < cols; j += 32) s0 += spile_w<3>(rowp, j) * x[j];
+            float sum = (s0 + s1) + (s2 + s3);
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) y[row] = sum;
+        }
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q8r2(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int kind, int rows) {
+    matvec_body_q8_r2(w, x, y, cols, row_bytes, rows);
+}
+
 // The runtime-kind kernel stays as the fallback and as the bench's "before".
 extern "C" __global__ void spile_delta_matvec(const unsigned char* __restrict__ w,
                                              const float* __restrict__ x,

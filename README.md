@@ -188,7 +188,15 @@ after fixing an f16-subnormal scale decode bug the real Q6_K weights exposed
 (95% of those block scales are subnormal; fixtures with normal scales passed
 while real data halved every projection). It predicts the same tokens but
 still trails warm CPU on the 3050 (4.18 vs ~5.0 tok/s) — per-layer launch
-and copy overhead at idle clocks. The Vulkan Delta's two-phase overlapped
+and copy overhead at idle clocks. The **lm-head**, by contrast, now pays off
+on CUDA: `SPILE_CUDA_MB=768` keeps the ~515 MiB Q8_0 output head resident and
+measured **8.10 tok/s vs 6.96 tok/s** with a CPU head (24-step decode,
+`RAYON_NUM_THREADS=6`, `--expert-cache-mb 0`, 34/34 ids identical, +16%). The
+win is the head's weight traffic leaving the per-token path, and `628 MiB` of
+device memory at `ctx 65536` is the whole cost. That is why
+`scripts/serve-msi.sh` now launches with `SPILE_CUDA_MB=${SPIKE_CUDA_HEAD_MB:-768}`
+(`0` turns it off); attention residency remains impossible for this checkpoint
+because its q/k/v/o tensors are BF16 and `CudaAttn` refuses them. The Vulkan Delta's two-phase overlapped
 submission (`run_overlapped`) was removed after wave-5 measurement: at the
 real dt_rank the hideable CPU window (~2 us of factors, now fast after the
 F32 dot fix) is smaller than the extra submit (~7 us) — a structural loss,

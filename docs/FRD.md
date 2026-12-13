@@ -81,11 +81,69 @@ wedging the host machine or silently answering wrong.
 
 | ID | Number needed | State |
 |---|---|---|
-| ON1 | Decode tok/s target on the MSI 3050 host | User has stated 20 tok/s (earlier 25, then 50). Recorded as target, not yet a gate. |
-| ON2 | First-token budget for a ~28k-token prompt | Undecided. Prefix cache + batched prefill are the mechanisms; a number must be picked before R4.1 can gate. |
-| ON3 | Sustained-soak duration for R7.2 | Undecided (256 tokens recorded so far). |
+| ON1 | Decode tok/s target on the MSI 3050 host | User has stated 20 tok/s (earlier 25, then 50). **Measured 6.96 tok/s CPU / 8.10 tok/s all-GPU (waves 15-18 + wave 20 re-measure) — not met.** Recorded as target, not a gate. |
+| ON2 | First-token budget for a ~28k-token prompt | Undecided. Prefix cache + batched prefill are the mechanisms; a number must be picked before R4.1 can gate. Prefill measures 4.4-10 tok/s sequential, and chunked prefill is a pessimization, so the mechanism is currently missing. |
+| ON3 | Sustained-soak duration for R7.2 | **Still undecided.** 30 min chosen by the owner; wave-20 attempt reached only 3.7 min before another lane killed the service on the shared host (no spile failure). Longest clean run remains 256 tokens. Needs an exclusive box. |
 
 ## Evidence (recorded outcomes, newest first)
+
+### 2026-12-14 — waves 15-18 closeout: CUDA head in serve + sustained soak (`e2fbf9a`, no commits)
+
+Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RAYON_NUM_THREADS=6`,
+`--expert-cache-mb 0`, solo/idle unless stated. Lane evidence:
+`spile-lanes20/laneC/evidence.md`.
+
+- **R2 — decode tok/s.** CPU decode sits at **6.6-7.1 tok/s** across waves 15-18 (re-measured here:
+  **6.96 tok/s**, 143.7 ms/token over 24 steps). All-GPU arms (DeltaNet 1536 MiB + CUDA head
+  768 MiB) recorded **8.4-8.7 tok/s** in waves 15-18 and **8.10 tok/s** (123.5 ms/token) when
+  re-measured here. **ON1 (20 tok/s) is NOT met**; the residual is expert-weight streaming, not the
+  head.
+- **R3.1 — MET** (supersedes the 2026-12-12 "not met"). GPU decode now beats CPU decode
+  end-to-end on the target GPU *and* is token-identical. Interleaved A/B/A/B, one binary, only
+  `SPILE_CUDA_MB` differing: CPU head **6.96** -> CUDA head **8.10 tok/s** (**+16.4%**,
+  20.2 ms/token saved), 34/34 output ids byte-identical. Cold pair 5.88 -> 7.42 (+26%). Win is
+  physical, not noise: the head is Q8_0 `248320x2048` ~= 515 MiB, i.e. ~20 ms of host-RAM traffic
+  per token on the CPU arm.
+- **R3.3 — budgets still bind.** `SPILE_CUDA_MB=768` places the ~515 MiB packed head and honours the
+  budget; device use 84 MiB idle -> **628 MiB** with head resident at ctx 65536.
+  `SPILE_CUDA_ATTN_MB` stays inert for this GGUF: the full-attention q/k/v/o tensors are BF16 and
+  `CudaAttn` refuses them cleanly (`placement stopped at layer 3: unsupported weight type BF16`).
+- **R3.4 (new) — head residency is the shipped serve default.** `scripts/serve-msi.sh` launches with
+  `SPILE_CUDA_MB=${SPIKE_CUDA_HEAD_MB:-768}` (`0` = off, knob overridable). Verified end-to-end:
+  script rebuild -> redeploy -> restart -> `CUDA: ... NVRTC` head line at boot -> `CUDA DeltaNet: 30
+  resident layers` -> `GET /health` `{"status":"ok"}` -> live `/completion` 200 and
+  `/v1/chat/completions` 200.
+- **R4 — prefill stays sequential.** Measured sequential prefill **4.39 tok/s** (2048 ids, 466 s) and
+  **6.81 tok/s** (128 ids, 18.8 s). `SPILE_PREFILL_CHUNK=64` is a **pessimization** (2.14 tok/s on
+  128 ids, 3.2x slower; 2048-id arm abandoned at 870 s unfinished), so it stays opt-in and is not a
+  default. Prefill, not decode, is what makes long prompts feel slow: a ~2.1k-token prompt needs
+  ~8 min of prefill before the first token.
+- **R7 — sustained soak: ATTEMPTED, TRUNCATED AT 3.7 MIN BY HOST INTERFERENCE, NOT A SPILE
+  FAILURE.** Production serve (delta 1536 + head 768, `SPILE_KV=f16`, ctx 65536, expert_cache 1024)
+  driven by a scripted mixed loop (short `/completion`, `/v1/chat/completions`, a ~2.1k-token
+  `/completion` with `/health` + `/slots` probed mid-generation, a concurrent pair every third
+  cycle), RSS/VRAM/`MemAvailable` sampled every 60 s. Baseline t=0: **RSS 9.10 GiB, device 628 MiB,
+  MemAvailable 12,227 MB, 0 `request failed` lines**.
+
+| t | event | reading |
+|---|---|---|
+| 0 s | baseline | RSS 9.10 GiB, device 628 MiB, avail 12,227 MB |
+| 37 s | mid-prefill of the 2.1k-token request | RSS **13.47 GiB** (+4.4 GiB), device 1428 MiB, avail 10,602 MB, `/health` 200 in **0.28 ms**, `/slots` `is_processing:true` |
+| 97 s | same | RSS 13.03 GiB, device 1504 MiB, avail 10,307 MB |
+| 131 s | cycle 1 closed | short `/completion` 200 @ **5.82 tok/s**, chat 200, long request died with curl 000 |
+| 147-220 s | cycles 2-4 | requests alternating 200/000; device back to **0 MiB** |
+| 220 s | aborted | pidfile PID 1556046 gone; a foreign `spile-serve` (started 01:40:28, **no `SPILE_CUDA_MB`** in `/proc/<pid>/environ`) had taken port 8080 |
+
+  Cause, stated plainly: the host is shared and **another lane killed and restarted the service
+  under the soak** (`SPILE_CUDA_MB` disappeared from the new process's environment, and `dmesg`
+  shows another workload calling `drop_caches: 3` every 30-60 s, which flushes the model's page
+  cache). `journalctl -k` has **zero** OOM/killed-process lines, so the process was not
+  OOM-killed. Throughput numbers after 01:39 are therefore **invalid, not reported**.
+  Liveness properties that did hold while the service was mine: `/health` answered in
+  **0.27-0.39 ms** while `is_processing` was true, `/slots` reported `is_processing` honestly
+  across idle/busy transitions, and `grep -c 'request failed'` stayed **0**. Bounded-RSS over a
+  full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
+  needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
 ### 2026-12-12 — wave 8 integration (`60b10d4`, local, unpushed at time of writing beyond `df12907`)
 
