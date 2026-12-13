@@ -630,6 +630,31 @@ fn load_qwen4(
                 100.0 * v / total.max(1e-9)
             );
         }
+        let m = spile::qwen4::moe::take_moe_times();
+        let mt =
+            m.route + m.gate_up + m.gate + m.up + m.down + m.shared + m.cache_get + m.expert_copy;
+        eprintln!("  moe breakdown ({:.1} ms of moe phase):", mt * 1e3);
+        for (name, v) in [
+            ("route", m.route),
+            ("gate_up", m.gate_up),
+            ("gate", m.gate),
+            ("up", m.up),
+            ("down", m.down),
+            ("shared", m.shared),
+            ("cache_get", m.cache_get),
+            ("expert_copy", m.expert_copy),
+        ] {
+            eprintln!("    {name:<12} {:8.1} ms", v * 1e3);
+        }
+        eprintln!(
+            "  expert traffic: {} experts ({} hits, {} misses, {} copies), {:.0} MiB total, {:.0} MiB/token",
+            m.experts,
+            m.hits,
+            m.misses,
+            m.copies,
+            m.bytes as f64 / (1024.0 * 1024.0),
+            m.bytes as f64 / (1024.0 * 1024.0) / pos.max(1) as f64
+        );
         #[cfg(feature = "cuda")]
         if let Some(c) = st.cuda_expert_stats() {
             eprintln!(

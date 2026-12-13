@@ -12,7 +12,8 @@
 use crate::quant::GgmlType;
 use crate::qwen4::{LinearAttn, Qwen4Config};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
+    PushKernelArg,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use std::sync::Arc;
@@ -106,6 +107,15 @@ pub struct CudaDelta {
     /// `[beta | decay]` per value head, computed on the CPU each token.
     factors: CudaSlice<f32>,
     y: CudaSlice<f32>,
+    /// Page-locked staging for the per-token copies. A pageable `&[f32]` makes
+    /// cudarc's "async" copy a synchronizing one, so every token stalled on
+    /// the host before the kernels were allowed to start.
+    x_host: PinnedHostSlice<f32>,
+    y_host: PinnedHostSlice<f32>,
+    /// The per-token launch chain captured once and replayed. `None` when the
+    /// driver refuses capture; `attempt` then launches the same kernels
+    /// directly, with identical arguments and buffers.
+    graph: Option<CudaGraph>,
     hidden: usize,
     d: usize,
     k: usize,
@@ -137,6 +147,8 @@ impl std::fmt::Debug for CudaDelta {
 
 /// Printed once per process: device identity and how long NVRTC took.
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Graph capture failure is reported once, not once per layer.
+static GRAPH_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One PTX image per architecture: a 30-layer model builds 30 of these and
 /// NVRTC is the expensive half, so the second layer reuses the first's image.
@@ -218,7 +230,16 @@ impl CudaDelta {
         let out_kind = kind_of(w.out.ty())?;
 
         let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        let stream = ctx.default_stream();
+        // A created (non-blocking) stream: graph capture is rejected on the
+        // legacy default stream, and the implicit syncs it carries with the
+        // legacy default stream are exactly what the assembled path paid for.
+        let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
+        // Every slice below is owned by this module and touched only on this
+        // stream, so cudarc's per-slice event tracking buys nothing and costs
+        // the capture: a wait recorded before `begin_capture` trips
+        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION (same call as `cuda.rs`).
+        // SAFETY: single stream, single owner per buffer (see above).
+        unsafe { ctx.disable_event_tracking() };
         let (maj, min) = capability(&ctx);
         let (ptx, compiled) = ptx_image(maj, min)?;
         let module = ctx
@@ -306,6 +327,17 @@ impl CudaDelta {
         let value = zeros(v * d)?;
         let factors = zeros(2 * v)?;
         let y = zeros(c.hidden)?;
+        // SAFETY: the buffers are only ever written through `copy_from_slice`
+        // before a copy is enqueued; the driver never sees uninitialised host
+        // words because `as_mut_slice` waits for the previous copy first.
+        // Plain flags, not WRITECOMBINED: WC writes are not ordered against the
+        // driver's DMA read without a fence, and a stale activation word would
+        // make replay diverge from the direct path.
+        let x_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(c.hidden, 0) }
+            .map_err(|e| format!("CUDA pinned x: {e}"))?;
+        // SAFETY: same contract for the readback side.
+        let y_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(c.hidden, 0) }
+            .map_err(|e| format!("CUDA pinned y: {e}"))?;
 
         if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
@@ -321,7 +353,7 @@ impl CudaDelta {
             }
         }
 
-        Ok(Self {
+        let mut me = Self {
             stream,
             matvec,
             matvec_k,
@@ -346,6 +378,9 @@ impl CudaDelta {
             value,
             factors,
             y,
+            x_host,
+            y_host,
+            graph: None,
             hidden: c.hidden,
             d,
             k,
@@ -360,7 +395,9 @@ impl CudaDelta {
             out_kind,
             eps: c.eps,
             failed: false,
-        })
+        };
+        me.graph = me.build_graph();
+        Ok(me)
     }
 
     /// One token through the block. `None` on any CUDA error or a non-finite
@@ -387,12 +424,61 @@ impl CudaDelta {
     }
 
     fn attempt(&mut self, w: &LinearAttn, x: &[f32]) -> Result<Vec<f32>, String> {
-        self.upload(w, x)?;
-        self.stage_proj()?;
-        self.stage_conv()?;
-        self.stage_delta()?;
-        self.stage_out()?;
+        self.prepare_inputs(w, x)?;
+        if let Some(g) = &self.graph {
+            g.launch().map_err(|e| format!("CUDA graph launch: {e}"))?;
+        } else {
+            self.launch_factors()?;
+            self.stage_proj()?;
+            self.stage_conv()?;
+            self.stage_delta()?;
+            self.stage_out()?;
+        }
         self.readback()
+    }
+
+    /// Capture the per-token launch chain once, after the buffers exist, and
+    /// keep the graph for every later token. All five launches are device-only
+    /// (the activation and factors arrive before replay, the row leaves after
+    /// it), which is what makes the capture legal. Any failure leaves `graph`
+    /// `None` and the direct path in charge; it is reported once per process.
+    fn build_graph(&mut self) -> Option<CudaGraph> {
+        use cudarc::driver::sys::{CUgraphInstantiate_flags as Flags, CUstreamCaptureMode as Mode};
+        let stream = self.stream.clone();
+        let fail = |what: String| {
+            if !GRAPH_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("CUDA DeltaNet graph capture off ({what}); direct launches");
+            }
+            None
+        };
+        // The stream must be idle before capture; this also drains the weight
+        // uploads from `new`.
+        if let Err(e) = stream.synchronize() {
+            return fail(format!("sync: {e}"));
+        }
+        if let Err(e) = stream.begin_capture(Mode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+            return fail(format!("begin: {e}"));
+        }
+        let built = self
+            .launch_factors()
+            .and_then(|()| self.stage_proj())
+            .and_then(|()| self.stage_conv())
+            .and_then(|()| self.stage_delta())
+            .and_then(|()| self.stage_out());
+        if let Err(e) = built {
+            // A failed launch invalidates the capture; ending it releases the
+            // stream either way so later direct launches still work.
+            let _ = stream.end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            return fail(format!("chain: {e}"));
+        }
+        match stream.end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) {
+            Ok(Some(graph)) => match graph.upload() {
+                Ok(()) => Some(graph),
+                Err(e) => fail(format!("upload: {e}")),
+            },
+            Ok(None) => fail("empty graph".into()),
+            Err(e) => fail(format!("end: {e}")),
+        }
     }
 
     /// 3+4. The delta rule and the gated norm: one fused launch (one block per
@@ -406,48 +492,31 @@ impl CudaDelta {
         }
     }
 
-    /// Push the activation and the per-token beta/alpha factors down to the
-    /// device. Split out so the stage launches below can be timed on their own.
-    fn upload(&mut self, w: &LinearAttn, x: &[f32]) -> Result<(), String> {
-        let v = self.v;
-        let stream = self.stream.clone();
-        stream
-            .memcpy_htod(x, &mut self.x)
+    /// Push everything that must cross the bus per token: the activation
+    /// through the pinned staging buffer, plus the CPU-computed factors when
+    /// the beta/alpha projection has no device decode. Both are outside the
+    /// captured chain (a capture may not contain a pageable copy).
+    fn prepare_inputs(&mut self, w: &LinearAttn, x: &[f32]) -> Result<(), String> {
+        {
+            let dst = self
+                .x_host
+                .as_mut_slice()
+                .map_err(|e| format!("CUDA pinned x: {e}"))?;
+            dst.copy_from_slice(x);
+        }
+        self.stream
+            .memcpy_htod(&self.x_host, &mut self.x)
             .map_err(|e| format!("CUDA upload: {e}"))?;
 
+        if self.ba_w.is_some() {
+            return Ok(());
+        }
         // The beta/alpha factors are a 2V x hidden matvec plus a sigmoid and a
         // softplus per head. On the CPU that matvec cost more per token than
         // every kernel below put together (6.4 ms of a 7.5 ms block at the real
-        // shape), so it runs as one small kernel over the same decode path.
-        // Only a projection type the decode cannot express falls back.
-        if let (Some(bw), Some(bs)) = (self.ba_w.as_ref(), self.ba_s.as_ref()) {
-            let cfg = LaunchConfig {
-                grid_dim: (v as u32, 1, 1),
-                block_dim: (BETA_BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let (cols, row_bytes, kind, vv) = (
-                self.hidden as i32,
-                self.ba_row_bytes,
-                self.ba_kind,
-                v as i32,
-            );
-            let f = pick(&self.beta_k, self.ba_kind, &self.beta);
-            let mut launch = stream.launch_builder(f);
-            launch
-                .arg(bw)
-                .arg(&self.x)
-                .arg(bs)
-                .arg(&mut self.factors)
-                .arg(&cols)
-                .arg(&row_bytes)
-                .arg(&kind)
-                .arg(&vv);
-            // SAFETY: one block per head, 2*V rows in the buffer, and the
-            // factors slice holds both the beta and the decay halves.
-            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
-            return Ok(());
-        }
+        // shape), so it normally runs as one small kernel over the decode path.
+        // A projection type the decode cannot express keeps this fallback.
+        let v = self.v;
         let mut ba = vec![0.; 2 * v];
         w.beta_alpha.matvec(x, &mut ba);
         for h in 0..v {
@@ -455,9 +524,57 @@ impl CudaDelta {
             let z = ba[v + h] + w.dt_bias[h];
             ba[v + h] = (w.a[h] * if z > 20. { z } else { z.exp().ln_1p() }).exp();
         }
-        stream
+        self.stream
             .memcpy_htod(&ba, &mut self.factors)
             .map_err(|e| format!("CUDA upload: {e}"))?;
+        Ok(())
+    }
+
+    /// Push the activation and the per-token beta/alpha factors down to the
+    /// device. Test-only: the runtime path splits the same work into
+    /// `prepare_inputs` + `launch_factors` so the graph can own the launches.
+    #[cfg(test)]
+    fn upload(&mut self, w: &LinearAttn, x: &[f32]) -> Result<(), String> {
+        self.prepare_inputs(w, x)?;
+        self.launch_factors()
+    }
+
+    /// The per-token factors kernel, when the beta/alpha projection is
+    /// device-resident. Otherwise `prepare_inputs` already uploaded them.
+    fn launch_factors(&mut self) -> Result<(), String> {
+        let v = self.v;
+        let Some(bw) = self.ba_w.as_ref() else {
+            return Ok(());
+        };
+        let Some(bs) = self.ba_s.as_ref() else {
+            return Ok(());
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (v as u32, 1, 1),
+            block_dim: (BETA_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols, row_bytes, kind, vv) = (
+            self.hidden as i32,
+            self.ba_row_bytes,
+            self.ba_kind,
+            v as i32,
+        );
+        let f = pick(&self.beta_k, self.ba_kind, &self.beta);
+        let stream = self.stream.clone();
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(bw)
+            .arg(&self.x)
+            .arg(bs)
+            .arg(&mut self.factors)
+            .arg(&cols)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&vv);
+        // SAFETY: one block per head, 2*V rows in the buffer, and the
+        // factors slice holds both the beta and the decay halves.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
 
@@ -657,14 +774,28 @@ impl CudaDelta {
         self.launch_matvec(true, false)
     }
 
-    /// Pull the block's output row back and reject a non-finite one.
+    /// Pull the block's output row back through the pinned staging buffer and
+    /// reject a non-finite one.
     fn readback(&mut self) -> Result<Vec<f32>, String> {
-        let mut y = vec![0.; self.hidden];
+        let hidden = self.hidden;
         self.stream
-            .memcpy_dtoh(&self.y, &mut y)
+            .memcpy_dtoh(&self.y, &mut self.y_host)
             .map_err(|e| format!("CUDA readback: {e}"))?;
+        // cudarc only records the pinned buffer's staging event while it is
+        // managing stream synchronization; `disable_event_tracking` (needed for
+        // the capture) turns that off, and `as_slice` would then hand back the
+        // previous token's row. Sync the stream explicitly instead: this is the
+        // one host sync per token, and it makes the staging event moot.
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("CUDA readback: {e}"))?;
+        let y = self
+            .y_host
+            .as_slice()
+            .map_err(|e| format!("CUDA readback: {e}"))?;
+        debug_assert_eq!(y.len(), hidden);
         if y.iter().all(|v| v.is_finite()) {
-            Ok(y)
+            Ok(y.to_vec())
         } else {
             Err("non-finite output".into())
         }
@@ -1118,6 +1249,188 @@ mod tests {
             dt_bias: vec![0.1; c.ssm_dt_rank],
             norm: vec![0.7; d],
             out: packed(GgmlType::Q8_0, c.hidden, inner, 18),
+        }
+    }
+
+    /// Evidence for the assembled-path gap (wave 13): split one real-shape
+    /// block (Q8_0 `qkv_gate`, as the checkpoint stores it) into host wall,
+    /// device-busy launch chain, per-stage cost and the launch count, so the
+    /// stream/pinning change has a "before" number from the same box.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn bench_host_vs_device() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 17) as f32 - 8.) * 0.01)
+            .collect();
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        for _ in 0..5 {
+            let _ = gpu.run(&w, &x).unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let n = 20usize;
+        let t = Instant::now();
+        for _ in 0..n {
+            let _ = gpu.run(&w, &x).unwrap();
+        }
+        let wall = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        // Same loop with the graph taken away: the direct-launch cost on this
+        // box, for the on/off comparison.
+        let saved = gpu.graph.take();
+        let t = Instant::now();
+        for _ in 0..n {
+            let _ = gpu.run(&w, &x).unwrap();
+        }
+        let wall_direct = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        gpu.graph = saved;
+
+        // Device busy and host enqueue cost of the four stage launches alone,
+        // with the stream idle at the start of every window.
+        let mut busy = 0f64;
+        let mut enq = 0f64;
+        let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        for _ in 0..n {
+            gpu.stream.synchronize().unwrap();
+            let e0 = gpu.stream.context().new_event(flags).unwrap();
+            e0.record(&gpu.stream).unwrap();
+            let t = Instant::now();
+            gpu.stage_proj().unwrap();
+            gpu.stage_conv().unwrap();
+            gpu.stage_delta().unwrap();
+            gpu.stage_out().unwrap();
+            enq += t.elapsed().as_secs_f64() * 1e6;
+            let e1 = gpu.stream.context().new_event(flags).unwrap();
+            e1.record(&gpu.stream).unwrap();
+            busy += e0.elapsed_ms(&e1).unwrap() as f64 * 1e3;
+        }
+        busy /= n as f64;
+        enq /= n as f64;
+
+        let m = 30usize;
+        macro_rules! stage {
+            ($name:expr, $body:stmt) => {{
+                gpu.stream.synchronize().unwrap();
+                let t = Instant::now();
+                for _ in 0..m {
+                    $body
+                }
+                gpu.stream.synchronize().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / m as f64;
+                println!("   {:<10} {us:8.1} us", $name);
+            }};
+        }
+        let mut y = vec![0f32; c.hidden];
+        println!("real shape Q8_0, one block per run():");
+        stage!("upload", {
+            let _ = gpu.upload(&w, &x);
+        });
+        stage!("proj", {
+            let _ = gpu.stage_proj();
+        });
+        stage!("conv", {
+            let _ = gpu.stage_conv();
+        });
+        stage!("upd+gate", {
+            let _ = gpu.stage_delta();
+        });
+        stage!("out", {
+            let _ = gpu.stage_out();
+        });
+        stage!("htod x", {
+            let _ = gpu.stream.memcpy_htod(&x, &mut gpu.x);
+        });
+        stage!("dtoh y", {
+            let _ = gpu.stream.memcpy_dtoh(&gpu.y, &mut y);
+        });
+        stage!("readback", {
+            let _ = gpu.readback();
+        });
+        stage!("htod pin", {
+            let _ = gpu.stream.memcpy_htod(&gpu.x_host, &mut gpu.x);
+        });
+        stage!("dtoh pin", {
+            let _ = gpu.stream.memcpy_dtoh(&gpu.y, &mut gpu.y_host);
+        });
+        gpu.stream.synchronize().unwrap();
+        if let Some(g) = gpu.graph.as_ref() {
+            let t = Instant::now();
+            for _ in 0..m {
+                g.launch().unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / m as f64;
+            println!("   {:<10} {us:8.1} us", "graph");
+        } else {
+            println!("   graph      capture unavailable; direct launches");
+        }
+        println!(
+            "   HOST wall {wall:8.1} us; 4-launch chain host {enq:8.1} us, device {busy:8.1} us"
+        );
+        println!("   HOST wall/block with graph off {wall_direct:8.1} us");
+        println!(
+            "   launches/block: 5 kernels (beta, proj, conv, upd+gate, out) + 2 copies; stream = created, copies pinned, graph {}",
+            if gpu.graph.is_some() { "on" } else { "off" }
+        );
+    }
+
+    /// The captured per-token chain must reproduce the direct-launch path
+    /// **bit for bit** over a short sequence: `history` and `state` evolve, so
+    /// a single-token check would not see a mis-ordered or dropped kernel.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn graph_bits_match_direct() {
+        let c = real_cfg();
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 23) as f32 - 11.) * 0.017)
+            .collect();
+        for qkv_ty in [GgmlType::Q8_0, GgmlType::Q6_K] {
+            let w = real_weights(&c, qkv_ty);
+            let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+            let graph = gpu
+                .graph
+                .take()
+                .expect("graph capture unavailable on this device");
+            let direct: Vec<Vec<f32>> = (0..4).map(|_| gpu.run(&w, &x).unwrap()).collect();
+            // Same starting recurrent state, same device bits.
+            gpu.stream.memset_zeros(&mut gpu.history).unwrap();
+            gpu.stream.memset_zeros(&mut gpu.state).unwrap();
+            gpu.stream.synchronize().unwrap();
+            // Sanity: the direct path must reproduce itself after the same
+            // reset, otherwise the reset (not the graph) is the difference.
+            let direct2: Vec<Vec<f32>> = (0..4).map(|_| gpu.run(&w, &x).unwrap()).collect();
+            let dd = direct
+                .iter()
+                .flatten()
+                .zip(direct2.iter().flatten())
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!("{qkv_ty:?}: direct rerun bits differing {dd}");
+            println!(
+                "   first {:?} rerun {:?}",
+                &direct[0][..3],
+                &direct2[0][..3]
+            );
+            gpu.stream.memset_zeros(&mut gpu.history).unwrap();
+            gpu.stream.memset_zeros(&mut gpu.state).unwrap();
+            gpu.stream.synchronize().unwrap();
+            gpu.graph = Some(graph);
+            let replayed: Vec<Vec<f32>> = (0..4).map(|_| gpu.run(&w, &x).unwrap()).collect();
+            // A faulted chain leaves zeros behind and would compare bit-equal.
+            assert!(
+                direct.iter().flatten().any(|v| *v != 0.0),
+                "{qkv_ty:?}: all-zero output, kernels did not run"
+            );
+            assert!(direct.iter().flatten().all(|v| v.is_finite()));
+            let bad = direct
+                .iter()
+                .flatten()
+                .zip(replayed.iter().flatten())
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!("{qkv_ty:?}: graph vs direct bits differing {bad}");
+            assert_eq!(bad, 0, "{qkv_ty:?} graph replay is not bit-identical");
         }
     }
 

@@ -31,6 +31,7 @@
 
 use super::{FullAttn, Qwen4Config};
 use crate::ops::softmax;
+use crate::qwen4::hc::glue;
 use half::{f16, slice::HalfFloatSliceExt};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,6 +338,11 @@ pub fn forward(
     let q_row = cfg.n_heads * hd;
     let kv_row = cache.kv_row;
     let idx_hd = cfg.indexer_key_dim;
+    let prof = glue::on();
+    if prof {
+        glue::ATTN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut stage = prof.then(std::time::Instant::now);
 
     // q_proj: per head the reference emits [query, gate]. A tensor without the
     // gate rows is read as query only (no gate), which the reference never has.
@@ -362,6 +368,10 @@ pub fn forward(
     let mut v = vec![0.0f32; kv_row];
     w.k.matvec(x, &mut k);
     w.v.matvec(x, &mut v);
+    if let Some(t) = stage.take() {
+        glue::add(glue::ATTN_PROJ, t);
+    }
+    stage = prof.then(std::time::Instant::now);
 
     // Per-head RMS norms, then partial rotary - the reference's order.
     for head in q.chunks_exact_mut(hd) {
@@ -373,6 +383,10 @@ pub fn forward(
     let (cos, sin) = rope_tables(cfg.rope_dim, cfg.theta, pos);
     apply_rope(&mut q, cfg.n_heads, hd, &cos, &sin);
     apply_rope(&mut k, cfg.n_kv_heads, hd, &cos, &sin);
+    if let Some(t) = stage.take() {
+        glue::add(glue::ATTN_NORM_ROPE, t);
+    }
+    stage = prof.then(std::time::Instant::now);
 
     // Append to the cache. From here on `cache.len` is `pos + 1`, and the causal
     // mask is simply the visible range `0..cache.len`.
@@ -408,6 +422,10 @@ pub fn forward(
         }
     }
     let selected = select_tokens(cfg, cache, &q_idx);
+    if let Some(t) = stage.take() {
+        glue::add(glue::ATTN_IDX_WRITE, t);
+    }
+    stage = prof.then(std::time::Instant::now);
 
     // GQA attention over the selected keys (all of them at or before `pos`, so
     // the causal mask is already enforced by the selection range), f32 softmax,
@@ -436,7 +454,14 @@ pub fn forward(
     }
 
     let mut y = vec![0.0f32; cfg.hidden];
+    if let Some(t) = stage.take() {
+        glue::add(glue::ATTN_CORE, t);
+    }
+    stage = prof.then(std::time::Instant::now);
     w.o.matvec(&out, &mut y);
+    if let Some(t) = stage.take() {
+        glue::add(glue::ATTN_O, t);
+    }
     y
 }
 

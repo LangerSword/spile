@@ -20,6 +20,117 @@
 
 use crate::ops::{rmsnorm, silu};
 use crate::qwen4::{Hc, Qwen4Config};
+use std::cell::RefCell;
+
+/// Host-glue timers, gated by `SPILE_GLUE_PROFILE=1`.
+///
+/// Each slot accumulates wall time spent in one piece of host code that the
+/// device arms cannot hide: the hyper-connection's norm/projection/mix-tail
+/// work and the CPU attention block's stages. Reported per 410 hyper-connection
+/// mixes (41 decoder layers per token), so one line is one token's worth.
+pub(crate) mod glue {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// Qwen4-35B-A3B: 41 decoder layers (one mix per hyper-connection site) and
+    /// 10 full-attention layers. Only used to turn per-call means into ms/token.
+    pub const LAYERS: u64 = 41;
+    pub const ATTN_LAYERS: u64 = 10;
+
+    pub const MIX_NORM: usize = 0;
+    pub const MIX_DOWN: usize = 1;
+    pub const MIX_UP: usize = 2;
+    pub const MIX_TAIL: usize = 3;
+    pub const APPLY_NORM: usize = 4;
+    pub const APPLY_INJ: usize = 5;
+    pub const APPLY_SCATTER: usize = 6;
+    pub const ATTN_PROJ: usize = 7;
+    pub const ATTN_NORM_ROPE: usize = 8;
+    /// Cache append, indexer pool and the sparse block selection.
+    pub const ATTN_IDX_WRITE: usize = 9;
+    pub const ATTN_CORE: usize = 10;
+    pub const ATTN_O: usize = 11;
+    /// Used only by the CUDA attention path's glue timer.
+    #[allow(dead_code)]
+    pub const ATTN_ROPE_TABLE: usize = 12;
+    pub const SLOTS: usize = 13;
+    const NAMES: [&str; SLOTS] = [
+        "mix_norm",
+        "mix_down",
+        "mix_up",
+        "mix_tail",
+        "apply_norm",
+        "apply_inj",
+        "apply_scatter",
+        "attn_proj",
+        "attn_norm_rope",
+        "attn_idx_write",
+        "attn_core",
+        "attn_o",
+        "attn_rope_table",
+    ];
+
+    pub static NS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    pub static MIX_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    /// Whether the timers are live. Cached: one relaxed read per call site.
+    #[inline]
+    pub fn on() -> bool {
+        *ON.get_or_init(|| std::env::var_os("SPILE_GLUE_PROFILE").is_some())
+    }
+
+    #[inline]
+    pub fn add(slot: usize, since: Instant) {
+        NS[slot].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Count one hyper-connection mix; every 410 print the running means.
+    pub fn tick_mix() {
+        let n = MIX_CALLS.fetch_add(1, Relaxed) + 1;
+        if !n.is_multiple_of(LAYERS) {
+            return;
+        }
+        let attn = ATTN_CALLS.load(Relaxed);
+        let mut line = format!("glue tokens={} ", n / LAYERS);
+        let mut per_mix_ms = 0.0f64;
+        let mut per_apply_ms = 0.0f64;
+        let mut per_attn_ms = 0.0f64;
+        for (slot, name) in NAMES.iter().enumerate() {
+            let ns = NS[slot].load(Relaxed) as f64;
+            if ns == 0.0 {
+                continue;
+            }
+            // `n` mixes and `n` applies run per token set, so the mean over both
+            // call sites is `ns / (1e6 * n)` milliseconds per call.
+            let per_call_ms = ns / 1e6 / n as f64;
+            line.push_str(&format!("{name}={:.1}us/call ", per_call_ms * 1e3));
+            match slot {
+                MIX_NORM..=MIX_TAIL => per_mix_ms += per_call_ms,
+                APPLY_NORM..=APPLY_SCATTER => per_apply_ms += per_call_ms,
+                _ if attn > 0 => per_attn_ms += per_call_ms,
+                _ => {}
+            }
+        }
+        let hc_ms = (per_mix_ms + per_apply_ms) * LAYERS as f64;
+        let attn_ms = per_attn_ms * ATTN_LAYERS as f64;
+        eprintln!(
+            "{line}| hc {hc_ms:.2} ms/token (mix {:.2} + apply {:.2}), attn {attn_ms:.2} ms/token",
+            per_mix_ms * LAYERS as f64,
+            per_apply_ms * LAYERS as f64
+        );
+    }
+}
+
+thread_local! {
+    /// Reused projection scratch, so one mix does not allocate four vectors.
+    static XN: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static LO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static GATE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static LOGITS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The width of the flattened stream vector: `hc_count` hidden-sized streams.
 fn hc_dim(cfg: &Qwen4Config) -> usize {
@@ -66,6 +177,13 @@ fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
 /// of the gamma. A gamma of `hidden` values (rather than `hc_count * hidden`)
 /// is shared by every stream.
 fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0; hc_dim(cfg)];
+    norm_streams_into(cfg, hc, stream, &mut out);
+    out
+}
+
+/// [`norm_streams`] into a caller-owned buffer (no allocation per mix).
+fn norm_streams_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]) {
     let hidden = cfg.hidden;
     let dim = hc_dim(cfg);
     assert_eq!(
@@ -78,7 +196,6 @@ fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
         "hc norm gamma must be {hidden} or {dim} long, got {}",
         hc.norm.len()
     );
-    let mut out = vec![0.0; dim];
     for (s, (o, x)) in out
         .chunks_exact_mut(hidden)
         .zip(stream.chunks_exact(hidden))
@@ -91,7 +208,6 @@ fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
         };
         rmsnorm(x, gamma, cfg.eps, o);
     }
-    out
 }
 
 /// The reference's gated reduction of the streams to one hidden vector.
@@ -100,46 +216,68 @@ fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
 /// over the normalized streams. The final output mixer is the same function
 /// with the head's hyper-connection.
 pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
+    let prof = glue::on();
+    if prof {
+        glue::tick_mix();
+    }
     let hidden = cfg.hidden;
     let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
     let inv = 1.0 / hc_count as f32;
-    let xn = norm_streams(cfg, hc, stream);
 
     let lowrank = lowrank(cfg, hc);
-    let mut lo = vec![0.0; lowrank];
-    hc.down_inject.matvec_rows(0, &xn, &mut lo);
-    for v in lo.iter_mut() {
-        *v = silu(*v * inv);
-    }
-
-    let mut gate = vec![0.0; hc_dim(cfg)];
-    hc.up.matvec(&lo, &mut gate);
-
     let mut out = vec![0.0; hidden];
-    for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
-        for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
-            *o += sigmoid(*g) * x;
+    // One pass over the reused scratch buffers: the projection rows are read
+    // exactly as before, only the per-call allocations are gone.
+    XN.with(|xn_cell| {
+        let mut xn = xn_cell.borrow_mut();
+        xn.clear();
+        xn.resize(dim, 0.0);
+        let t = prof.then(std::time::Instant::now);
+        norm_streams_into(cfg, hc, stream, &mut xn);
+        if let Some(t) = t {
+            glue::add(glue::MIX_NORM, t);
         }
-    }
-    for v in out.iter_mut() {
-        *v *= inv;
-    }
-    out
-}
 
-/// The per-stream scatter weights `2 * sigmoid(inject(x_s) / hc)`.
-fn inject_weights(cfg: &Qwen4Config, hc: &Hc, xn: &[f32]) -> Vec<f32> {
-    let hc_count = cfg.hc_count;
-    let inv = 1.0 / hc_count as f32;
-    let lowrank = lowrank(cfg, hc);
-    assert_eq!(
-        hc.down_inject.rows(),
-        lowrank + hc_count,
-        "this hyper-connection has no inject rows to weight the sublayer output with"
-    );
-    let mut logits = vec![0.0; hc_count];
-    hc.down_inject.matvec_rows(lowrank, xn, &mut logits);
-    logits.iter().map(|v| 2.0 * sigmoid(*v * inv)).collect()
+        let t = prof.then(std::time::Instant::now);
+        LO.with(|lo_cell| {
+            let mut lo = lo_cell.borrow_mut();
+            lo.clear();
+            lo.resize(lowrank, 0.0);
+            hc.down_inject.matvec_rows(0, &xn, &mut lo);
+            for v in lo.iter_mut() {
+                *v = silu(*v * inv);
+            }
+            if let Some(t) = t {
+                glue::add(glue::MIX_DOWN, t);
+            }
+
+            let t = prof.then(std::time::Instant::now);
+            GATE.with(|gate_cell| {
+                let mut gate = gate_cell.borrow_mut();
+                gate.clear();
+                gate.resize(dim, 0.0);
+                hc.up.matvec(&lo, &mut gate);
+                if let Some(t) = t {
+                    glue::add(glue::MIX_UP, t);
+                }
+
+                let t = prof.then(std::time::Instant::now);
+                for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
+                    for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
+                        *o += sigmoid(*g) * x;
+                    }
+                }
+                for v in out.iter_mut() {
+                    *v *= inv;
+                }
+                if let Some(t) = t {
+                    glue::add(glue::MIX_TAIL, t);
+                }
+            });
+        });
+    });
+    out
 }
 
 /// Add a sublayer's output back into every stream.
@@ -149,20 +287,55 @@ fn inject_weights(cfg: &Qwen4Config, hc: &Hc, xn: &[f32]) -> Vec<f32> {
 /// flattened (`hc_count * hidden`). A zero sublayer output leaves the streams
 /// untouched, as the reference's plain residual add implies.
 pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -> Vec<f32> {
+    let prof = glue::on();
     let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
     assert_eq!(
         sublayer_out.len(),
         hidden,
         "sublayer output has the wrong length"
     );
-    let xn = norm_streams(cfg, hc, stream);
-    let weights = inject_weights(cfg, hc, &xn);
+    let lowrank = lowrank(cfg, hc);
+    assert_eq!(
+        hc.down_inject.rows(),
+        lowrank + hc_count,
+        "this hyper-connection has no inject rows to weight the sublayer output with"
+    );
     let mut out = stream.to_vec();
-    for (s, o) in out.chunks_exact_mut(hidden).enumerate() {
-        for (o, b) in o.iter_mut().zip(sublayer_out) {
-            *o += weights[s] * b;
+    XN.with(|xn_cell| {
+        let mut xn = xn_cell.borrow_mut();
+        xn.clear();
+        xn.resize(dim, 0.0);
+        let t = prof.then(std::time::Instant::now);
+        norm_streams_into(cfg, hc, stream, &mut xn);
+        if let Some(t) = t {
+            glue::add(glue::APPLY_NORM, t);
         }
-    }
+
+        let t = prof.then(std::time::Instant::now);
+        LOGITS.with(|log_cell| {
+            let mut logits = log_cell.borrow_mut();
+            logits.clear();
+            logits.resize(hc_count, 0.0);
+            hc.down_inject.matvec_rows(lowrank, &xn, &mut logits);
+            if let Some(t) = t {
+                glue::add(glue::APPLY_INJ, t);
+            }
+
+            let t = prof.then(std::time::Instant::now);
+            for (s, o) in out.chunks_exact_mut(hidden).enumerate() {
+                let w = 2.0 * sigmoid(logits[s] * inv);
+                for (o, b) in o.iter_mut().zip(sublayer_out) {
+                    *o += w * b;
+                }
+            }
+            if let Some(t) = t {
+                glue::add(glue::APPLY_SCATTER, t);
+            }
+        });
+    });
     out
 }
 

@@ -39,6 +39,7 @@
 //!   `qwen4/attention.rs`'s lazy `q_idx`.
 
 use crate::quant::GgmlType;
+use crate::qwen4::hc::glue;
 use crate::qwen4::{FullAttn, LayerKind, Qwen4Config};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -701,12 +702,17 @@ impl CudaAttn {
         //    entries; `rope_half` of them turn (`min(rope_dim, head_dim) / 2`).
         let table = self.rope_table;
         let half = self.rope_half;
+        let prof = glue::on();
+        let t_rope = prof.then(std::time::Instant::now);
         let (mut cos, mut sin) = (Vec::with_capacity(table), Vec::with_capacity(table));
         for i in 0..table {
             let freq = self.theta.powf(-(i as f32) / table as f32);
             let angle = pos as f32 * freq;
             cos.push(angle.cos());
             sin.push(angle.sin());
+        }
+        if let Some(t) = t_rope {
+            glue::add(glue::ATTN_ROPE_TABLE, t);
         }
         if table > 0 {
             stream

@@ -10,10 +10,59 @@ use crate::tensor::Qt;
 use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// `1 / (1 + e^-x)`.
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// Phase timings of the warm MoE path under `SPILE_PROFILE`, in seconds, plus
+/// traffic counters: expert bytes touched, experts served, cache hits/misses
+/// and expert entries copied in. `route` isolates the router projection,
+/// `gate_up`/`down` the routed dots, `shared` the always-on branch, and
+/// `cache_get`/`expert_copy` the cache bookkeeping and row copies.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoeTimes {
+    pub route: f64,
+    pub gate_up: f64,
+    pub gate: f64,
+    pub up: f64,
+    pub down: f64,
+    pub shared: f64,
+    pub cache_get: f64,
+    pub expert_copy: f64,
+    pub bytes: u64,
+    pub experts: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub copies: u64,
+}
+
+static MOE_TIMES: OnceLock<Mutex<MoeTimes>> = OnceLock::new();
+
+fn moe_times() -> &'static Mutex<MoeTimes> {
+    MOE_TIMES.get_or_init(|| Mutex::new(MoeTimes::default()))
+}
+
+fn profiling() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("SPILE_PROFILE").is_some())
+}
+
+/// Accumulate the per-call timings into the process-wide profile and reset.
+pub fn take_moe_times() -> MoeTimes {
+    let mut t = moe_times().lock().unwrap();
+    let out = *t;
+    *t = MoeTimes::default();
+    out
+}
+
+fn acc_moe_times(f: impl FnOnce(&mut MoeTimes)) {
+    if profiling() {
+        f(&mut moe_times().lock().unwrap());
+    }
 }
 
 /// Pick the top-k experts for one token with their renormalised weights,
@@ -34,10 +83,16 @@ fn route(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<(usize, f32)> {
 pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
+    let prof = profiling();
+    let mut times = MoeTimes::default();
 
     // Each picked expert runs its own SwiGLU over a row window of the stacked
     // tensors: expert e owns rows e * ffn_expert of gate/up, e * hidden of down.
+    let t = prof.then(Instant::now);
     let picked = route(cfg, w, x);
+    if let Some(t) = t {
+        times.route = t.elapsed().as_secs_f64();
+    }
     // Two parallel regions across all experts; preserve route order for reduction.
     let f = cfg.ffn_expert;
     let hidden = cfg.hidden;
@@ -45,6 +100,7 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
         let stride = t.ty().n_bytes_for(t.cols()).unwrap();
         dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
     };
+    let t = prof.then(Instant::now);
     let mut activated = vec![0.; picked.len() * f];
     activated
         .par_iter_mut()
@@ -54,6 +110,10 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
             let row = picked[i / f].0 * f + i % f;
             *y = silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x);
         });
+    if let Some(t) = t {
+        times.gate_up = t.elapsed().as_secs_f64();
+    }
+    let t = prof.then(Instant::now);
     let mut outputs = vec![0.; picked.len() * hidden];
     outputs
         .par_iter_mut()
@@ -67,6 +127,9 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
                 &activated[slot * f..(slot + 1) * f],
             );
         });
+    if let Some(t) = t {
+        times.down = t.elapsed().as_secs_f64();
+    }
     for ((_, weight), values) in picked.into_iter().zip(outputs.chunks_exact(hidden)) {
         for (o, d) in out.iter_mut().zip(values) {
             *o += weight * d;
@@ -75,6 +138,7 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
 
     // The shared expert is always on; its own router is a projection to one
     // value, squashed by a sigmoid and used to scale the branch.
+    let t = prof.then(Instant::now);
     let mut gate = vec![0.0f32; cfg.ffn_shared];
     let mut up = vec![0.0f32; cfg.ffn_shared];
     w.gate_sh.matvec(x, &mut gate);
@@ -83,6 +147,9 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
         *g = silu(*g) * u;
     }
     w.down_sh.matvec(&gate, &mut down);
+    if let Some(t) = t {
+        times.shared = t.elapsed().as_secs_f64();
+    }
     let gate_val: f32 = w
         .gate_inp_shexp
         .iter()
@@ -93,7 +160,26 @@ pub fn forward(cfg: &Qwen4Config, w: &Moe, x: &[f32]) -> Vec<f32> {
     for (o, d) in out.iter_mut().zip(down.iter()) {
         *o += scale * d;
     }
+    if prof {
+        let size = expert_bytes(cfg, &ExpertLayout::of(w)) as u64;
+        let n = cfg.n_experts_used.min(cfg.n_experts) as u64;
+        acc_moe_times(|p| {
+            p.route += times.route;
+            p.gate_up += times.gate_up;
+            p.down += times.down;
+            p.shared += times.shared;
+            p.bytes += size * n;
+            p.experts += n;
+            p.misses += n;
+        });
+    }
     out
+}
+
+/// Bytes of one expert's three row windows (gate + up + down).
+fn expert_bytes(cfg: &Qwen4Config, layout: &ExpertLayout) -> usize {
+    cfg.ffn_expert * (layout.gate_row_bytes + layout.up_row_bytes)
+        + cfg.hidden * layout.down_row_bytes
 }
 
 /// The quantized row windows of one expert, as laid out inside a cached entry:
@@ -172,7 +258,8 @@ fn matvec_bytes(ty: GgmlType, rows: &[u8], x: &[f32], out: &mut [f32]) {
 }
 
 /// The SwiGLU of one expert from its cached entry: gate and up over `x`, then
-/// down over the activated product.
+/// down over the activated product. Returns the `[gate, up, down]` phase
+/// timings when `SPILE_PROFILE` is set (zeros otherwise).
 fn cached_swiglu(
     cfg: &Qwen4Config,
     layout: &ExpertLayout,
@@ -181,17 +268,25 @@ fn cached_swiglu(
     gate: &mut [f32],
     up: &mut [f32],
     down: &mut [f32],
-) {
+) -> [f64; 3] {
+    let prof = profiling();
     let gate_len = cfg.ffn_expert * layout.gate_row_bytes;
     let up_len = cfg.ffn_expert * layout.up_row_bytes;
     let (gate_up, down_bytes) = bytes.split_at(gate_len + up_len);
     let (gate_bytes, up_bytes) = gate_up.split_at(gate_len);
+    let t = prof.then(Instant::now);
     matvec_bytes(layout.gate_ty, gate_bytes, x, gate);
+    let gate_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let t = prof.then(Instant::now);
     matvec_bytes(layout.up_ty, up_bytes, x, up);
+    let up_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
     for (g, u) in gate.iter_mut().zip(up.iter()) {
         *g = silu(*g) * u;
     }
+    let t = prof.then(Instant::now);
     matvec_bytes(layout.down_ty, down_bytes, gate, down);
+    let down_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    [gate_s, up_s, down_s]
 }
 
 /// One block's view of the routed experts: their layout, the expert cache and
@@ -210,32 +305,68 @@ impl ExpertSource<'_> {
     /// holds the expert, otherwise after copying its rows in, and straight
     /// from the mapping when the entry cannot fit the budget.
     fn ffn(&mut self, e: usize, x: &[f32], gate: &mut [f32], up: &mut [f32], down: &mut [f32]) {
+        let ExpertSource {
+            cfg,
+            w,
+            layout,
+            cache,
+            block,
+        } = self;
         let key = e as u16;
-        if let Some(bytes) = self.cache.get(self.block, key) {
-            cached_swiglu(self.cfg, &self.layout, bytes, x, gate, up, down);
+        let prof = profiling();
+        let t = prof.then(Instant::now);
+        let hit = cache.get(*block, key);
+        let get_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        if let Some(bytes) = hit {
+            let dts = cached_swiglu(cfg, layout, bytes, x, gate, up, down);
+            note_expert(1, 0, 0, get_s, 0.0, dts);
             return;
         }
-        let size = self.cfg.ffn_expert * (self.layout.gate_row_bytes + self.layout.up_row_bytes)
-            + self.cfg.hidden * self.layout.down_row_bytes;
-        if self.cache.fits(size) && self.cache.admit(self.block, e) {
+        let size = expert_bytes(cfg, layout);
+        if cache.fits(size) && cache.admit(*block, e) {
+            let t = prof.then(Instant::now);
             let mut entry = Vec::with_capacity(size);
-            copy_expert_rows(self.cfg, self.w, e, &self.layout, &mut entry);
-            cached_swiglu(self.cfg, &self.layout, &entry, x, gate, up, down);
-            self.cache.insert(self.block, key, entry);
+            copy_expert_rows(cfg, w, e, layout, &mut entry);
+            let copy_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            let dts = cached_swiglu(cfg, layout, &entry, x, gate, up, down);
+            cache.insert(*block, key, entry);
+            note_expert(0, 1, size as u64, get_s, copy_s, dts);
             return;
         }
         // No temporary expert copy when streaming directly from mmap.
-        self.w
-            .gate_exps
-            .matvec_rows(e * self.cfg.ffn_expert, x, gate);
-        self.w.up_exps.matvec_rows(e * self.cfg.ffn_expert, x, up);
+        let t = prof.then(Instant::now);
+        w.gate_exps.matvec_rows(e * cfg.ffn_expert, x, gate);
+        let gate_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let t = prof.then(Instant::now);
+        w.up_exps.matvec_rows(e * cfg.ffn_expert, x, up);
+        let up_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
         for (g, u) in gate.iter_mut().zip(up.iter()) {
             *g = silu(*g) * u;
         }
-        self.w
-            .down_exps
-            .matvec_rows(e * self.cfg.hidden, gate, down);
+        let t = prof.then(Instant::now);
+        w.down_exps.matvec_rows(e * cfg.hidden, gate, down);
+        let down_s = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        note_expert(0, 0, size as u64, get_s, 0.0, [gate_s, up_s, down_s]);
     }
+}
+
+/// Fold one expert's phase timings and traffic into the MoE profile.
+fn note_expert(hit: u64, copied: u64, bytes: u64, get_s: f64, copy_s: f64, dts: [f64; 3]) {
+    if !profiling() {
+        return;
+    }
+    acc_moe_times(|p| {
+        p.hits += hit;
+        p.misses += 1 - hit;
+        p.copies += copied;
+        p.bytes += bytes;
+        p.experts += 1;
+        p.cache_get += get_s;
+        p.expert_copy += copy_s;
+        p.gate += dts[0];
+        p.up += dts[1];
+        p.down += dts[2];
+    });
 }
 
 /// One token through the MoE with the routed experts served from `cache`.
@@ -278,6 +409,7 @@ pub fn forward_cached(
     }
 
     // The shared expert stays uncached: it is always on, so it never pages out.
+    let t_shared = profiling().then(Instant::now);
     let mut gate = vec![0.0f32; cfg.ffn_shared];
     let mut up = vec![0.0f32; cfg.ffn_shared];
     w.gate_sh.matvec(x, &mut gate);
@@ -295,6 +427,10 @@ pub fn forward_cached(
     let scale = sigmoid(gate_val);
     for (o, d) in out.iter_mut().zip(down.iter()) {
         *o += scale * d;
+    }
+    if let Some(t) = t_shared {
+        let s = t.elapsed().as_secs_f64();
+        acc_moe_times(|p| p.shared += s);
     }
     out
 }

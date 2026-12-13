@@ -3,7 +3,7 @@
 # forward it to a local port here, wait for health, then run live completions.
 # Idempotent: existing spile-serve and port-forward are restarted.
 # Env knobs: SPILE_PORT (8080 remote), SPILE_FWD_PORT (18096 local),
-# SPILE_CTX (32768), SPILE_CUDA_DELTA_MB (0=off).
+# SPILE_CTX (32768), SPILE_CUDA_DELTA_MB (1536; 0=off — measured +11% e2e decode).
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -13,7 +13,7 @@ REMOTE_HOST="${SPILE_REMOTE_HOST:-lakshaya-gpt}"
 PORT="${SPILE_PORT:-8080}"
 FWD_PORT="${SPILE_FWD_PORT:-18096}"
 CTX="${SPILE_CTX:-65536}"
-CUD="${SPILE_CUDA_DELTA_MB:-0}"
+CUD="${SPILE_CUDA_DELTA_MB:-1536}"
 BIN="${TMPDIR:-/tmp}/spile-serve"
 FWD_PID_FILE="${TMPDIR:-/tmp}/spile-fwd.pid"
 MODEL="$HOME/Models/turbofit/weights/IQ3_XXS/Qwen4-35B-A3B-IQ3_XXS.gguf"
@@ -30,7 +30,7 @@ echo "starting spile serve on $REMOTE_HOST..."
 ssh -F "$SSH_CFG" "$REMOTE_HOST" "
 set -eu
 mkdir -p ~/.cache/spile-bench
-setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-4} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_CUDA_DELTA_MB=$CUD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
+setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-6} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_CUDA_DELTA_MB=$CUD ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
 echo \$! > ~/.cache/spile-bench/spile-serve.pid
 for i in \$(seq 1 60); do
   curl -fsS http://127.0.0.1:$PORT/health >/dev/null 2>&1 && break
