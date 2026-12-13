@@ -345,15 +345,45 @@ fn capability(ctx: &Arc<CudaContext>) -> (i32, i32) {
     )
 }
 
-/// Compile the kernel for this device. `compute_XXa` exists for architectures
-/// with an accelerated variant (90a, 120a); fall back to the plain arch when
-/// NVRTC will not take the suffix.
-fn compile(maj: i32, min: i32) -> Result<cudarc::nvrtc::Ptx, String> {
+/// Extra NVRTC options, for the codegen sweep: whitespace-separated tokens in
+/// `SPILE_NVRTC_OPTS` are appended verbatim to the compile options. Test-only
+/// by construction — a shipped build must never pick up a bit-breaking option
+/// (e.g. `--fmad=true`) from the environment, and `compile()` is otherwise
+/// byte-for-byte the same call it made before the sweep.
+#[cfg(test)]
+fn extra_opts() -> Vec<String> {
+    std::env::var("SPILE_NVRTC_OPTS")
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(not(test))]
+fn extra_opts() -> Vec<String> {
+    Vec::new()
+}
+
+/// Arch candidates for NVRTC: `compute_XXa` first when the family has an
+/// accelerated variant (90a, 120a), then the plain arch. Test-only override:
+/// `SPILE_NVRTC_ARCH` names one arch to compile for (the sweep uses it to
+/// separate "PTX virtual arch" from "NVRTC option" as the source of the gap).
+fn arch_candidates(maj: i32, min: i32) -> Vec<String> {
     let base = format!("compute_{maj}{min}");
+    #[cfg(test)]
+    if let Ok(a) = std::env::var("SPILE_NVRTC_ARCH") {
+        return vec![a];
+    }
+    vec![format!("{base}a"), base]
+}
+
+/// Compile the kernel for this device.
+fn compile(maj: i32, min: i32) -> Result<cudarc::nvrtc::Ptx, String> {
+    let extra = extra_opts();
     let mut last = String::new();
-    for arch in [format!("{base}a"), base] {
+    for arch in arch_candidates(maj, min) {
+        let mut options = vec![format!("--gpu-architecture={arch}")];
+        options.extend(extra.iter().cloned());
         let opts = CompileOptions {
-            options: vec![format!("--gpu-architecture={arch}")],
+            options,
             ..Default::default()
         };
         match compile_ptx_with_opts(SOURCE, opts) {
@@ -667,6 +697,109 @@ fn q8_rows_bit_exact_at_head_shape() {
     assert_eq!(bits[2], bits[0], "row-staged kernel vs generic drifted");
 }
 
+/// The row-staged kernel's arithmetic replayed on the host: 256 lanes each
+/// accumulate `j = tid + 256k` in ascending `k` over the same decoded weights,
+/// then the 8-warp shuffle tree. This is the gate for *any* NVRTC option the
+/// sweep considers keeping: kernel-vs-kernel agreement (the test above) is
+/// blind to an option that changes every arm the same way (`--fmad=true`
+/// contracts `sc*q*xa` into an fma, `--use_fast_math` turns it on implicitly),
+/// while a host replay in the source order catches the drift.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn q8_rows_matches_cpu_oracle() {
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    // Row-independent arithmetic: 256 rows prove the order, the 248320-row
+    // shape costs minutes in a debug-profile host replay for no extra signal.
+    let (n, cols) = (256, 2048);
+    let w = q8_tensor_blocks(n, cols);
+    let mut head = CudaHead::new(&w, 256 << 20).unwrap();
+    assert!(
+        head.func_q8_rows.is_some(),
+        "row-staged path not selected at the head shape"
+    );
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
+    head.stream.memcpy_htod(&x, &mut head.input).unwrap();
+    head.launch_which(2).unwrap();
+    head.stream.synchronize().unwrap();
+    let mut got = vec![0.0f32; n];
+    head.stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+    assert!(got.iter().any(|v| *v != 0.0), "row-staged kernel is dead");
+
+    let raw = w.data();
+    let row_bytes = raw.len() / n;
+    let reduce = |mut v: Vec<f32>| {
+        for off in [16, 8, 4, 2, 1] {
+            let src = v.clone();
+            for i in 0..32 {
+                if i + off < 32 {
+                    v[i] = src[i] + src[i + off];
+                }
+            }
+        }
+        v[0]
+    };
+    let scale = |row: &[u8], k: usize, lane: usize| -> f32 {
+        let base = (lane / 32 + 8 * k) * 34;
+        let s = half::f16::from_bits(u16::from_le_bytes([row[base], row[base + 1]])).to_f32();
+        let q = row[base + 2 + lane % 32] as i8;
+        s * q as f32
+    };
+    // Two source-order replays: `mul + add` (what `--fmad=false` must produce)
+    // and a contracted `fma` (NVRTC's default, fmad=true). Reporting which one
+    // the compiled kernel matches is the codegen probe; requiring every row to
+    // match the *same* one is the bit-exactness gate.
+    let mut which: Option<&'static str> = None;
+    for r in 0..n {
+        let row = &raw[r * row_bytes..(r + 1) * row_bytes];
+        let mut wants = [0.0f32; 2];
+        for (kind, want) in wants.iter_mut().enumerate() {
+            let mut warps = [0.0f32; 8];
+            for (wid, wsum) in warps.iter_mut().enumerate() {
+                let per_lane: Vec<f32> = (0..32)
+                    .map(|lane| {
+                        let tid = wid * 32 + lane;
+                        let mut sum = 0.0f32;
+                        for k in 0..cols / 256 {
+                            let q = scale(row, k, tid);
+                            let xa = x[tid + (k << 8)];
+                            sum = if kind == 0 {
+                                sum + q * xa
+                            } else {
+                                // `sum += q * xa` contracted: fma(q, xa, sum).
+                                q.mul_add(xa, sum)
+                            };
+                        }
+                        sum
+                    })
+                    .collect();
+                *wsum = reduce(per_lane);
+            }
+            let block: Vec<f32> = (0..32)
+                .map(|l| if l < 8 { warps[l] } else { 0.0 })
+                .collect();
+            *want = reduce(block);
+        }
+        let idx = (0..2).find(|&i| wants[i].to_bits() == got[r].to_bits());
+        let name = match idx {
+            Some(0) => "mul+add",
+            Some(_) => "fma",
+            None => panic!(
+                "row {r}: kernel {} matches neither host replay (mul+add {} / fma {})",
+                got[r], wants[0], wants[1]
+            ),
+        };
+        match which {
+            None => which = Some(name),
+            Some(w) => assert_eq!(w, name, "row {r}: kernel mixes {w} and {name}"),
+        }
+    }
+    eprintln!(
+        "arithmetic: {} over {n} rows (NVRTC opts [{:?}])",
+        which.unwrap(),
+        std::env::var("SPILE_NVRTC_OPTS").unwrap_or_default()
+    );
+}
+
 /// Bandwidth bench at the real head shape, device-resident (no htod/dtoh).
 /// Prints ms and GB/s per kernel; the 540 MB Q8_0 read at ~224 GB/s is the
 /// 2.4 ms floor the generic kernel was 6x off.
@@ -680,6 +813,13 @@ fn head_shape_bandwidth() {
     let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
     head.stream.memcpy_htod(&x, &mut head.input).unwrap();
     let gb = (n * (cols / 32) * 34) as f64 / 1e9;
+    // The option set under test, so a captured transcript says which row of the
+    // sweep table it belongs to. Empty + empty is the shipped configuration.
+    eprintln!(
+        "opts [{:?}] arch [{:?}]",
+        std::env::var("SPILE_NVRTC_OPTS").unwrap_or_default(),
+        std::env::var("SPILE_NVRTC_ARCH").unwrap_or_default()
+    );
     for (k, name) in ["generic", "q8_byte", "q8_rows"].into_iter().enumerate() {
         let k = k as u8;
         for _ in 0..3 {
@@ -697,6 +837,16 @@ fn head_shape_bandwidth() {
             "head {n}x{cols} {name}: {ms:.2} ms/launch, {:.1} GB/s ({gb:.2} GB/launch)",
             gb / (ms / 1e3)
         );
+        // Bit fingerprint of this variant's output: identical across option
+        // sets means the option did not change the arithmetic; a different
+        // hash means it did (the row-staged and byte kernels are bit-exact to
+        // generic by contract, so all three hashes must agree within a run).
+        let mut got = vec![0.0f32; n];
+        head.stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+        let hash = got.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+            (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        eprintln!("  {name} bits {hash:016x}");
     }
 }
 
@@ -725,6 +875,140 @@ fn q8_fast_path_bit_exact() {
             "row {r}: fast {p} vs generic {q} (max_abs must stay 0)"
         );
     }
+}
+
+/// Prototype for the wave-17 full-token graph: capture a multi-launch *chain*
+/// — three resident Q8 head launches with device-to-device handoffs between
+/// them, reading/writing only fixed device buffers — on one created stream,
+/// then replay it once per "token" with the activation refreshed from a pinned
+/// staging buffer **outside** the capture.
+///
+/// That split is the whole contract a production full-token graph has to meet:
+/// a capture may not contain a pageable host copy, so every per-token host
+/// transfer has to land in a fixed device buffer the graph already reads. This
+/// test is the smallest arrangement with that shape (upload → graph(replay) →
+/// readback), and it is data-dependent through device memory, so a replay that
+/// silently reused a stale activation cannot pass.
+///
+/// Asserts bit-identical logits vs the same chain launched directly, for four
+/// different activations, and prints per-token wall time for both.
+#[test]
+#[ignore = "requires CUDA hardware and NVRTC"]
+fn full_token_graph_prototype() {
+    use cudarc::driver::sys::{CUgraphInstantiate_flags as Flags, CUstreamCaptureMode as Mode};
+    std::env::set_var("SPILE_Q8_FAST", "1");
+    let (n, cols) = (4096, 2048);
+    let w = q8_tensor(n, cols);
+    let mut head = CudaHead::new(&w, 512 << 20).unwrap();
+    let stream = head.stream.clone();
+    assert!(
+        head.func_q8_rows.is_some(),
+        "row-staged path not selected; prototype measures the shipped kernel"
+    );
+    // SAFETY: a pinned staging buffer we own for the length of the test; the
+    // slice is freed with the allocation.
+    let mut x_host = unsafe { head.input.context().alloc_pinned::<f32>(cols) }.unwrap();
+    // One `token` = `HOPS` launches with a device-resident hop between each, i.e.
+    // the shape of `y = Wk(...W1(W0 x))` without any host round trip in the
+    // middle. Scale it from the environment (`SPILE_PROTO_HOPS`) to see where a
+    // graph starts to pay: the production token is ~40 device calls.
+    const HOPS: usize = 3;
+    let hops: usize = std::env::var("SPILE_PROTO_HOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(HOPS);
+    let chain = |head: &mut CudaHead| -> Result<(), String> {
+        for hop in 0..hops {
+            head.launch_which(2)?;
+            if hop + 1 < hops {
+                // Feed the first `cols` logits back in as the next activation:
+                // a real dependency through device memory, and capturable.
+                head.stream
+                    .memcpy_dtod(&head.output.slice(..cols), &mut head.input)
+                    .map_err(|e| format!("dtod: {e}"))?;
+            }
+        }
+        Ok(())
+    };
+    let tokens: Vec<Vec<f32>> = (0..4)
+        .map(|t| {
+            (0..cols)
+                .map(|i| (((i + t * 7) % 37) as f32 - 18.) / 23.)
+                .collect()
+        })
+        .collect();
+    let upload = |head: &mut CudaHead,
+                  x_host: &mut cudarc::driver::PinnedHostSlice<f32>,
+                  x: &[f32]|
+     -> Result<(), String> {
+        x_host
+            .as_mut_slice()
+            .map_err(|e| format!("pinned: {e}"))?
+            .copy_from_slice(x);
+        head.stream
+            .memcpy_htod(x_host, &mut head.input)
+            .map_err(|e| format!("upload: {e}"))
+    };
+
+    // Direct reference: one chain per token, exactly as the layer would launch it.
+    let mut want = Vec::new();
+    for x in &tokens {
+        upload(&mut head, &mut x_host, x).unwrap();
+        chain(&mut head).unwrap();
+        stream.synchronize().unwrap();
+        let mut got = vec![0.0f32; n];
+        stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+        assert!(
+            got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0),
+            "direct chain produced no real signal"
+        );
+        want.push(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+    let t = std::time::Instant::now();
+    for x in &tokens {
+        upload(&mut head, &mut x_host, x).unwrap();
+        chain(&mut head).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let direct = t.elapsed() / tokens.len() as u32;
+
+    // The graph holds the launches and the hops only; the activation upload and
+    // the logit readback stay outside it, which is what makes the capture legal.
+    stream
+        .begin_capture(Mode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .expect("begin_capture on the created stream");
+    chain(&mut head).expect("chain under capture");
+    let graph = stream
+        .end_capture(Flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+        .expect("end_capture")
+        .expect("capture produced no graph");
+    graph.upload().expect("graph upload");
+    stream.synchronize().expect("graph sync");
+
+    let mut got = vec![0.0f32; n];
+    for (t, x) in tokens.iter().enumerate() {
+        upload(&mut head, &mut x_host, x).unwrap();
+        stream.memset_zeros(&mut head.output).expect("memset");
+        graph.launch().expect("replay");
+        stream.synchronize().unwrap();
+        stream.memcpy_dtoh(&head.output, &mut got).unwrap();
+        assert_eq!(
+            want[t],
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "token {t}: replay diverged from the direct chain"
+        );
+    }
+    let t = std::time::Instant::now();
+    for x in &tokens {
+        upload(&mut head, &mut x_host, x).unwrap();
+        graph.launch().expect("replay");
+    }
+    stream.synchronize().unwrap();
+    let replay = t.elapsed() / tokens.len() as u32;
+    eprintln!(
+        "prototype: {hops} launches/token direct {direct:?} vs one replay {replay:?} ({:.2}x)",
+        direct.as_secs_f64() / replay.as_secs_f64()
+    );
 }
 
 /// CUDA-graph capture and replay on the head's *created* stream: capture N

@@ -218,6 +218,80 @@ extern "C" __global__ void spile_delta_matvec_q6(const unsigned char* __restrict
     matvec_body_q6(w, x, y, cols, row_bytes, rows);
 }
 
+// Q8_0 row-staged projection. Same element->thread map, same four accumulator
+// slots, same `(d*q)*x` product and the same shuffle tree as
+// `matvec_body_q8`, so the float sum is bit-identical; only where the bytes
+// come from changed. Each block streams ROWS rows of the packed weights into
+// shared memory as uint4 (one 16-byte load per thread per step, i.e. four
+// 32-element blocks per instruction instead of four byte loads per four
+// elements), then the warps decode out of shared. This mirrors the wave-15
+// head kernel `spile_matvec_q8_rows` in src/cuda_matvec.cu, which measured
+// 1.85x bit-exact at 248320x2048; the difference here is only the row walk,
+// which has to stay the delta one (warp per row, j = lane + 32 step) for the
+// accumulation order to be untouched.
+//
+// Alignment: the copy reads uint4 from `w + r0 * row_bytes`, and r0*row_bytes
+// is a multiple of 16 exactly when row_bytes % 16 == 0 (the host only selects
+// this kernel then: qkv_gate 2176 and ssm_out 4352 both qualify). The shared
+// destination is a 16-byte aligned array addressed at rr*row_bytes, the same
+// multiple of 16. No narrower pointer cast is used anywhere: the 34-byte
+// blocks are only 2-byte aligned inside a row, so every quant byte and every
+// f16 scale is still read byte-wise (`__ldg ushort*` faulted on device in
+// wave 11) -- here from shared, at the same offsets as the byte kernel.
+template <int ROWS>
+__device__ __forceinline__ void matvec_body_q8_rows(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int rows) {
+    extern __shared__ __align__(16) unsigned char sbuf[];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int warps = blockDim.x >> 5;
+    const int per_row = (int)(row_bytes >> 4);      // uint4 groups per row
+    const uint4* __restrict__ src = (const uint4*)w;
+    uint4* __restrict__ dst = (uint4*)sbuf;
+    for (int r0 = blockIdx.x * ROWS; r0 < rows; r0 += gridDim.x * ROWS) {
+        const int n = min(ROWS, rows - r0);
+        __syncthreads();                            // prior iteration's reads done
+        const int total = n * per_row;
+        const uint4* s = src + (long long)r0 * per_row;
+        #pragma unroll 4
+        for (int i = tid; i < total; i += blockDim.x) dst[i] = s[i];
+        __syncthreads();
+        for (int rr = wid; rr < n; rr += warps) {
+            const unsigned char* rowp = sbuf + (int)((long long)rr * row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int j = lane;
+            for (int blk = 0; j + 96 < cols; j += 128, blk += 4) {
+                const unsigned char* p0 = rowp + blk * 34;
+                s0 += (spile_half_at(p0, 0) * (float)(int)(signed char)p0[2 + lane]) *
+                      x[j];
+                s1 += (spile_half_at(p0, 34) * (float)(int)(signed char)p0[36 + lane]) *
+                      x[j + 32];
+                s2 += (spile_half_at(p0, 68) * (float)(int)(signed char)p0[70 + lane]) *
+                      x[j + 64];
+                s3 += (spile_half_at(p0, 102) * (float)(int)(signed char)p0[104 + lane]) *
+                      x[j + 96];
+            }
+            for (; j < cols; j += 32) s0 += spile_w<3>(rowp, j) * x[j];
+            float sum = (s0 + s1) + (s2 + s3);
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) y[r0 + rr] = sum;
+        }
+    }
+}
+
+#define SPILE_DELTA_Q8_ROWS_VARIANT(r)                                          \
+    extern "C" __global__ void spile_delta_matvec_q8s##r(                       \
+        const unsigned char* __restrict__ w, const float* __restrict__ x,       \
+        float* __restrict__ y, int cols, long long row_bytes, int kind, int rows) { \
+        matvec_body_q8_rows<r>(w, x, y, cols, row_bytes, rows);                 \
+    }
+SPILE_DELTA_Q8_ROWS_VARIANT(4)
+SPILE_DELTA_Q8_ROWS_VARIANT(8)
+SPILE_DELTA_Q8_ROWS_VARIANT(16)
+
 extern "C" __global__ void spile_delta_matvec_q8(const unsigned char* __restrict__ w,
                                                  const float* __restrict__ x,
                                                  float* __restrict__ y, int cols,

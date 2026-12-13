@@ -573,6 +573,13 @@ unsafe fn dot_iq3_xxs_avx2(row: &[u8], x: &[f32]) -> f32 {
 /// the u16), then each 16-byte group of nibbles is decoded through the 16-entry
 /// codebook with a byte shuffle and accumulated 8 lanes at a time - low
 /// nibbles first, then high, in the scalar path's order.
+///
+/// The accumulator is a 16-add serial chain per block (each 8-lane add rounds),
+/// so a single block leaves the FP pipes idle waiting on that chain. Two
+/// adjacent blocks are therefore decoded side by side and the two independent
+/// chains are interleaved in the instruction stream; `total` still takes the
+/// per-block partial sums in block order, so the f32 summation tree - and the
+/// bits - are exactly the single-block kernel's.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
@@ -593,67 +600,93 @@ unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
     }
     let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
     let low_mask = _mm_set1_epi8(0x0F);
+
+    // One block's 256 products folded into the two 8-lane accumulators, in the
+    // scalar order: per 32-value group the low nibbles (values 0..16) then the
+    // high nibbles (16..32), 8 lanes at a time, low half before high half.
+    macro_rules! block_accs {
+        ($block:expr, $xp:expr) => {{
+            let block: &[u8] = $block;
+            let xp: *const f32 = $xp;
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+            let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+            let qp = block.as_ptr().add(8);
+            // One 8-lane unpack: lane ib is the full 6-bit scale of group ib.
+            let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+            let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+            let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+            let sh = _mm_and_si128(
+                _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+                _mm_set1_epi32(0x0F),
+            );
+            let evens = _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+            let odds = _mm_or_si128(
+                hi,
+                _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+            );
+            let ls = _mm256_set_m128i(
+                _mm_unpackhi_epi32(evens, odds),
+                _mm_unpacklo_epi32(evens, odds),
+            );
+            let dlv = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+                _mm256_set1_ps(d),
+            );
+            let mut dl = [0.0f32; 8];
+            _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            for ib in 0..8usize {
+                let dlb = _mm256_set1_ps(dl[ib]);
+                let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
+                let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+                let vh = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+                let xb = xp.add(ib * 32);
+                let a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vl));
+                let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
+                let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
+                let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
+                acc0 = _mm256_add_ps(
+                    acc0,
+                    _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)),
+                );
+                acc0 = _mm256_add_ps(
+                    acc0,
+                    _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))),
+                );
+                acc1 = _mm256_add_ps(
+                    acc1,
+                    _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))),
+                );
+                acc1 = _mm256_add_ps(
+                    acc1,
+                    _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))),
+                );
+            }
+            (acc0, acc1)
+        }};
+    }
+
     let mut total = 0.0;
     let (blocks, _) = row.as_chunks::<136>();
-    for (b, block) in blocks.iter().enumerate() {
-        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
-        let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
-        let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
-        let qs = &block[8..136];
-        let xs = &x[b * 256..(b + 1) * 256];
-        // One 8-lane unpack: lane ib is the full 6-bit scale of group ib.
-        let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
-        let lo = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
-        let hi = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
-        let sh = _mm_and_si128(
-            _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
-            _mm_set1_epi32(0x0F),
-        );
-        let evens = _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
-        let odds = _mm_or_si128(
-            hi,
-            _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
-        );
-        let ls = _mm256_set_m128i(
-            _mm_unpackhi_epi32(evens, odds),
-            _mm_unpacklo_epi32(evens, odds),
-        );
-        let dlv = _mm256_mul_ps(
-            _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
-            _mm256_set1_ps(d),
-        );
-        let mut dl = [0.0f32; 8];
-        _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        for ib in 0..8usize {
-            let dlb = _mm256_set1_ps(dl[ib]);
-            let qv = _mm_loadu_si128(qs[ib * 16..].as_ptr() as *const __m128i);
-            let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
-            let vh = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
-            let xb = xs[ib * 32..].as_ptr();
-            let a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vl));
-            let b2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vl, 8)));
-            let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vh));
-            let e = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8)));
-            acc0 = _mm256_add_ps(
-                acc0,
-                _mm256_mul_ps(_mm256_mul_ps(a, dlb), _mm256_loadu_ps(xb)),
-            );
-            acc0 = _mm256_add_ps(
-                acc0,
-                _mm256_mul_ps(_mm256_mul_ps(b2, dlb), _mm256_loadu_ps(xb.add(8))),
-            );
-            acc1 = _mm256_add_ps(
-                acc1,
-                _mm256_mul_ps(_mm256_mul_ps(c, dlb), _mm256_loadu_ps(xb.add(16))),
-            );
-            acc1 = _mm256_add_ps(
-                acc1,
-                _mm256_mul_ps(_mm256_mul_ps(e, dlb), _mm256_loadu_ps(xb.add(24))),
-            );
+    let n = blocks.len();
+    let xp = x.as_ptr();
+    let mut b = 0;
+    while b + 1 < n {
+        if b + 8 < n {
+            _mm_prefetch(row.as_ptr().add((b + 8) * 136) as *const i8, _MM_HINT_T0);
         }
-        total += hsum(_mm256_add_ps(acc0, acc1));
+        // Two independent chains, decoded together.
+        let (a0, a1) = block_accs!(&blocks[b], xp.add(b * 256));
+        let (c0, c1) = block_accs!(&blocks[b + 1], xp.add(b * 256 + 256));
+        total += hsum(_mm256_add_ps(a0, a1));
+        total += hsum(_mm256_add_ps(c0, c1));
+        b += 2;
+    }
+    if b < n {
+        let (a0, a1) = block_accs!(&blocks[b], xp.add(b * 256));
+        total += hsum(_mm256_add_ps(a0, a1));
     }
     total
 }
