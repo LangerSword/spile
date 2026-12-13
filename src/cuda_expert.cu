@@ -166,10 +166,22 @@ __device__ __forceinline__ float iq4_group_t(
 // activation `x`, so it is uploaded once per call. `act` is expert-major:
 // act[e * rows + row]. `rows` must be a multiple of 4 (callers enforce
 // 256-value blocks).
-// Rows per 256-thread block: 16 half-warps, one row each.
+// Rows per 256-thread block: 16 half-warps, one row each. Overridable from the
+// host (`-D ROWS_PER_BLOCK=n`) so the rows-per-block sweep recompiles the same
+// source; `STAGE_THREADS` follows it, because one half-warp decodes one row and
+// a block must not hold more rows than it has half-warps to decode them.
+#ifndef ROWS_PER_BLOCK
 #define ROWS_PER_BLOCK 16
+#endif
+#define STAGE_THREADS (ROWS_PER_BLOCK * 16)
+// 0 = the whole block bulk-copies its window, then one __syncthreads (the
+// original shape). 1 = each warp stages *its own* row and only needs
+// __syncwarp, so no block-wide barrier waits on the slowest copy.
+#ifndef STAGE_SYNC
+#define STAGE_SYNC 0
+#endif
 
-extern "C" __global__ void __launch_bounds__(256) expert_gu_batch(
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) expert_gu_batch(
     const unsigned char * __restrict__ w,
     const float * __restrict__ x,
     float * __restrict__ act,
@@ -216,7 +228,7 @@ extern "C" __global__ void __launch_bounds__(256) expert_gu_batch(
 // 64-thread block ran -- its upper 16 lanes always held 0.0 and adding 0.0 is
 // exact -- so the fixture stays bit-identical, but a block now finishes 16
 // rows instead of 1 and no lane sits idle.
-extern "C" __global__ void __launch_bounds__(256) expert_down_batch(
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) expert_down_batch(
     const unsigned char * __restrict__ w,
     const float * __restrict__ act,
     float * __restrict__ y,
@@ -285,16 +297,60 @@ extern "C" __global__ void __launch_bounds__(256) expert_wsum(
 //   * the staged window fits in 48 KiB.
 // A ragged tail block stages only its live rows and the dead half-warps read
 // row 0 with their store skipped, the same guard the global kernels use.
-extern "C" __global__ void __launch_bounds__(256) expert_gu_staged(
+// Shared stores of one staged 16-byte chunk. The shared row stride is
+// `rowbytes + pad`, and `pad` is what the sweep varies: shared banks repeat
+// every 128 B, so a row stride of 784 B (16 lanes 196 banks apart = 4 banks
+// apart = 8-way reach over 16 lanes) conflicts, while +4 B (197 banks, odd)
+// spreads 16 lanes over 16 distinct banks. A non-zero pad leaves row bases only
+// 4-byte aligned, so the store is four words instead of one `uint4`; the global
+// load stays a `uint4` because the *slab* stride is still a multiple of 16.
+__device__ __forceinline__ void st16(unsigned char * d, uint4 v, int pad)
+{
+    if (pad == 0) {
+        *reinterpret_cast<uint4 *>(d) = v;
+    } else {
+        unsigned int * q = reinterpret_cast<unsigned int *>(d);
+        q[0] = v.x; q[1] = v.y; q[2] = v.z; q[3] = v.w;
+    }
+}
+
+// Bulk-copy `nrows` rows of a projection into shared, `pad` bytes of slack per
+// row. `src` is the global window base of row 0, `dst` the shared window base;
+// both rows and slack are addressed here, never by the decoder.
+__device__ __forceinline__ void stage_window(
+    unsigned char * dst, const unsigned char * src, int nrows, int rowb, int pad)
+{
+    const int chunks = rowb >> 4;
+    for (int i = (int)threadIdx.x; i < nrows * chunks; i += (int)blockDim.x) {
+        const int r = i / chunks;
+        const int c = i - r * chunks;
+        st16(dst + r * (rowb + pad) + c * 16,
+             __ldg(reinterpret_cast<const uint4 *>(src) + r * chunks + c), pad);
+    }
+}
+
+// `STAGE_SYNC == 1`: one warp copies the one row it will decode, so the only
+// barrier is `__syncwarp`. Dead warps copy nothing and their decode reads row 0
+// (the pre-existing dead-lane guard) -- garbage in, discarded out, never stored.
+__device__ __forceinline__ void stage_own_row(
+    unsigned char * dst, const unsigned char * src, int rowb, int pad)
+{
+    const int lane = (int)threadIdx.x & 15;
+    const int chunks = rowb >> 4;
+    for (int c = lane; c < chunks; c += 16)
+        st16(dst + c * 16, __ldg(reinterpret_cast<const uint4 *>(src) + c), pad);
+}
+
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) expert_gu_staged(
     const unsigned char * __restrict__ w,
     const float * __restrict__ x,
     float * __restrict__ act,
     const long long * __restrict__ meta,
-    int rows, int groups, int rowb_g, int rowb_u)
+    int rows, int groups, int rowb_g, int rowb_u, int pad)
 {
     extern __shared__ unsigned char smem[];
     unsigned char * sg = smem;
-    unsigned char * su = smem + (long long)ROWS_PER_BLOCK * rowb_g;
+    unsigned char * su = smem + (long long)ROWS_PER_BLOCK * (rowb_g + pad);
 
     const int e = (int)blockIdx.y;
     const int lane = (int)threadIdx.x & 15;
@@ -312,26 +368,30 @@ extern "C" __global__ void __launch_bounds__(256) expert_gu_staged(
 
     int nlive = rows - row0;
     if (nlive > ROWS_PER_BLOCK) nlive = ROWS_PER_BLOCK;
-    const int ng = nlive * rowb_g;
-    const int nu = nlive * rowb_u;
-    for (int i = (int)threadIdx.x; i < (ng >> 4); i += 256)
-        reinterpret_cast<uint4 *>(sg)[i] = __ldg(reinterpret_cast<const uint4 *>(gw) + i);
-    for (int i = (int)threadIdx.x; i < (nu >> 4); i += 256)
-        reinterpret_cast<uint4 *>(su)[i] = __ldg(reinterpret_cast<const uint4 *>(uw) + i);
-    __syncthreads();
+    if (STAGE_SYNC == 0) {
+        stage_window(sg, gw, nlive, rowb_g, pad);
+        stage_window(su, uw, nlive, rowb_u, pad);
+        __syncthreads();
+    } else {
+        if (live) {
+            stage_own_row(sg + slot * (rowb_g + pad), gw + slot * rowb_g, rowb_g, pad);
+            stage_own_row(su + slot * (rowb_u + pad), uw + slot * rowb_u, rowb_u, pad);
+        }
+        __syncwarp();
+    }
 
-    const int blocks = groups >> 3;
-    const int rbase = sslot * blocks;
+    const unsigned char * sgr = sg + sslot * (rowb_g + pad);
+    const unsigned char * sur = su + sslot * (rowb_u + pad);
 
     float wg = 0.f, wu = 0.f;
     for (int g = lane; g < groups; g += 16) {
-        const int bi = rbase + (g >> 3);
+        const int bi = g >> 3;
         const int grp = g & 7;
         const int base = g * 32;
-        wg += (kg == 0) ? iq3_group_t<true>(sg + bi * 98, grp, x, base)
-                        : iq4_group_t<true>(sg + bi * 136, grp, x, base);
-        wu += (ku == 0) ? iq3_group_t<true>(su + bi * 98, grp, x, base)
-                        : iq4_group_t<true>(su + bi * 136, grp, x, base);
+        wg += (kg == 0) ? iq3_group_t<true>(sgr + bi * 98, grp, x, base)
+                        : iq4_group_t<true>(sgr + bi * 136, grp, x, base);
+        wu += (ku == 0) ? iq3_group_t<true>(sur + bi * 98, grp, x, base)
+                        : iq4_group_t<true>(sur + bi * 136, grp, x, base);
     }
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
@@ -343,12 +403,12 @@ extern "C" __global__ void __launch_bounds__(256) expert_gu_staged(
 
 // Down projection, staged: identical shape and reduction to `expert_down_batch`
 // with the 16 weight rows of the block bulk-loaded into shared first.
-extern "C" __global__ void __launch_bounds__(256) expert_down_staged(
+extern "C" __global__ void __launch_bounds__(STAGE_THREADS) expert_down_staged(
     const unsigned char * __restrict__ w,
     const float * __restrict__ act,
     float * __restrict__ y,
     const long long * __restrict__ meta,
-    int rows, int groups, int rowb_d)
+    int rows, int groups, int rowb_d, int pad)
 {
     extern __shared__ unsigned char smem[];
     unsigned char * sd = smem;
@@ -368,21 +428,23 @@ extern "C" __global__ void __launch_bounds__(256) expert_down_staged(
 
     int nlive = rows - row0;
     if (nlive > ROWS_PER_BLOCK) nlive = ROWS_PER_BLOCK;
-    const int nd = nlive * rowb_d;
-    for (int i = (int)threadIdx.x; i < (nd >> 4); i += 256)
-        reinterpret_cast<uint4 *>(sd)[i] = __ldg(reinterpret_cast<const uint4 *>(dw) + i);
-    __syncthreads();
+    if (STAGE_SYNC == 0) {
+        stage_window(sd, dw, nlive, rowb_d, pad);
+        __syncthreads();
+    } else {
+        if (live) stage_own_row(sd + slot * (rowb_d + pad), dw + slot * rowb_d, rowb_d, pad);
+        __syncwarp();
+    }
 
-    const int blocks = groups >> 3;
-    const int rbase = sslot * blocks;
+    const unsigned char * sdr = sd + sslot * (rowb_d + pad);
 
     float acc = 0.f;
     for (int g = lane; g < groups; g += 16) {
-        const int bi = rbase + (g >> 3);
+        const int bi = g >> 3;
         const int grp = g & 7;
         const int base = g * 32;
-        acc += (k == 0) ? iq3_group_t<true>(sd + bi * 98, grp, ax, base)
-                        : iq4_group_t<true>(sd + bi * 136, grp, ax, base);
+        acc += (k == 0) ? iq3_group_t<true>(sdr + bi * 98, grp, ax, base)
+                        : iq4_group_t<true>(sdr + bi * 136, grp, ax, base);
     }
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);

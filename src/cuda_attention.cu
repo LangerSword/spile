@@ -338,9 +338,51 @@ extern "C" __global__ void spile_attn_idx_score(const float* __restrict__ qidx,
 
 // Top-`budget` blocks by score, lowest block index on a tie (torch.topk), then
 // the ascending token list: every kept block's `ratio` tokens followed by the
-// incomplete tail block's tokens. One thread: the comparator chain is the
-// reference's, and `budget * nblocks` stays small (both are `ctx / ratio`
-// bounded, and the budget is `indexer_top_k / ratio`).
+// incomplete tail block's tokens.
+//
+// Phase 1 (`idx_rank`): one thread per block computes that block's rank - how
+// many blocks beat it under the reference comparator (higher score wins, and on
+// an equal score the lower index wins). A block is kept exactly when its rank
+// is below the budget, which is the same set the sequential scan keeps, but the
+// scan is `nblocks`-wide instead of one thread walking `budget * nblocks`. NaN
+// never wins in the reference scan, so a NaN block is never kept and consumes
+// no budget.
+extern "C" __global__ void spile_attn_idx_rank(const float* __restrict__ scores,
+                                               int* __restrict__ mark, int nblocks,
+                                               int budget) {
+    const int b = blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (b >= nblocks) return;
+    const float si = scores[b];
+    if (!(si == si)) {
+        mark[b] = 0;
+        return;
+    }
+    int rank = 0;
+    for (int j = 0; j < nblocks; ++j) {
+        const float sj = scores[j];
+        if (sj > si || (sj == si && j < b)) ++rank;
+    }
+    mark[b] = rank < budget ? 1 : 0;
+}
+
+// Phase 2 (`idx_emit`): the ascending token list from the marks. O(nblocks +
+// kept * ratio), one thread, run after `idx_rank` has filled `mark`.
+extern "C" __global__ void spile_attn_idx_emit(const int* __restrict__ mark,
+                                               int* __restrict__ tokens, int nblocks,
+                                               int ratio, int visible) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    int n = 0;
+    for (int b = 0; b < nblocks; ++b) {
+        if (mark[b]) {
+            for (int t = b * ratio; t < (b + 1) * ratio; ++t) tokens[n++] = t;
+        }
+    }
+    for (int t = nblocks * ratio; t < visible; ++t) tokens[n++] = t;
+}
+
+// The original single-threaded selection, kept as the fallback when the module
+// has no `idx_rank`/`idx_emit` pair, and as the reference the parallel path is
+// checked against.
 extern "C" __global__ void spile_attn_idx_select(float* __restrict__ scores,
                                                  int* __restrict__ mark,
                                                  int* __restrict__ tokens, int nblocks,

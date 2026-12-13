@@ -479,7 +479,23 @@ fn load_qwen4(
     let started = std::time::Instant::now();
     let mut pos = 0usize;
     let mut next = 0u32;
-    for &t in &tokens {
+    // Explicit chunk semantics: `SPILE_PREFILL_CHUNK` > 0 selects the batched
+    // prefill for every prompt token but the last; unset or 0 keeps the
+    // per-token loop. `SPILE_DUMP_STAGES` needs the per-token forward, and an
+    // MTP draft owns the last token itself, so both keep the sequential path.
+    let prefill_chunk = std::env::var("SPILE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let chunked =
+        prefill_chunk.is_some() && !dump_stages && st.draft_stats().is_none() && tokens.len() > 1;
+    if chunked {
+        apply_cache_pressure(&mut st);
+        spile::qwen4::block::prefill_tokens(&model, &tokens[..tokens.len() - 1], 0, &mut st);
+        st.check()?;
+        pos = tokens.len() - 1;
+    }
+    for &t in &tokens[pos..] {
         apply_cache_pressure(&mut st);
         if !dump_stages && pos + 1 < tokens.len() {
             spile::qwen4::block::prefill_token(&model, t, pos, &mut st);

@@ -125,6 +125,11 @@ struct Indexer {
     add: CudaFunction,
     pool: CudaFunction,
     score: CudaFunction,
+    /// Parallel top-k: one thread per block ranks it, then a one-thread pass
+    /// emits the ascending token list. `None` on an image without them, which
+    /// keeps the single-thread `select` below.
+    rank: Option<CudaFunction>,
+    emit: Option<CudaFunction>,
     select: CudaFunction,
     core_sel: CudaFunction,
     q_row_bytes: i64,
@@ -465,6 +470,8 @@ impl CudaAttn {
                 add: func("spile_attn_idx_add")?,
                 pool: func("spile_attn_idx_pool")?,
                 score: func("spile_attn_idx_score")?,
+                rank: module.load_function("spile_attn_idx_rank").ok(),
+                emit: module.load_function("spile_attn_idx_emit").ok(),
                 select: func("spile_attn_idx_select")?,
                 core_sel: func("spile_attn_core_sel")?,
                 q_row_bytes: (iq.data().len() / iq.rows()) as i64,
@@ -907,15 +914,33 @@ impl CudaAttn {
                 let budget = ix.budget as i32;
                 let ratio = self.ratio as i32;
                 let visible = len as i32;
-                let mut l = stream.launch_builder(&ix.select);
-                l.arg(&mut ix.scores)
-                    .arg(&mut ix.mark)
-                    .arg(&mut ix.tokens)
-                    .arg(&nb)
-                    .arg(&budget)
-                    .arg(&ratio)
-                    .arg(&visible);
-                unsafe { l.launch(sel_cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                if let (Some(rank), Some(emit)) = (ix.rank.as_ref(), ix.emit.as_ref()) {
+                    let rcfg = LaunchConfig {
+                        grid_dim: (blocks.div_ceil(256) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut l = stream.launch_builder(rank);
+                    l.arg(&ix.scores).arg(&mut ix.mark).arg(&nb).arg(&budget);
+                    unsafe { l.launch(rcfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                    let mut l = stream.launch_builder(emit);
+                    l.arg(&ix.mark)
+                        .arg(&mut ix.tokens)
+                        .arg(&nb)
+                        .arg(&ratio)
+                        .arg(&visible);
+                    unsafe { l.launch(sel_cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                } else {
+                    let mut l = stream.launch_builder(&ix.select);
+                    l.arg(&mut ix.scores)
+                        .arg(&mut ix.mark)
+                        .arg(&mut ix.tokens)
+                        .arg(&nb)
+                        .arg(&budget)
+                        .arg(&ratio)
+                        .arg(&visible);
+                    unsafe { l.launch(sel_cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+                }
             }
         }
         if self.sync_phases {
@@ -1493,6 +1518,193 @@ mod tests {
             );
             assert_eq!(d, want, "pos {pos}: selected token list");
         }
+    }
+
+    /// The parallel top-k (`idx_rank` + `idx_emit`) against the original
+    /// single-thread scan, on fixtures where only five distinct scores appear
+    /// over 300 blocks: the selected block set and the ascending token list must
+    /// be identical, tie-breaking by lowest block index included. (A NaN score
+    /// is not in the fixture: the old kernel returns an empty token list when a
+    /// NaN block is the last one standing, so it has no meaningful reference
+    /// behaviour there; the parallel path skips NaN and keeps the real set.)
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn sparse_index_select_parallel_matches_reference() {
+        let mut c = cfg_at(128, 4, 2, 32, 8, 64);
+        c.compress_ratios = vec![4];
+        c.indexer_top_k = 8;
+        let w = weights(&c, true, 53);
+        let gpu = CudaAttn::new(&c, &w, c.ctx, 64 << 20).expect("CudaAttn::new");
+        let (rank, emit, select) = {
+            let ix = gpu.idx.as_ref().expect("indexer");
+            (
+                ix.rank.as_ref().expect("rank kernel").clone(),
+                ix.emit.as_ref().expect("emit kernel").clone(),
+                ix.select.clone(),
+            )
+        };
+        let stream = gpu.stream.clone();
+        let blocks = 300usize; // more blocks than one rank launch covers thinly
+        let ratio = 4i32;
+        let visible = blocks as i32 * ratio + 3;
+        let nb = blocks as i32;
+        for (case, budget) in [(0u32, 40i32), (1, 1), (2, 299)] {
+            let mut s = 0x9e37_79b9u32 ^ case;
+            for _ in 0..8 {
+                let scores: Vec<f32> = (0..blocks)
+                    .map(|_| {
+                        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                        // Five distinct values over 300 blocks: ties are the
+                        // common case, and 0.0 is a real score, not a hole.
+                        ((s >> 28) % 5) as f32 * 0.25 - 0.5
+                    })
+                    .collect();
+                let mut dsc = stream.clone_htod(&scores).unwrap();
+                let mut dmark = stream.clone_htod(&vec![0i32; blocks]).unwrap();
+                let mut dtok = stream.clone_htod(&vec![0i32; visible as usize]).unwrap();
+                let cfgs = |n: u32| LaunchConfig {
+                    grid_dim: (n, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // Reference: one thread.
+                let mut l = stream.launch_builder(&select);
+                l.arg(&mut dsc)
+                    .arg(&mut dmark)
+                    .arg(&mut dtok)
+                    .arg(&nb)
+                    .arg(&budget)
+                    .arg(&ratio)
+                    .arg(&visible);
+                unsafe { l.launch(cfgs(1)) }.expect("select");
+                let mut rmark = vec![0i32; blocks];
+                let mut rtok = vec![0i32; visible as usize];
+                stream.memcpy_dtoh(&dmark, &mut rmark).unwrap();
+                stream.memcpy_dtoh(&dtok, &mut rtok).unwrap();
+                // Parallel: rank, then emit. Fresh scores, fresh marks.
+                let psc = stream.clone_htod(&scores).unwrap();
+                let mut pmark = stream.clone_htod(&vec![0i32; blocks]).unwrap();
+                let mut ptok = stream.clone_htod(&vec![0i32; visible as usize]).unwrap();
+                let mut l = stream.launch_builder(&rank);
+                l.arg(&psc).arg(&mut pmark).arg(&nb).arg(&budget);
+                unsafe { l.launch(cfgs(blocks.div_ceil(256) as u32)) }.expect("rank");
+                let single = LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut l = stream.launch_builder(&emit);
+                l.arg(&pmark)
+                    .arg(&mut ptok)
+                    .arg(&nb)
+                    .arg(&ratio)
+                    .arg(&visible);
+                unsafe { l.launch(single) }.expect("emit");
+                let mut gmark = vec![0i32; blocks];
+                let mut gtok = vec![0i32; visible as usize];
+                stream.memcpy_dtoh(&pmark, &mut gmark).unwrap();
+                stream.memcpy_dtoh(&ptok, &mut gtok).unwrap();
+                assert_eq!(gmark, rmark, "budget {budget}: selected set");
+                if gtok != rtok {
+                    let i = gtok
+                        .iter()
+                        .zip(&rtok)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    let nz = |v: &Vec<i32>| v.iter().take_while(|&&t| t != 0 || false).count();
+                    println!(
+                        "budget {budget}: token list differs at {i}: par {:?} ref {:?} (len-first-zero {})",
+                        &gtok[i.saturating_sub(4)..(i + 5).min(gtok.len())],
+                        &rtok[i.saturating_sub(4)..(i + 5).min(rtok.len())],
+                        nz(&rtok)
+                    );
+                }
+                assert_eq!(gtok, rtok, "budget {budget}: token list");
+            }
+        }
+    }
+
+    /// Latency of the selection itself at the serve shape: 8192 pooled blocks
+    /// (ctx 65536, ratio 8) and a budget of 64, the scan `laneB` flagged as the
+    /// large-ctx ceiling. Times the old one-thread scan against `idx_rank` +
+    /// `idx_emit`.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn sparse_index_select_latency() {
+        let mut c = cfg_at(128, 4, 2, 32, 8, 65536);
+        c.compress_ratios = vec![8];
+        c.indexer_top_k = 512;
+        let w = weights(&c, true, 59);
+        let gpu = CudaAttn::new(&c, &w, c.ctx, 512 << 20).expect("CudaAttn::new");
+        let (rank, emit, select) = {
+            let ix = gpu.idx.as_ref().expect("indexer");
+            (
+                ix.rank.as_ref().expect("rank kernel").clone(),
+                ix.emit.as_ref().expect("emit kernel").clone(),
+                ix.select.clone(),
+            )
+        };
+        let stream = gpu.stream.clone();
+        let blocks = 8192usize;
+        let budget = 64i32;
+        let ratio = 8i32;
+        let visible = blocks as i32 * ratio;
+        let nb = blocks as i32;
+        let scores: Vec<f32> = (0..blocks)
+            .map(|b| ((b * 2654435761) % 1000) as f32 * 1e-3)
+            .collect();
+        let mut dsc = stream.clone_htod(&scores).unwrap();
+        let mut dmark = stream.clone_htod(&vec![0i32; blocks]).unwrap();
+        let mut dtok = stream.clone_htod(&vec![0i32; visible as usize]).unwrap();
+        let mut pmark = stream.clone_htod(&vec![0i32; blocks]).unwrap();
+        let mut ptok = stream.clone_htod(&vec![0i32; visible as usize]).unwrap();
+        let rcfg = LaunchConfig {
+            grid_dim: (blocks.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let single = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..10 {
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            let mut l = stream.launch_builder(&select);
+            l.arg(&mut dsc)
+                .arg(&mut dmark)
+                .arg(&mut dtok)
+                .arg(&nb)
+                .arg(&budget)
+                .arg(&ratio)
+                .arg(&visible);
+            unsafe { l.launch(single) }.unwrap();
+            stream.synchronize().unwrap();
+            old.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = std::time::Instant::now();
+            let mut l = stream.launch_builder(&rank);
+            l.arg(&dsc).arg(&mut pmark).arg(&nb).arg(&budget);
+            unsafe { l.launch(rcfg) }.unwrap();
+            let mut l = stream.launch_builder(&emit);
+            l.arg(&pmark)
+                .arg(&mut ptok)
+                .arg(&nb)
+                .arg(&ratio)
+                .arg(&visible);
+            unsafe { l.launch(single) }.unwrap();
+            stream.synchronize().unwrap();
+            new.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let om = medians(old);
+        let nm = medians(new);
+        println!(
+            "idx_select {blocks} blocks, budget {budget}: serial {om:.1} us, rank+emit {nm:.1} us, {:.1}x",
+            om / nm
+        );
+        assert!(nm < om);
     }
 
     /// Sparse indexer against the CPU reference: pooled block keys, the top-block

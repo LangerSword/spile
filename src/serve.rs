@@ -426,13 +426,31 @@ fn generate(
         .unwrap_or(600.);
     let mut pos = start;
     let mut logits: Vec<f32> = Vec::new();
-    while pos < prefill_end {
+    // Explicit chunk semantics: `SPILE_PREFILL_CHUNK` > 0 selects the batched
+    // prefill and is its chunk size; unset or 0 keeps the per-token loop. The
+    // chunk path is skipped for an MTP draft (it owns the last token itself,
+    // which would move the snapshot boundary).
+    let prefill_chunk = std::env::var("SPILE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let chunked = prefill_chunk.is_some() && prefill_end > start && st.draft_stats().is_none();
+    if chunked {
         if started.elapsed().as_secs_f64() > max_secs {
-            break;
+            return Err("generation timed out during prefill".into());
         }
-        block::prefill_token(model, tokens[pos], pos, &mut st);
+        block::prefill_tokens(model, &tokens[start..prefill_end], start, &mut st);
         st.check().map_err(|e| e.to_string())?;
-        pos += 1;
+        pos = prefill_end;
+    } else {
+        while pos < prefill_end {
+            if started.elapsed().as_secs_f64() > max_secs {
+                break;
+            }
+            block::prefill_token(model, tokens[pos], pos, &mut st);
+            st.check().map_err(|e| e.to_string())?;
+            pos += 1;
+        }
     }
     if pos == prefill_end {
         // MTP drafts carry state the snapshot does not cover, so they are

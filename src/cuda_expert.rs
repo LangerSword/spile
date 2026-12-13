@@ -49,12 +49,49 @@ const SOURCE: &str = include_str!("cuda_expert.cu");
 /// Where the generated lookup tables are spliced into [`SOURCE`].
 const TABLES: &str = "// __TABLES__";
 
-/// Threads per gate/up and down launch: 16 rows of 16 lanes, one half-warp per
-/// row. The weighted-sum kernel uses [`WSUM`].
-const BLOCK: u32 = 256;
+/// Threads per gate/up and down launch are `rows * 16` (one half-warp per row);
+/// the weighted-sum kernel uses [`WSUM`].
 /// Rows (down) / ff rows (gate+up) that one block covers; must match
 /// `ROWS_PER_BLOCK` in the kernel source.
 const ROWS: usize = 16;
+
+/// Rows per block, and therefore threads (`ROWS * 16`: one half-warp per row).
+///
+/// `SPILE_STAGE_ROWS` sweeps 8 / 16 / 32 for the staging investigation: the
+/// staged prologue amortises one barrier and one copy pass over `rows` decoded
+/// rows, so a wider block means fewer barriers per byte but a longer wait on
+/// the slowest copying warp and half the resident blocks. 16 is the shipped
+/// value; the other two exist to be measured, and every launch sizes its own
+/// grid and block from here so the arms stay comparable.
+fn rows() -> usize {
+    match std::env::var("SPILE_STAGE_ROWS").ok().as_deref() {
+        Some("8") => 8,
+        Some("32") => 32,
+        _ => ROWS,
+    }
+}
+
+/// Slack bytes appended to each shared row stride (`SPILE_STAGE_PAD`, 0 / 4 /
+/// 16). Shared banks repeat every 128 B; the unpadded IQ3 stride at the probe
+/// shape is 784 B = 196 banks, i.e. 16 lanes land on 8 banks (2-way). +4 B makes
+/// the stride odd in banks and spreads all 16 lanes. It costs a 4-word store in
+/// the prologue and nothing in the decode.
+fn stage_pad() -> usize {
+    match std::env::var("SPILE_STAGE_PAD").ok().as_deref() {
+        Some("4") => 4,
+        Some("16") => 16,
+        _ => 0,
+    }
+}
+
+/// `SPILE_STAGE_SYNC=1` picks the per-warp staging arm (each warp copies the row
+/// it decodes, `__syncwarp` only) over the block-wide copy + `__syncthreads`.
+fn stage_sync() -> usize {
+    match std::env::var("SPILE_STAGE_SYNC").ok().as_deref() {
+        Some("1") => 1,
+        _ => 0,
+    }
+}
 /// Threads for the device-side router weighting.
 const WSUM: u32 = 256;
 /// One row is `cols / 32` sub-groups; the kernels index them as i32.
@@ -381,11 +418,13 @@ impl Stage {
         let all = |f: fn(&Meta) -> i32| metas.iter().all(|m| f(m) == f(&first));
         let blk_h = hidden / SUPER;
         let blk_f = ff / SUPER;
+        let rows = rows();
+        let pad = stage_pad();
         let mut stage = Stage::default();
         let want_stage = staging_enabled(cc);
         if want_stage && all(|m| m.gk) && all(|m| m.uk) {
             let (rg, ru) = (blk_h * elem(first.gk), blk_h * elem(first.uk));
-            let smem = ROWS * (rg + ru);
+            let smem = rows * (rg + pad) + rows * (ru + pad);
             if metas
                 .iter()
                 .all(|m| stageable(m.goff, blk_h, m.gk) && stageable(m.uoff, blk_h, m.uk))
@@ -396,8 +435,8 @@ impl Stage {
         }
         if want_stage && all(|m| m.dk) {
             let rd = blk_f * elem(first.dk);
-            if metas.iter().all(|m| stageable(m.doff, blk_f, m.dk)) && ROWS * rd <= SMEM {
-                stage.down = Some((rd, ROWS * rd));
+            if metas.iter().all(|m| stageable(m.doff, blk_f, m.dk)) && rows * (rd + pad) <= SMEM {
+                stage.down = Some((rd, rows * (rd + pad)));
             }
         }
         stage
@@ -462,15 +501,17 @@ fn dispatch(
     let g_groups = (hidden / GROUP) as i32;
     let d_groups = (ff / GROUP) as i32;
     let stage = Stage::of(metas, hidden, ff, shared.cc);
+    let rows = rows();
+    let pad = stage_pad() as i32;
     {
-        // ff rows per expert, 16 rows per block, one grid slice per expert.
+        // ff rows per expert, `rows` rows per block, one grid slice per expert.
         let (func, smem) = match stage.gu {
             Some(_) => (&shared.gu_staged, stage.gu.map_or(0, |s| s.2)),
             None => (&shared.gu, 0),
         };
         let cfg = LaunchConfig {
-            grid_dim: (ff.div_ceil(ROWS) as u32, n as u32, 1),
-            block_dim: (BLOCK, 1, 1),
+            grid_dim: (ff.div_ceil(rows) as u32, n as u32, 1),
+            block_dim: ((rows * 16) as u32, 1, 1),
             shared_mem_bytes: smem as u32,
         };
         let mut launch = stream.launch_builder(func);
@@ -484,7 +525,7 @@ fn dispatch(
         let rg_i = stage.gu.map_or(0, |s| s.0 as i32);
         let ru_i = stage.gu.map_or(0, |s| s.1 as i32);
         if stage.gu.is_some() {
-            launch.arg(&rg_i).arg(&ru_i);
+            launch.arg(&rg_i).arg(&ru_i).arg(&pad);
         }
         // SAFETY: the grid covers every (row, expert) of the batch, `act` holds
         // n * ff floats and `x` holds `hidden`, exactly what the arguments say.
@@ -499,8 +540,8 @@ fn dispatch(
             None => (&shared.down, 0),
         };
         let cfg = LaunchConfig {
-            grid_dim: (hidden.div_ceil(ROWS) as u32, n as u32, 1),
-            block_dim: (BLOCK, 1, 1),
+            grid_dim: (hidden.div_ceil(rows) as u32, n as u32, 1),
+            block_dim: ((rows * 16) as u32, 1, 1),
             shared_mem_bytes: smem as u32,
         };
         let mut launch = stream.launch_builder(func);
@@ -513,7 +554,7 @@ fn dispatch(
             .arg(&d_groups);
         let rd_i = stage.down.map_or(0, |s| s.0 as i32);
         if stage.down.is_some() {
-            launch.arg(&rd_i);
+            launch.arg(&rd_i).arg(&pad);
         }
         // SAFETY: one block per (down row, expert); `act` holds n * ff floats,
         // `y` holds n * hidden.
@@ -1124,7 +1165,11 @@ fn compile(maj: i32, min: i32) -> Result<Ptx, String> {
     let mut last = String::new();
     for arch in [format!("{base}a"), base] {
         let opts = CompileOptions {
-            options: vec![format!("--gpu-architecture={arch}")],
+            options: vec![
+                format!("--gpu-architecture={arch}"),
+                format!("--define-macro=ROWS_PER_BLOCK={}", rows()),
+                format!("--define-macro=STAGE_SYNC={}", stage_sync()),
+            ],
             ..Default::default()
         };
         match compile_ptx_with_opts(&src, opts) {

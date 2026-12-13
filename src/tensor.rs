@@ -352,25 +352,65 @@ fn transpose_token_major(tmp: &[f32], tokens: usize, rows: usize, out: &mut [f32
 /// the same order — so results are bit-identical to looping `dot_row`, not
 /// merely close.
 ///
-/// Types whose kernels fold a scale into each element (Q4_K, Q5_K, Q6_K,
-/// IQ4_XS) or use a different reduction (F32/F16/BF16's eight unrolled
-/// accumulators) are not handled here; `matmul_rows` keeps the `dot_row` loop
-/// for them, which is exact by construction.
+/// Types whose kernels fold a scale into each element (Q4_K, Q5_K, IQ4_XS) or
+/// apply a block scale outside per-16 integer-scale accumulation (Q6_K) do not
+/// share the `hsum(group) * scale` shape, so each gets its own reduction plan
+/// below, mirroring its AVX2 kernel's lane assignment and combine tree. Types
+/// that are not listed (`F32`/`F16`/`BF16`'s eight unrolled accumulators) keep
+/// the `dot_row` loop in `matmul_rows`, which is exact by construction.
 mod lattice {
     use crate::quant::GgmlType;
 
-    /// Values per group the scale is applied to.
+    /// Values per group the scale is applied to for the `Q8_0`/`IQ3_XXS` shape.
     const GROUP: usize = 32;
+
+    /// How `dot_chunk` reduces one decoded row.
+    ///
+    /// Each plan reproduces one `src/quant.rs` AVX2 kernel: the lane each
+    /// product lands in, the order the slices accumulate, and how the lanes are
+    /// combined before the running total is updated.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        /// `dot_q8_0_avx2` / `dot_iq3_xxs_avx2`: one 8-lane acc over a 32-value
+        /// group, `hsum8(acc) * scale` added per group.
+        Group32,
+        /// `dot_iq4_xs_avx2`: per-element `dl`, two accs (elements 0..16 and
+        /// 16..32), `hsum8(acc0 + acc1)` added per 32-value group.
+        Pair32,
+        /// `dot_q4_k_avx2`: affine values already dequantized, acc_lo over the
+        /// low-nibble plane and acc_hi over the high-nibble plane of a 64-value
+        /// group, `hsum8(acc_lo + acc_hi)` added per group.
+        Pair64Add,
+        /// `dot_q5_k_avx2`: same planes but `hsum8(a0) + hsum8(a1)`.
+        Split64,
+        /// `dot_q6_k_avx2`: integer values, a 16-value group scale per group,
+        /// and the block's `d` applied once after all 16 groups.
+        Q6K,
+    }
 
     /// Types with a `dot_row` path this module reproduces exactly.
     pub fn supported(ty: GgmlType) -> bool {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::IQ3_XXS)
+        matches!(
+            ty,
+            GgmlType::Q8_0
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ4_XS
+                | GgmlType::Q4_K
+                | GgmlType::Q5_K
+                | GgmlType::Q6_K
+        )
     }
 
-    /// One decoded weight row: lattice values plus one scale per 32 values.
+    /// One decoded weight row.
+    ///
+    /// `vals` is the per-element value the kernel multiplies `x` by (exact in
+    /// `f32` for every plan); `scales` holds the per-group scale the plan
+    /// applies, and `block_scales` the 256-value block scale `Q6K` defers.
     pub struct Decoded {
         pub vals: Vec<f32>,
         pub scales: Vec<f32>,
+        block_scales: Vec<f32>,
+        kind: Kind,
     }
 
     /// `dot_row`'s eight-lane horizontal sum, in the same tree order:
@@ -382,6 +422,20 @@ mod lattice {
         let s2 = a[2] + a[6];
         let s3 = a[3] + a[7];
         (s0 + s1) + (s2 + s3)
+    }
+
+    /// 6-bit scale/min unpacking of a Q4_K super-block, as in ggml (mirrors
+    /// `quant::get_scale_min_k4`, which is private to that module).
+    #[inline]
+    fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+        if j < 4 {
+            (q[j] & 63, q[j + 4] & 63)
+        } else {
+            (
+                (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+                (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+            )
+        }
     }
 
     /// Scalar group dot: eight lanes accumulated over the group's 8-value
@@ -432,12 +486,15 @@ mod lattice {
             Self {
                 vals: vec![0.0; cols],
                 scales: Vec::new(),
+                block_scales: Vec::new(),
+                kind: Kind::Group32,
             }
         }
 
         /// Fill `vals`/`scales` from one quantized row.
         pub fn decode(&mut self, ty: GgmlType, row: &[u8]) {
             self.scales.clear();
+            self.block_scales.clear();
             match ty {
                 GgmlType::Q8_0 => {
                     let (blocks, _) = row.as_chunks::<34>();
@@ -449,6 +506,7 @@ mod lattice {
                         }
                         self.scales.push(d);
                     }
+                    self.kind = Kind::Group32;
                 }
                 GgmlType::IQ3_XXS => {
                     use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
@@ -478,6 +536,131 @@ mod lattice {
                             self.scales.push(db);
                         }
                     }
+                    self.kind = Kind::Group32;
+                }
+                GgmlType::IQ4_XS => {
+                    use crate::iq_tables::KVALUES_IQ4NL;
+                    let (blocks, _) = row.as_chunks::<136>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d =
+                            half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                        let scales_h = u16::from_le_bytes([block[2], block[3]]);
+                        let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap());
+                        let qs = &block[8..136];
+                        for ib in 0..8usize {
+                            // The kernel builds the f32 scale as
+                            // `float(ls - 32) * d`; multiplication is exact in
+                            // either operand order.
+                            let ls = ((scales_l >> (8 * (ib / 2) + 4 * (ib % 2))) & 0xF) as i32
+                                | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                            self.scales.push((ls - 32) as f32 * d);
+                            let base = b * 256 + ib * 32;
+                            for j in 0..16usize {
+                                self.vals[base + j] =
+                                    KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
+                                self.vals[base + 16 + j] =
+                                    KVALUES_IQ4NL[(qs[ib * 16 + j] >> 4) as usize] as f32;
+                            }
+                        }
+                    }
+                    self.kind = Kind::Pair32;
+                }
+                GgmlType::Q4_K => {
+                    let (blocks, _) = row.as_chunks::<144>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d =
+                            half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                        let dmin =
+                            half::f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+                        let scales = &block[4..16];
+                        let qs = &block[16..144];
+                        let mut is = 0usize;
+                        for (g, j) in (0..256).step_by(64).enumerate() {
+                            let (sc0, m0) = get_scale_min_k4(is, scales);
+                            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+                            let d1 = d * sc0 as f32;
+                            let n1 = dmin * m0 as f32;
+                            let d2 = d * sc1 as f32;
+                            let n2 = dmin * m1 as f32;
+                            let q = &qs[g * 32..g * 32 + 32];
+                            for l in 0..32usize {
+                                self.vals[b * 256 + j + l] = d1 * (q[l] & 0xF) as f32 - n1;
+                                self.vals[b * 256 + j + 32 + l] = d2 * (q[l] >> 4) as f32 - n2;
+                            }
+                            is += 2;
+                        }
+                    }
+                    self.kind = Kind::Pair64Add;
+                }
+                GgmlType::Q5_K => {
+                    let (blocks, _) = row.as_chunks::<176>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d =
+                            half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+                        let dmin =
+                            half::f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+                        let scales = &block[4..16];
+                        let qh = &block[16..48];
+                        let qs = &block[48..176];
+                        let mut is = 0usize;
+                        let (mut u1, mut u2) = (1u8, 2u8);
+                        for (g, j) in (0..256).step_by(64).enumerate() {
+                            let (sc0, m0) = get_scale_min_k4(is, scales);
+                            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+                            let d1 = d * sc0 as f32;
+                            let n1 = dmin * m0 as f32;
+                            let d2 = d * sc1 as f32;
+                            let n2 = dmin * m1 as f32;
+                            let ql = &qs[g * 32..g * 32 + 32];
+                            for l in 0..32usize {
+                                let hi1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+                                let hi2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+                                self.vals[b * 256 + j + l] = d1 * ((ql[l] & 0xF) + hi1) as f32 - n1;
+                                self.vals[b * 256 + j + 32 + l] =
+                                    d2 * ((ql[l] >> 4) + hi2) as f32 - n2;
+                            }
+                            is += 2;
+                            u1 <<= 2;
+                            u2 <<= 2;
+                        }
+                    }
+                    self.kind = Kind::Split64;
+                }
+                GgmlType::Q6_K => {
+                    let (blocks, _) = row.as_chunks::<210>();
+                    for (b, block) in blocks.iter().enumerate() {
+                        let d = half::f16::from_bits(u16::from_le_bytes([block[208], block[209]]))
+                            .to_f32();
+                        self.block_scales.push(d);
+                        let ql_all = &block[0..128];
+                        let qh_all = &block[128..192];
+                        let sc_all = &block[192..208];
+                        for n in 0..2usize {
+                            let ql = &ql_all[n * 64..(n + 1) * 64];
+                            let qh = &qh_all[n * 32..(n + 1) * 32];
+                            let sc = &sc_all[n * 8..(n + 1) * 8];
+                            for l in 0..32usize {
+                                let q1 = ((ql[l] & 0xF) as i32 | ((qh[l] & 3) as i32) << 4) - 32;
+                                let q2 = ((ql[l + 32] & 0xF) as i32
+                                    | (((qh[l] >> 2) & 3) as i32) << 4)
+                                    - 32;
+                                let q3 =
+                                    ((ql[l] >> 4) as i32 | (((qh[l] >> 4) & 3) as i32) << 4) - 32;
+                                let q4 = ((ql[l + 32] >> 4) as i32
+                                    | (((qh[l] >> 6) & 3) as i32) << 4)
+                                    - 32;
+                                let base = b * 256 + n * 128;
+                                self.vals[base + l] = q1 as f32;
+                                self.vals[base + l + 32] = q2 as f32;
+                                self.vals[base + l + 64] = q3 as f32;
+                                self.vals[base + l + 96] = q4 as f32;
+                            }
+                            for &s in sc {
+                                self.scales.push((s as i8) as f32);
+                            }
+                        }
+                    }
+                    self.kind = Kind::Q6K;
                 }
                 _ => unreachable!("lattice::Decoded::decode called for an unsupported type"),
             }
@@ -485,6 +668,17 @@ mod lattice {
 
         /// `slot[t] = dot(row, xs[t])` for every token, in `dot_row`'s order.
         pub fn dot_chunk(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            match self.kind {
+                Kind::Group32 => self.dot_group32(xs, cols, slot),
+                Kind::Pair32 => self.dot_pair32(xs, cols, slot),
+                Kind::Pair64Add => self.dot_pair64_add(xs, cols, slot),
+                Kind::Split64 => self.dot_split64(xs, cols, slot),
+                Kind::Q6K => self.dot_q6k(xs, cols, slot),
+            }
+        }
+
+        /// `Q8_0`/`IQ3_XXS`: `hsum8` over a 32-value group, then the scale.
+        fn dot_group32(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
             let groups = cols / GROUP;
             debug_assert_eq!(self.scales.len(), groups);
             #[cfg(target_arch = "x86_64")]
@@ -513,6 +707,123 @@ mod lattice {
                         }
                     };
                     total += sum * self.scales[g];
+                }
+                *o = total;
+            }
+        }
+
+        /// `IQ4_XS`: per-element `dl`, acc0 over slices 0..2, acc1 over 2..4,
+        /// accumulated over all eight groups of a 256-value block, then
+        /// `hsum8(acc0 + acc1)` once per block.
+        fn dot_pair32(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            let blocks = cols / 256;
+            debug_assert_eq!(self.scales.len(), blocks * 8);
+            for (t, o) in slot.iter_mut().enumerate() {
+                let x = &xs[t * cols..(t + 1) * cols];
+                let mut total = 0.0f32;
+                for b in 0..blocks {
+                    let mut a0 = [0.0f32; 8];
+                    let mut a1 = [0.0f32; 8];
+                    for g in 0..8 {
+                        let base = b * 256 + g * GROUP;
+                        let v = &self.vals[base..base + GROUP];
+                        let xg = &x[base..base + GROUP];
+                        let s = self.scales[b * 8 + g];
+                        for c in 0..2 {
+                            for k in 0..8 {
+                                a0[k] += (v[c * 8 + k] * s) * xg[c * 8 + k];
+                            }
+                        }
+                        for c in 2..4 {
+                            for k in 0..8 {
+                                a1[k] += (v[c * 8 + k] * s) * xg[c * 8 + k];
+                            }
+                        }
+                    }
+                    let mut lanes = [0.0f32; 8];
+                    for k in 0..8 {
+                        lanes[k] = a0[k] + a1[k];
+                    }
+                    total += hsum8(&lanes);
+                }
+                *o = total;
+            }
+        }
+
+        /// `Q4_K`: affine values already folded; acc_lo over the low-nibble
+        /// plane, acc_hi over the high-nibble plane of a 64-value group, then
+        /// `hsum8(acc_lo + acc_hi)`.
+        fn dot_pair64_add(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            let groups = cols / 64;
+            for (t, o) in slot.iter_mut().enumerate() {
+                let x = &xs[t * cols..(t + 1) * cols];
+                let mut total = 0.0f32;
+                for g in 0..groups {
+                    let v = &self.vals[g * 64..(g + 1) * 64];
+                    let xg = &x[g * 64..(g + 1) * 64];
+                    let mut a_lo = [0.0f32; 8];
+                    let mut a_hi = [0.0f32; 8];
+                    for c in 0..4 {
+                        for k in 0..8 {
+                            a_lo[k] += v[c * 8 + k] * xg[c * 8 + k];
+                            a_hi[k] += v[32 + c * 8 + k] * xg[32 + c * 8 + k];
+                        }
+                    }
+                    let mut lanes = [0.0f32; 8];
+                    for k in 0..8 {
+                        lanes[k] = a_lo[k] + a_hi[k];
+                    }
+                    total += hsum8(&lanes);
+                }
+                *o = total;
+            }
+        }
+
+        /// `Q5_K`: same values as Q4_K but `hsum8(a0) + hsum8(a1)` per group.
+        fn dot_split64(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            let groups = cols / 64;
+            for (t, o) in slot.iter_mut().enumerate() {
+                let x = &xs[t * cols..(t + 1) * cols];
+                let mut total = 0.0f32;
+                for g in 0..groups {
+                    let v = &self.vals[g * 64..(g + 1) * 64];
+                    let xg = &x[g * 64..(g + 1) * 64];
+                    let mut a0 = [0.0f32; 8];
+                    let mut a1 = [0.0f32; 8];
+                    for c in 0..4 {
+                        for k in 0..8 {
+                            a0[k] += v[c * 8 + k] * xg[c * 8 + k];
+                            a1[k] += v[32 + c * 8 + k] * xg[32 + c * 8 + k];
+                        }
+                    }
+                    total += hsum8(&a0) + hsum8(&a1);
+                }
+                *o = total;
+            }
+        }
+
+        /// `Q6_K`: 16-value integer groups, `sc * hsum8` accumulated over the
+        /// block's 16 groups, then the block `d` applied once.
+        fn dot_q6k(&self, xs: &[f32], cols: usize, slot: &mut [f32]) {
+            let blocks = cols / 256;
+            debug_assert_eq!(self.scales.len(), blocks * 16);
+            debug_assert_eq!(self.block_scales.len(), blocks);
+            for (t, o) in slot.iter_mut().enumerate() {
+                let x = &xs[t * cols..(t + 1) * cols];
+                let mut total = 0.0f32;
+                for b in 0..blocks {
+                    let mut acc = 0.0f32;
+                    for j in 0..16 {
+                        let base = b * 256 + j * 16;
+                        let mut lanes = [0.0f32; 8];
+                        for c in 0..2 {
+                            for k in 0..8 {
+                                lanes[k] += self.vals[base + c * 8 + k] * x[base + c * 8 + k];
+                            }
+                        }
+                        acc += self.scales[b * 16 + j] * hsum8(&lanes);
+                    }
+                    total += self.block_scales[b] * acc;
                 }
                 *o = total;
             }
@@ -692,6 +1003,7 @@ mod tests {
         for (ty, seed) in [
             (GgmlType::IQ3_XXS, 7u32),
             (GgmlType::Q8_0, 11),
+            (GgmlType::Q4_K, 12),
             (GgmlType::Q5_K, 13),
             (GgmlType::Q6_K, 17),
             (GgmlType::IQ4_XS, 19),
@@ -728,7 +1040,14 @@ mod tests {
     #[test]
     fn lattice_matches_dot_row() {
         let cols = 512usize;
-        for (ty, seed) in [(GgmlType::IQ3_XXS, 29u32), (GgmlType::Q8_0, 31)] {
+        for (ty, seed) in [
+            (GgmlType::IQ3_XXS, 29u32),
+            (GgmlType::Q8_0, 31),
+            (GgmlType::IQ4_XS, 37),
+            (GgmlType::Q4_K, 41),
+            (GgmlType::Q5_K, 43),
+            (GgmlType::Q6_K, 47),
+        ] {
             assert!(lattice::supported(ty));
             let (be, bb) = ty.block();
             let row_bytes = (cols / be) * bb;
