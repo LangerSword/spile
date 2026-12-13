@@ -1,6 +1,6 @@
 //! Batched SwiGLU for routed experts on CUDA (feature `cuda`).
 //!
-//! The wave-5 wiring built one [`CudaContext`] per resident expert and paid a
+//! The wave-5 wiring built one `CudaContext` per resident expert and paid a
 //! host->device copy, two launches, a full `synchronize` and a fresh dial
 //! vector per expert per token. On a 4 GB part that was 15-30% slower than the
 //! CPU experts even though it was numerically identical. This module replaces
@@ -36,10 +36,7 @@
 use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use crate::quant::GgmlType;
 use crate::tensor::Qt;
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,44 +52,96 @@ const TABLES: &str = "// __TABLES__";
 /// `ROWS_PER_BLOCK` in the kernel source.
 const ROWS: usize = 16;
 
-/// Rows per block, and therefore threads (`ROWS * 16`: one half-warp per row).
+/// The shape/tuning knobs that decide which staging arm a launch takes.
 ///
-/// `SPILE_STAGE_ROWS` sweeps 8 / 16 / 32 for the staging investigation: the
-/// staged prologue amortises one barrier and one copy pass over `rows` decoded
-/// rows, so a wider block means fewer barriers per byte but a longer wait on
-/// the slowest copying warp and half the resident blocks. 16 is the shipped
-/// value; the other two exist to be measured, and every launch sizes its own
-/// grid and block from here so the arms stay comparable.
-fn rows() -> usize {
-    match std::env::var("SPILE_STAGE_ROWS").ok().as_deref() {
-        Some("8") => 8,
-        Some("32") => 32,
-        _ => ROWS,
-    }
+/// These used to be read from the environment inside `rows()`, `stage_pad()`,
+/// `staging_enabled()` and `Stage::of` — that is five `var` calls (one of them
+/// allocating a `String`) *per dispatch*, and a routed layer dispatches about
+/// 40 times per token. They cannot change under a single process, so they are
+/// resolved once when the shared device state is built and carried in
+/// [`Shared`].
+#[derive(Clone, Copy)]
+struct StageCfg {
+    /// Rows one block covers, and therefore threads (`rows * 16`: one
+    /// half-warp per row).
+    ///
+    /// `SPILE_STAGE_ROWS` sweeps 8 / 16 / 32 for the staging investigation: the
+    /// staged prologue amortises one barrier and one copy pass over `rows`
+    /// decoded rows, so a wider block means fewer barriers per byte but a
+    /// longer wait on the slowest copying warp and half the resident blocks. 16
+    /// is the shipped value; the other two exist to be measured, and every
+    /// launch sizes its own grid and block from here so the arms stay
+    /// comparable.
+    rows: usize,
+    /// Slack bytes appended to each shared row stride (`SPILE_STAGE_PAD`, 0 / 4
+    /// / 16). Shared banks repeat every 128 B; the unpadded IQ3 stride at the
+    /// probe shape is 784 B = 196 banks, i.e. 16 lanes land on 8 banks (2-way),
+    /// and the IQ4 up stride is 1088 B = 272 banks, i.e. 8-way. +4 B makes both
+    /// strides odd in banks and spreads the lanes. Measured on both boxes: pad
+    /// 4 beats pad 0 on every paired run (sm_86 487.9 -> 475.3 us, sm_120 143.4
+    /// -> 142.4 us), so 4 is the default; it costs a 4-word store in the
+    /// prologue and nothing in the decode. `SPILE_STAGE_PAD=0|16` still selects
+    /// the other two points.
+    pad: usize,
+    /// Source-level `STAGE_SYNC`: `SPILE_STAGE_SYNC=1` picks the per-warp
+    /// staging arm (each warp copies the row it decodes, `__syncwarp` only)
+    /// over the block-wide copy + `__syncthreads`. Compiled in, so it is also
+    /// part of the module cache key.
+    sync: usize,
+    /// Whether staging is enabled at all on this device (`SPILE_CUDA_STAGE`
+    /// override, else major >= 12).
+    stage: bool,
+    /// Stage the gate/up launches (`SPILE_STAGE_WHICH` is not `down`).
+    want_gu: bool,
+    /// Stage the down launch (`SPILE_STAGE_WHICH` is `down` or `both`).
+    want_down: bool,
 }
 
-/// Slack bytes appended to each shared row stride (`SPILE_STAGE_PAD`, 0 / 4 /
-/// 16). Shared banks repeat every 128 B; the unpadded IQ3 stride at the probe
-/// shape is 784 B = 196 banks, i.e. 16 lanes land on 8 banks (2-way), and the
-/// IQ4 up stride is 1088 B = 272 banks, i.e. 8-way. +4 B makes both strides odd
-/// in banks and spreads the lanes. Measured on both boxes: pad 4 beats pad 0 on
-/// every paired run (sm_86 487.9 -> 475.3 us, sm_120 143.4 -> 142.4 us), so 4 is
-/// the default; it costs a 4-word store in the prologue and nothing in the
-/// decode. `SPILE_STAGE_PAD=0|16` still selects the other two points.
-fn stage_pad() -> usize {
-    match std::env::var("SPILE_STAGE_PAD").ok().as_deref() {
-        Some("0") => 0,
-        Some("16") => 16,
-        _ => 4,
-    }
-}
-
-/// `SPILE_STAGE_SYNC=1` picks the per-warp staging arm (each warp copies the row
-/// it decodes, `__syncwarp` only) over the block-wide copy + `__syncthreads`.
-fn stage_sync() -> usize {
-    match std::env::var("SPILE_STAGE_SYNC").ok().as_deref() {
-        Some("1") => 1,
-        _ => 0,
+impl StageCfg {
+    /// Read every knob once. `cc` picks the staging default.
+    ///
+    /// `SPILE_CUDA_STAGE` overrides the per-architecture default: `0` forces the
+    /// byte-load arm, `1` forces staging, anything else (or unset) takes the
+    /// default. Measured per box: staging is 1.39x faster on sm_120 (RTX 5060,
+    /// 156.5 -> 135.7 us top-8) and 11% *slower* on sm_86 (RTX 3050, 682 ->
+    /// 757 us), so the default is on for major >= 12 only and the 3050 keeps
+    /// the arm it wins.
+    fn read(cc: (i32, i32)) -> Self {
+        let rows = match std::env::var("SPILE_STAGE_ROWS").ok().as_deref() {
+            Some("8") => 8,
+            Some("32") => 32,
+            _ => ROWS,
+        };
+        let pad = match std::env::var("SPILE_STAGE_PAD").ok().as_deref() {
+            Some("0") => 0,
+            Some("16") => 16,
+            _ => 4,
+        };
+        let sync = match std::env::var("SPILE_STAGE_SYNC").ok().as_deref() {
+            Some("1") => 1,
+            _ => 0,
+        };
+        let stage = match std::env::var("SPILE_CUDA_STAGE").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => cc.0 >= 12,
+        };
+        // Which launches stage. Default is gate/up only: the down window is
+        // small (4.3 KiB at the probe shape) so its prologue is nearly all
+        // barrier -- measured on sm_86, staging down as well costs 3.7%
+        // (all_pad4 480.4 us vs gu-only 462.8 us mean of three interleaved
+        // runs) and on sm_120 ~1%. `SPILE_STAGE_WHICH=down|both` stages the
+        // others; `gu` (the default) and `down` exist so a measurement can say
+        // which launch a loss belongs to.
+        let which = std::env::var("SPILE_STAGE_WHICH").unwrap_or_else(|_| "gu".into());
+        Self {
+            rows,
+            pad,
+            sync,
+            stage,
+            want_gu: which != "down",
+            want_down: which == "down" || which == "both",
+        }
     }
 }
 /// Threads for the device-side router weighting.
@@ -302,8 +351,8 @@ impl Buffers {
 /// Everything that must exist exactly once per process.
 struct Shared {
     stream: Arc<CudaStream>,
-    /// `(major, minor)` of the bound device; [`Stage`] keys its default on it.
-    cc: (i32, i32),
+    /// The staging knobs, read once here instead of per dispatch.
+    cfg: StageCfg,
     gu: CudaFunction,
     down: CudaFunction,
     /// Same arithmetic, weights decoded out of a staged shared-memory window.
@@ -316,13 +365,25 @@ struct Shared {
 
 impl Shared {
     fn new() -> Result<Self, String> {
-        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
+        // One device for the whole process; the expert kernels live on its
+        // default stream, as they always have.
+        let shared = crate::cuda_common::shared()?;
+        let ctx = &shared.ctx;
+        let (maj, min) = shared.cc;
+        // Every knob the dispatch path used to re-read on each launch, resolved
+        // once. `rows`/`sync` are compiled in, so they key the module cache.
+        let cfg = StageCfg::read(shared.cc);
         let stream = ctx.default_stream();
-        let (maj, min) = capability(&ctx);
-        let (image, compiled) = ptx_image(maj, min)?;
-        let module = ctx
-            .load_module(Ptx::from_binary(image))
-            .map_err(|e| format!("CUDA load: {e}"))?;
+        let (module, compiled) = crate::cuda_common::module_cached(
+            source(),
+            ctx,
+            shared.cc,
+            &[
+                format!("--define-macro=ROWS_PER_BLOCK={}", cfg.rows),
+                format!("--define-macro=STAGE_SYNC={}", cfg.sync),
+            ],
+            &crate::cuda_common::archs(shared.cc),
+        )?;
         let load = |name: &str| {
             module
                 .load_function(name)
@@ -346,7 +407,7 @@ impl Shared {
 
         Ok(Self {
             stream: stream.clone(),
-            cc: (maj, min),
+            cfg,
             gu,
             down,
             gu_staged,
@@ -368,19 +429,6 @@ fn shared() -> Result<Arc<Shared>, String> {
 
 /// Shared memory a staged launch may ask for without an opt-in attribute.
 const SMEM: usize = 48 * 1024;
-
-/// `SPILE_CUDA_STAGE` overrides the per-architecture default below: `0` forces
-/// the byte-load arm, `1` forces staging, anything else (or unset) takes the
-/// default. Measured per box: staging is 1.39x faster on sm_120 (RTX 5060,
-/// 156.5 -> 135.7 us top-8) and 11% *slower* on sm_86 (RTX 3050, 682 -> 757 us),
-/// so the default is on for major >= 12 only and the 3050 keeps the arm it wins.
-fn staging_enabled(cc: (i32, i32)) -> bool {
-    match std::env::var("SPILE_CUDA_STAGE").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => cc.0 >= 12,
-    }
-}
 
 /// Packed bytes of one 256-value super-block for a kernel arm.
 fn elem(kind: i32) -> usize {
@@ -416,25 +464,18 @@ impl Stage {
     /// Decide per launch. Staging needs one uniform kernel arm across the batch
     /// (the staged copy has a single block size) and a window inside [`SMEM`],
     /// so a mixed-kind or oversized batch silently keeps the global kernels.
-    fn of(metas: &[Meta], hidden: usize, ff: usize, cc: (i32, i32)) -> Self {
+    fn of(metas: &[Meta], hidden: usize, ff: usize, cfg: &StageCfg) -> Self {
         let first = metas[0];
         let all = |f: fn(&Meta) -> i32| metas.iter().all(|m| f(m) == f(&first));
         let blk_h = hidden / SUPER;
         let blk_f = ff / SUPER;
-        let rows = rows();
-        let pad = stage_pad();
+        let rows = cfg.rows;
+        let pad = cfg.pad;
         let mut stage = Stage::default();
-        let want_stage = staging_enabled(cc);
-        // Which launches stage. Default is gate/up only: the down window is
-        // small (4.3 KiB at the probe shape) so its prologue is nearly all
-        // barrier -- measured on sm_86, staging down as well costs 3.7%
-        // (all_pad4 480.4 us vs gu-only 462.8 us mean of three interleaved
-        // runs) and on sm_120 ~1%. `SPILE_STAGE_WHICH=down|both` stages the
-        // others; `gu` (the default) and `down` exist so a measurement can say
-        // which launch a loss belongs to.
-        let which = std::env::var("SPILE_STAGE_WHICH").unwrap_or_else(|_| "gu".into());
-        let want_gu = want_stage && which != "down";
-        let want_down = want_stage && (which == "down" || which == "both");
+        let want_gu = cfg.stage && cfg.want_gu;
+        let want_down = cfg.stage && cfg.want_down;
+        // Which launches stage: `cfg.want_gu` / `cfg.want_down` carry the
+        // `SPILE_STAGE_WHICH` choice, already intersected with `cfg.stage`.
         if want_gu && all(|m| m.gk) && all(|m| m.uk) {
             let (rg, ru) = (blk_h * elem(first.gk), blk_h * elem(first.uk));
             let smem = rows * (rg + pad) + rows * (ru + pad);
@@ -513,9 +554,9 @@ fn dispatch(
     let n_i = n as i32;
     let g_groups = (hidden / GROUP) as i32;
     let d_groups = (ff / GROUP) as i32;
-    let stage = Stage::of(metas, hidden, ff, shared.cc);
-    let rows = rows();
-    let pad = stage_pad() as i32;
+    let stage = Stage::of(metas, hidden, ff, &shared.cfg);
+    let rows = shared.cfg.rows;
+    let pad = shared.cfg.pad as i32;
     {
         // ff rows per expert, `rows` rows per block, one grid slice per expert.
         let (func, smem) = match stage.gu {
@@ -970,7 +1011,7 @@ impl CudaExpertRegistry {
             metas.push(meta);
         }
         let weights: Vec<f32> = picks.iter().map(|p| p.1).collect();
-        if Stage::of(&metas, hidden, ff, self.shared.cc).gu.is_some() {
+        if Stage::of(&metas, hidden, ff, &self.shared.cfg).gu.is_some() {
             self.stats.staged += 1;
         }
         match dispatch(&self.shared, &metas, &weights, hidden, ff, x) {
@@ -1120,19 +1161,18 @@ impl CudaExpertRegistry {
     }
 }
 
-/// The device's compute capability, used to pick an NVRTC arch.
-fn capability(ctx: &Arc<CudaContext>) -> (i32, i32) {
-    use cudarc::driver::sys::CUdevice_attribute as A;
-    let read = |a: A| ctx.attribute(a).unwrap_or(0);
-    (
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
-    )
-}
-
 /// The kernel source with the `spile::iq_tables` constants spliced in, so the
 /// device and the CPU decode identical tables.
-fn source() -> String {
+///
+/// Built once and kept for the life of the process: the shared module cache
+/// keys on the source's address and length, so a fresh `String` per call would
+/// miss the cache (and re-run the splice) every time.
+fn source() -> &'static str {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(build_source)
+}
+
+fn build_source() -> String {
     use std::fmt::Write as _;
     let mut tables = String::with_capacity(8 * 1024);
 
@@ -1168,55 +1208,6 @@ fn source() -> String {
 
     SOURCE.replacen(TABLES, &tables, 1)
 }
-
-/// Compile the kernels for this device. `compute_XXa` exists for architectures
-/// with an accelerated variant (90a, 120a); fall back to the plain arch when
-/// NVRTC will not take the suffix, then to NVRTC's own default.
-fn compile(maj: i32, min: i32) -> Result<Ptx, String> {
-    let src = source();
-    let base = format!("compute_{maj}{min}");
-    let mut last = String::new();
-    for arch in [format!("{base}a"), base] {
-        let opts = CompileOptions {
-            options: vec![
-                format!("--gpu-architecture={arch}"),
-                format!("--define-macro=ROWS_PER_BLOCK={}", rows()),
-                format!("--define-macro=STAGE_SYNC={}", stage_sync()),
-            ],
-            ..Default::default()
-        };
-        match compile_ptx_with_opts(&src, opts) {
-            Ok(ptx) => return Ok(ptx),
-            Err(e) => last = format!("{arch}: {e}"),
-        }
-    }
-    compile_ptx_with_opts(&src, CompileOptions::default())
-        .map_err(|e| format!("NVRTC: {last}; default: {e}"))
-}
-
-/// The PTX image for `(maj, min)`, plus how long the compile took when this
-/// call is the one that did it.
-fn ptx_image(maj: i32, min: i32) -> Result<(Vec<u8>, Option<f64>), String> {
-    if let Some(((m, n), bytes)) = &*PTX.lock().map_err(|_| "PTX cache poisoned")? {
-        if (*m, *n) == (maj, min) {
-            return Ok((bytes.clone(), None));
-        }
-    }
-    let start = std::time::Instant::now();
-    let ptx = compile(maj, min)?;
-    let ms = start.elapsed().as_secs_f64() * 1e3;
-    let bytes = ptx
-        .as_bytes()
-        .ok_or("NVRTC: compiled PTX has no image")?
-        .to_vec();
-    *PTX.lock().map_err(|_| "PTX cache poisoned")? = Some(((maj, min), bytes.clone()));
-    Ok((bytes, Some(ms)))
-}
-
-/// One PTX image per architecture: NVRTC is the expensive half, and the whole
-/// process now shares one module anyway.
-type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
-static PTX: PtxCache = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 mod tests {

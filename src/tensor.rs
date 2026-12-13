@@ -355,10 +355,13 @@ fn transpose_token_major(tmp: &[f32], tokens: usize, rows: usize, out: &mut [f32
 /// Types whose kernels fold a scale into each element (Q4_K, Q5_K, IQ4_XS) or
 /// apply a block scale outside per-16 integer-scale accumulation (Q6_K) do not
 /// share the `hsum(group) * scale` shape, so each gets its own reduction plan
-/// below, mirroring its AVX2 kernel's lane assignment and combine tree. Types
-/// that are not listed (`F32`/`F16`/`BF16`'s eight unrolled accumulators) keep
+/// below, mirroring its AVX2 kernel's lane assignment and combine tree.
+/// Types that are not listed (`F32`/`F16`/`BF16`'s eight unrolled accumulators) keep
 /// the `dot_row` loop in `matmul_rows`, which is exact by construction.
-mod lattice {
+///
+/// `quant::dot_row`'s portable path calls into here too (`quant::dot_row_scalar`),
+/// so this module is the single decoder for these six types on every host.
+pub(crate) mod lattice {
     use crate::quant::GgmlType;
 
     /// Values per group the scale is applied to for the `Q8_0`/`IQ3_XXS` shape.

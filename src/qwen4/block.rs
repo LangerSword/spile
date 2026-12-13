@@ -27,6 +27,7 @@
 //!   the decoder layers plus the lm head.
 
 use crate::cache::ExpertCache;
+use crate::config::Config;
 use crate::qwen4::{attention, deltanet, hc, moe, ple, Hc, LayerKind, Qwen4Config, Qwen4Model};
 
 use std::sync::{Mutex, OnceLock};
@@ -140,6 +141,10 @@ pub struct ModelState {
     hc_gpu: Option<Vec<Option<HcGpu>>>,
     /// The PLE short-convolution history.
     ple_conv: ple::PleConvState,
+    /// The startup environment this state was built under: the chunk size, the
+    /// profiling switch and the placement budgets all come from here, so no
+    /// path below reads `std::env` (see [`crate::config`]).
+    config: Config,
 }
 
 /// One layer's restorable state inside a [`StateSnapshot`].
@@ -208,6 +213,17 @@ fn place_hc(dev: &crate::cuda::CudaDevice, hc: &Hc, budget: &mut usize) -> Resul
 impl ModelState {
     pub fn reused_prefixes(&self) -> usize {
         self.reused
+    }
+    /// The environment this state was built under.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    /// Attach the startup [`Config`]: the prefill chunk, the profiling switch
+    /// and the hyper-connection budget are read from it instead of the
+    /// environment.
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
     }
     pub fn enable_mtp(&mut self, model: &Qwen4Model, half: bool) -> Result<(), &'static str> {
         if !self.tokens.is_empty() {
@@ -477,19 +493,15 @@ impl ModelState {
         hc::mix(cfg, hc, stream)
     }
 
-    /// Attempt the hyper-connection placement once, reading `SPILE_CUDA_HC_MB`.
-    /// Absent or unparsable leaves every site on the CPU (the default).
+    /// Attempt the hyper-connection placement once, from the startup
+    /// [`Config`]'s `SPILE_CUDA_HC_MB`. Absent or unparsable leaves every site
+    /// on the CPU (the default).
     #[cfg(feature = "cuda")]
     fn ensure_hc_gpu(&mut self, model: &Qwen4Model) {
         if self.hc_gpu.is_some() {
             return;
         }
-        let budget = std::env::var("SPILE_CUDA_HC_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|mb| mb.checked_mul(1 << 20))
-            .filter(|&b| b > 0);
-        match budget {
+        match self.config.cuda_hc_mb.bytes() {
             Some(bytes) => {
                 if let Err(e) = self.offload_cuda_hc(model, bytes) {
                     eprintln!("CUDA hc placement unavailable: {e}");
@@ -571,6 +583,7 @@ impl ModelState {
             #[cfg(feature = "cuda")]
             hc_gpu: None,
             ple_conv: ple::PleConvState::new(cfg),
+            config: Config::default(),
         }
     }
 
@@ -807,16 +820,12 @@ pub fn prefill_tokens_with(
         model.layers.len().saturating_sub(cfg.n_nextn),
         "the state belongs to another model"
     );
-    let chunk = std::env::var("SPILE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(PREFILL_CHUNK);
+    let chunk = st.config.prefill_chunk.unwrap_or(PREFILL_CHUNK);
     let hidden = cfg.hidden;
     let hc_dim = cfg.hc_count * hidden;
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
     let window = cfg.ple_ngram.max(1);
-    let prof = std::env::var_os("SPILE_PROFILE").is_some();
+    let prof = st.config.profile;
     // A speculative first-block prefix belongs to a projecting step; prefill
     // never projects, so it is dropped (it is only a saved recomputation).
     st.prefix = None;
@@ -989,7 +998,7 @@ fn step(
 
     // 1. The token embedding row, one full copy per hyper-connection stream
     //    (the reference's `hidden_states.repeat(1, 1, hc_count)`).
-    let prof = std::env::var_os("SPILE_PROFILE").is_some();
+    let prof = st.config.profile;
     // Sub-phase timers: local accumulators folded into the statics once per
     // forward, so the shared mutex is taken once and not once per block.
     let mut sub = [0.0f64; SUB_SLOTS];

@@ -12,7 +12,6 @@ use crate::tensor::Qt;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use std::sync::Arc;
 
 /// The kernel source, embedded so the binary is self-contained.
@@ -90,37 +89,38 @@ pub struct CudaDevice {
 
 impl CudaDevice {
     pub fn open() -> Result<Self, String> {
-        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
-        // Capture-safe: every head's buffers live on its own created stream and
-        // none is shared, so cudarc's per-slice event tracking buys nothing and
-        // costs the graph path: each captured launch would carry a wait on an
-        // event recorded before `begin_capture`, which the driver rejects with
-        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION. Same call cudarc's own graph
-        // test makes before capturing.
-        // SAFETY: single owner per buffer (see above).
-        unsafe { ctx.disable_event_tracking() };
-        let (maj, min) = capability(&ctx);
+        // One device for the whole process ([`cuda_common::shared`]) and one
+        // loaded copy of the matvec image, no matter how many heads are built:
+        // placing one projection per tensor used to pay a full NVRTC compile
+        // each time.
+        let shared = crate::cuda_common::shared()?;
+        let (maj, min) = shared.cc;
         let t = std::time::Instant::now();
-        let module = ctx
-            .load_module(compile(maj, min)?)
-            .map_err(|e| format!("CUDA load: {e}"))?;
+        let (module, compiled) = crate::cuda_common::module_cached(
+            SOURCE,
+            &shared.ctx,
+            shared.cc,
+            &extra_opts(),
+            &arch_candidates(maj, min),
+        )?;
         if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
-            eprintln!(
-                "CUDA: {name} (sm_{maj}{min}), NVRTC {:.0} ms",
-                t.elapsed().as_secs_f64() * 1e3
-            );
+            let name = shared
+                .ctx
+                .name()
+                .unwrap_or_else(|_| "unknown CUDA device".into());
+            let ms = compiled.unwrap_or_else(|| t.elapsed().as_secs_f64() * 1e3);
+            eprintln!("CUDA: {name} (sm_{maj}{min}), NVRTC {ms:.0} ms");
         }
-        Ok(Self { ctx, module })
+        Ok(Self {
+            ctx: shared.ctx.clone(),
+            module,
+        })
     }
 
     /// A resident projection on this device: weights uploaded once, its own
     /// created (non-blocking, graph-capturable) stream.
     pub fn head(&self, w: &Qt, budget: usize) -> Result<CudaHead, String> {
-        let stream = self
-            .ctx
-            .new_stream()
-            .map_err(|e| format!("CUDA stream: {e}"))?;
+        let stream = crate::cuda_common::make_stream(&self.ctx)?;
         CudaHead::build(stream, self.module.clone(), w, budget)
     }
 }
@@ -164,13 +164,12 @@ impl CudaHead {
         // kernel still runs. Measured SLOWER than generic on RTX 5060
         // (135.0 vs 100.3 us at 4096x2048, standalone probe), so it stays
         // opt-in via SPILE_Q8_FAST until a variant actually wins.
-        let func_q8 =
-            if kind == 3 && cols.is_multiple_of(256) && std::env::var_os("SPILE_Q8_FAST").is_some()
-            {
-                module.load_function("spile_matvec_q8").ok()
-            } else {
-                None
-            };
+        let opts = matvec_opts();
+        let func_q8 = if kind == 3 && cols.is_multiple_of(256) && opts.fast {
+            module.load_function("spile_matvec_q8").ok()
+        } else {
+            None
+        };
         // Row-staged Q8_0 path: the selected default for shapes where a whole
         // row is 16-byte strided (the 248320x2048 head's 2176-byte rows) and 8
         // rows of staging fit the 48 KiB default dynamic-shared limit. The
@@ -181,7 +180,7 @@ impl CudaHead {
             && cols.is_multiple_of(256)
             && (row_bytes as usize).is_multiple_of(16)
             && row_bytes as usize * 8 <= 48 << 10
-            && std::env::var_os("SPILE_Q8_BYTE").is_none()
+            && !opts.byte
         {
             module.load_function("spile_matvec_q8_rows").ok()
         } else {
@@ -335,14 +334,34 @@ impl CudaHead {
     }
 }
 
-/// The device's compute capability, used to pick an NVRTC arch.
-fn capability(ctx: &Arc<CudaContext>) -> (i32, i32) {
-    use cudarc::driver::sys::CUdevice_attribute as A;
-    let read = |a: A| ctx.attribute(a).unwrap_or(0);
-    (
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
-    )
+/// Which matvec specializations to bind, resolved once per construction site.
+///
+/// `SPILE_Q8_FAST` opts into the `spile_matvec_q8` symbol (measured slower on
+/// the 5060, kept for the sweep) and `SPILE_Q8_BYTE` forces the byte-at-a-time
+/// kernels for an A/B measurement. Both are read once per process in a shipped
+/// build; under `cfg(test)` they are read per call, because the tests flip them
+/// between cases inside one process.
+#[derive(Clone, Copy)]
+struct MatvecOpts {
+    fast: bool,
+    byte: bool,
+}
+
+#[cfg(not(test))]
+fn matvec_opts() -> MatvecOpts {
+    static OPTS: std::sync::OnceLock<MatvecOpts> = std::sync::OnceLock::new();
+    *OPTS.get_or_init(|| MatvecOpts {
+        fast: std::env::var_os("SPILE_Q8_FAST").is_some(),
+        byte: std::env::var_os("SPILE_Q8_BYTE").is_some(),
+    })
+}
+
+#[cfg(test)]
+fn matvec_opts() -> MatvecOpts {
+    MatvecOpts {
+        fast: std::env::var_os("SPILE_Q8_FAST").is_some(),
+        byte: std::env::var_os("SPILE_Q8_BYTE").is_some(),
+    }
 }
 
 /// Extra NVRTC options, for the codegen sweep: whitespace-separated tokens in
@@ -373,28 +392,6 @@ fn arch_candidates(maj: i32, min: i32) -> Vec<String> {
         return vec![a];
     }
     vec![format!("{base}a"), base]
-}
-
-/// Compile the kernel for this device.
-fn compile(maj: i32, min: i32) -> Result<cudarc::nvrtc::Ptx, String> {
-    let extra = extra_opts();
-    let mut last = String::new();
-    for arch in arch_candidates(maj, min) {
-        let mut options = vec![format!("--gpu-architecture={arch}")];
-        options.extend(extra.iter().cloned());
-        let opts = CompileOptions {
-            options,
-            ..Default::default()
-        };
-        match compile_ptx_with_opts(SOURCE, opts) {
-            Ok(ptx) => return Ok(ptx),
-            Err(e) => last = format!("{arch}: {e}"),
-        }
-    }
-    // Last resort: let NVRTC choose, so a driver newer than the runtime's arch
-    // table still has a path onto the GPU.
-    compile_ptx_with_opts(SOURCE, CompileOptions::default())
-        .map_err(|e| format!("NVRTC: {last}; default: {e}"))
 }
 
 /// A well-formed Q8_0 tensor: constant per-block scale, in-range quants, so

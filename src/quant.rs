@@ -293,9 +293,8 @@ pub fn dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     }
 }
 
-/// Whole-row dot: uses AVX2 kernels when the CPU has them, else the scalar
-/// block loop. `row` is one row of a tensor of type `ty`; `x` has one value
-/// per column.
+/// Whole-row dot: uses AVX2 kernels when the CPU has them, else [`dot_row_scalar`].
+/// `row` is one row of a tensor of type `ty`; `x` has one value per column.
 pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if avx2_available() {
@@ -309,6 +308,46 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
             GgmlType::Q6_K => return unsafe { dot_q6_k_avx2(row, x) },
             _ => {}
         }
+    }
+    dot_row_scalar(ty, row, x)
+}
+
+thread_local! {
+    /// Decode buffer for [`dot_row_scalar`], so the portable path does not
+    /// allocate one entry per row.
+    static LATTICE_SCRATCH:
+        std::cell::RefCell<Option<crate::tensor::lattice::Decoded>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One row through the lattice plan, reusing this thread's decode buffer.
+fn lattice_dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    LATTICE_SCRATCH.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let slot = match cell.as_mut() {
+            Some(d) if d.vals.len() == x.len() => d,
+            _ => {
+                *cell = Some(crate::tensor::lattice::Decoded::new(x.len()));
+                cell.as_mut().expect("just filled")
+            }
+        };
+        slot.decode(ty, row);
+        let mut out = [0.0f32; 1];
+        slot.dot_chunk(x, x.len(), &mut out);
+        out[0]
+    })
+}
+
+/// [`dot_row`] without the AVX2 kernels: the portable path.
+///
+/// The six types whose reduction plan lives in [`crate::tensor::lattice`] go
+/// through that plan instead of a second, independently-written scalar decoder.
+/// The lattice decode is the bit-exact model of the AVX2 kernels, so a host
+/// without AVX2 now returns the bits the AVX2 path would, not merely a close
+/// value - one decoder for the type, not two that can drift apart.
+pub(crate) fn dot_row_scalar(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    if crate::tensor::lattice::supported(ty) {
+        return lattice_dot_row(ty, row, x);
     }
     // One-element blocks (F32/F16/BF16) would otherwise pay a dequantize
     // call plus bounds checks per multiply -- the beta_alpha and router
@@ -1129,6 +1168,55 @@ mod tests {
             assert!(
                 (fast - scalar).abs() <= 1e-4 * scalar.abs().max(1.0),
                 "{ty:?}: {fast} vs {scalar}"
+            );
+        }
+    }
+
+    /// The portable path must agree bit-for-bit with `dot_row` for every type
+    /// the lattice decodes. Since `dot_row_scalar` now *is* the lattice plan,
+    /// this is the check that a host without AVX2 rounds exactly like one with
+    /// it - same decoder, same reduction order, same bits.
+    #[test]
+    fn scalar_fallback_matches_lattice_bits() {
+        let cols = 512usize;
+        for (ty, seed) in [
+            (GgmlType::IQ3_XXS, 29u32),
+            (GgmlType::Q8_0, 31),
+            (GgmlType::IQ4_XS, 37),
+            (GgmlType::Q4_K, 41),
+            (GgmlType::Q5_K, 43),
+            (GgmlType::Q6_K, 47),
+        ] {
+            assert!(crate::tensor::lattice::supported(ty));
+            let (be, bb) = ty.block();
+            let blocks = cols / be;
+            let mut row: Vec<u8> = (0..bb * blocks)
+                .map(|i| ((i.wrapping_mul(37) + seed as usize * 11) % 251) as u8)
+                .collect();
+            // Finite f16 scales in every block header, so the comparison is
+            // about rounding rather than NaN payloads.
+            for b in 0..blocks {
+                let at = b * bb;
+                row[at] = 0x00; // d = 1.0
+                row[at + 1] = 0x3C;
+                if matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K) {
+                    row[at + 2] = 0x00; // dmin = 0.5
+                    row[at + 3] = 0x38;
+                }
+                if ty == GgmlType::Q6_K {
+                    row[at + 208] = 0x00; // d sits after the quants
+                    row[at + 209] = 0x3C;
+                }
+            }
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 53 + 7) % 31) as f32 * 0.03125 - 0.25)
+                .collect();
+            let fast = dot_row(ty, &row, &x);
+            let scalar = dot_row_scalar(ty, &row, &x);
+            assert_eq!(
+                fast.to_bits(),
+                scalar.to_bits(),
+                "{ty:?}: dot_row {fast} vs scalar {scalar}"
             );
         }
     }

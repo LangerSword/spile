@@ -17,6 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::config::{Config, KvKind};
 use crate::gguf::GgufFile;
 use crate::ops::{sample, Rng, Sampler};
 use crate::qwen4::block::{self, ModelState, StateSnapshot};
@@ -69,14 +70,6 @@ fn parse_args(args: &[String]) -> Result<(Cfg, std::path::PathBuf), String> {
         return Err("--ctx must be positive".into());
     }
     Ok((cfg, path))
-}
-
-fn env_mb(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .and_then(|v| v.checked_mul(1 << 20))
-        .filter(|&v| v > 0)
 }
 
 /// The prefix state this server last prefilled: the tokens it covers and the
@@ -137,6 +130,10 @@ struct Shared {
     ctx: usize,
     cache_bytes: usize,
     half: bool,
+    /// The startup environment: the per-request knobs (`SPILE_PREFIX_MIN`,
+    /// `SPILE_SERVE_MAX_SECS`, `SPILE_PREFILL_CHUNK`, ...) are read from here,
+    /// never from `std::env`.
+    config: Config,
     /// Serializes generation; health/probe routes bypass it so a long
     /// generation never makes the server look dead to monitors.
     gen_lock: std::sync::Mutex<()>,
@@ -146,26 +143,25 @@ struct Shared {
 
 /// Serve forever. Returns only on a bind/accept failure.
 pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
+    // The one environment read in this module: every `SPILE_*` knob the server
+    // honours comes from here.
+    let config = Config::from_env();
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
     let mut model = Qwen4Model::load(&g, Some(file.mapping()))?;
     let tok = Tokenizer::from_gguf(&g).ok_or("model has no tokenizer")?;
-    if let Some(budget) = env_mb("SPILE_GPU_MB") {
+    if let Some(budget) = config.gpu_mb.bytes() {
         if let Err(e) = model.output.offload(budget) {
             eprintln!("GPU unavailable: {e}; using CPU");
         }
     }
-    if let Some(budget) = env_mb("SPILE_CUDA_MB") {
+    if let Some(budget) = config.cuda_mb.bytes() {
         if let Err(e) = model.output.offload_cuda(budget) {
             eprintln!("CUDA unavailable: {e}; using CPU");
         }
     }
-    let half = std::env::var("SPILE_KV").as_deref() == Ok("f16");
-    let limit = std::env::var("SPILE_KV_MB")
-        .unwrap_or_else(|_| "2048".into())
-        .parse::<usize>()?
-        .checked_mul(1 << 20)
-        .ok_or("KV budget overflow")?;
+    let half = config.kv == KvKind::F16;
+    let limit = config.kv_limit_bytes()?;
     let kv_bytes = ModelState::kv_bytes_with_mtp(&model.cfg, cfg.ctx, half, false)
         .ok_or("KV size overflow")?;
     if kv_bytes > limit {
@@ -195,6 +191,7 @@ pub fn run(path: &Path, cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         ctx: cfg.ctx,
         cache_bytes,
         half,
+        config,
         gen_lock: std::sync::Mutex::new(()),
         prefix_cache: PrefixCache::new(),
     });
@@ -274,6 +271,7 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
             sh.ctx,
             sh.cache_bytes,
             sh.half,
+            &sh.config,
             &sh.prefix_cache,
             &body,
         ),
@@ -287,6 +285,7 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
                     sh.ctx,
                     sh.cache_bytes,
                     sh.half,
+                    &sh.config,
                     tokens,
                     n_req,
                     sampler,
@@ -314,29 +313,35 @@ fn handle(s: &mut TcpStream, sh: &Shared) -> Result<(), Box<dyn std::error::Erro
 /// Build a sequence state for this server, placing layers on the device
 /// exactly as [`run`] configured them. A restored snapshot is only valid in a
 /// state built the same way (same ctx, same KV budget, same half).
-fn fresh_state(model: &Qwen4Model, ctx: usize, cache_bytes: usize, half: bool) -> ModelState {
+fn fresh_state(
+    model: &Qwen4Model,
+    ctx: usize,
+    cache_bytes: usize,
+    half: bool,
+    config: &Config,
+) -> ModelState {
     #[allow(unused_mut)]
-    let mut st = ModelState::with_kv(model, ctx, cache_bytes, half);
+    let mut st = ModelState::with_kv(model, ctx, cache_bytes, half).with_config(config.clone());
     #[cfg(feature = "cuda")]
-    if let Some(bytes) = env_mb("SPILE_CUDA_DELTA_MB") {
+    if let Some(bytes) = config.cuda_delta_mb.bytes() {
         match st.offload_cuda_delta(model, bytes) {
             Ok(n) => eprintln!("CUDA DeltaNet: {n} resident layers"),
             Err(e) => eprintln!("DeltaNet on CPU: {e}"),
         }
     }
     #[cfg(not(feature = "cuda"))]
-    if env_mb("SPILE_CUDA_DELTA_MB").is_some() {
+    if config.cuda_delta_mb.bytes().is_some() {
         eprintln!("DeltaNet on CPU: build with --features cuda");
     }
     #[cfg(feature = "cuda")]
-    if let Some(bytes) = env_mb("SPILE_CUDA_ATTN_MB") {
+    if let Some(bytes) = config.cuda_attn_mb.bytes() {
         match st.offload_cuda_attention(model, bytes) {
             Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
             Err(e) => eprintln!("Attention on CPU: {e}"),
         }
     }
     #[cfg(not(feature = "cuda"))]
-    if env_mb("SPILE_CUDA_ATTN_MB").is_some() {
+    if config.cuda_attn_mb.bytes().is_some() {
         eprintln!("attention on CPU: build with --features cuda");
     }
     st
@@ -354,6 +359,7 @@ fn generate(
     ctx: usize,
     cache_bytes: usize,
     half: bool,
+    config: &Config,
     tokens: Vec<u32>,
     n_predict_req: usize,
     sampler: Sampler,
@@ -375,10 +381,7 @@ fn generate(
         n_predict_req
     };
     n_predict = n_predict.min(ctx - tokens.len()).min(4096);
-    let prefix_min: usize = std::env::var("SPILE_PREFIX_MIN")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1024);
+    let prefix_min = config.prefix_min;
     // Everything but the last token is prefilled; the last one is forwarded
     // for its logits. A snapshot is captured exactly at this boundary.
     let prefill_end = tokens.len() - 1;
@@ -386,7 +389,7 @@ fn generate(
     // only be reinstated when that whole prefix is a prefix of this prompt: a
     // shorter common prefix would need a state we never captured.
     let mut start = 0usize;
-    let mut st = fresh_state(model, ctx, cache_bytes, half);
+    let mut st = fresh_state(model, ctx, cache_bytes, half, config);
     // One cached prefix: taken out of the slot so a restore never runs under
     // the lock; a prefix that does not apply is put straight back.
     let hit = prefix.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -398,7 +401,7 @@ fn generate(
         // rejected restore leaves its target half-rewritten, and the fallback
         // must be a genuinely fresh state.
         let restored = applies && {
-            let mut cand = fresh_state(model, ctx, cache_bytes, half);
+            let mut cand = fresh_state(model, ctx, cache_bytes, half, config);
             if prefix.restore_into(&mut cand, &snap) {
                 st = cand;
                 true
@@ -420,20 +423,14 @@ fn generate(
     let started = Instant::now();
     // Wall-clock cap per request: a pathological prompt must not hold the
     // generation lock (and the whole server) for hours.
-    let max_secs: f64 = std::env::var("SPILE_SERVE_MAX_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600.);
+    let max_secs = config.serve_max_secs;
     let mut pos = start;
     let mut logits: Vec<f32> = Vec::new();
     // Explicit chunk semantics: `SPILE_PREFILL_CHUNK` > 0 selects the batched
     // prefill and is its chunk size; unset or 0 keeps the per-token loop. The
     // chunk path is skipped for an MTP draft (it owns the last token itself,
     // which would move the snapshot boundary).
-    let prefill_chunk = std::env::var("SPILE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0);
+    let prefill_chunk = config.prefill_chunk;
     let chunked = prefill_chunk.is_some() && prefill_end > start && st.draft_stats().is_none();
     if chunked {
         if started.elapsed().as_secs_f64() > max_secs {
@@ -606,6 +603,7 @@ fn chat(
     ctx: usize,
     cache_bytes: usize,
     half: bool,
+    config: &Config,
     prefix: &PrefixCache,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -653,10 +651,7 @@ fn chat(
         .unwrap_or(0.) as usize;
     // Chat replies are capped so one agent turn cannot monopolize the
     // single generation slot for tens of minutes (SPILE_SERVE_CHAT_MAX).
-    let chat_cap: usize = std::env::var("SPILE_SERVE_CHAT_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(512);
+    let chat_cap = config.serve_chat_max;
     let n_req = if n_req == 0 { 0 } else { n_req.min(chat_cap) };
     let stream = body.contains("\"stream\":true") || body.contains("\"stream\": true");
     match generate(
@@ -665,6 +660,7 @@ fn chat(
         ctx,
         cache_bytes,
         half,
+        config,
         tokens,
         n_req,
         request_sampler(body),

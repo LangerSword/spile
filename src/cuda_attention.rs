@@ -42,9 +42,8 @@ use crate::quant::GgmlType;
 use crate::qwen4::hc::glue;
 use crate::qwen4::{FullAttn, LayerKind, Qwen4Config};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use std::sync::Arc;
 
 /// The kernel source, embedded so the binary is self-contained.
@@ -262,6 +261,9 @@ pub struct CudaAttn {
     /// When set, `step` synchronizes at every phase boundary so the phase
     /// numbers are execution time rather than submit time. Slower.
     sync_phases: bool,
+    /// `SPILE_ATTN_TRACE` at construction: print the step's phase banners. Read
+    /// once instead of three times per step.
+    trace: bool,
     failed: bool,
 }
 
@@ -367,11 +369,8 @@ impl HostSplit {
 }
 
 /// One PTX image per architecture: a model builds one of these per
-/// full-attention layer and NVRTC is the expensive half, so the second layer
-/// reuses the first's image.
-type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
-static PTX: PtxCache = std::sync::Mutex::new(None);
-
+/// full-attention layer and NVRTC is the expensive half, so the image and its
+/// loaded module are shared process-wide through [`crate::cuda_common`].
 impl CudaAttn {
     /// The bytes the layer would own: four packed projections, the resident
     /// KV cache and every scratch buffer.
@@ -483,22 +482,26 @@ impl CudaAttn {
             kind_of(w.o.ty())?,
         );
 
-        let dev = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
+        // One device for the whole process: every attention block shares the
+        // context and the loaded image instead of paying its own NVRTC compile.
+        let shared = crate::cuda_common::shared()?;
+        let dev = &shared.ctx;
+        let (maj, min) = shared.cc;
         // Created stream, not the legacy default: capture on the null stream
         // fails CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and this block issues
-        // ~10 kernels per token (the obvious graph-capture target).
-        let stream = dev.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
-        // Capture-safe: one stream owns every slice in this block, so cudarc's
-        // per-slice event tracking only produces waits on events recorded
-        // before `begin_capture` — which the driver rejects as
+        // ~10 kernels per token (the obvious graph-capture target). The factory
+        // also disables cudarc's per-slice event tracking: one stream owns
+        // every slice in this block, so the tracking only produces waits on
+        // events recorded before `begin_capture`, which the driver rejects as
         // CUDA_ERROR_STREAM_CAPTURE_ISOLATION on the first captured launch.
-        // SAFETY: single stream, single owner per buffer (see above).
-        unsafe { dev.disable_event_tracking() };
-        let (maj, min) = capability(&dev);
-        let (ptx, compiled) = ptx_image(maj, min)?;
-        let module = dev
-            .load_module(Ptx::from_binary(ptx))
-            .map_err(|e| format!("CUDA load: {e}"))?;
+        let stream = crate::cuda_common::make_stream(dev)?;
+        let (module, compiled) = crate::cuda_common::module_cached(
+            SOURCE,
+            dev,
+            shared.cc,
+            &[],
+            &crate::cuda_common::archs(shared.cc),
+        )?;
         let func = |name: &str| {
             module
                 .load_function(name)
@@ -547,10 +550,7 @@ impl CudaAttn {
         let srow = zeros(srow_len(cfg, ctx))?;
         // Pinned staging: plain (not write-combined) so the dtoh readback is
         // not slowed by the WC mapping, matching the DeltaNet block.
-        let pinned = |n: usize| {
-            unsafe { dev.alloc_pinned_with_flags::<f32>(n, 0) }
-                .map_err(|e| format!("CUDA pinned staging: {e}"))
-        };
+        let pinned = |n: usize| crate::cuda_common::pinned_f32(dev, n);
         let x_host = pinned(cfg.hidden)?;
         let cos_host = pinned(rope_table)?;
         let sin_host = pinned(rope_table)?;
@@ -675,6 +675,7 @@ impl CudaAttn {
             idx,
             phases: [0.; 6],
             sync_phases: false,
+            trace: std::env::var("SPILE_ATTN_TRACE").is_ok(),
             failed: false,
         })
     }
@@ -749,7 +750,7 @@ impl CudaAttn {
 
         // 0. Upload the block input and run the three projections. All four
         //    matvecs read the same resident `x`; nothing round-trips.
-        if std::env::var("SPILE_ATTN_TRACE").is_ok() {
+        if self.trace {
             eprintln!("attn step {pos}: upload");
         }
         // Pinned staging write, then one async copy: pageable htod would drain
@@ -811,7 +812,7 @@ impl CudaAttn {
                 .synchronize()
                 .map_err(|e| format!("CUDA sync: {e}"))?;
         }
-        if std::env::var("SPILE_ATTN_TRACE").is_ok() {
+        if self.trace {
             eprintln!("attn step {pos}: projections ok");
         }
         self.phases[0] += now.elapsed().as_secs_f64() * 1e3;
@@ -900,7 +901,7 @@ impl CudaAttn {
                 .synchronize()
                 .map_err(|e| format!("CUDA sync: {e}"))?;
         }
-        if std::env::var("SPILE_ATTN_TRACE").is_ok() {
+        if self.trace {
             eprintln!("attn step {pos}: prep ok");
         }
         self.phases[1] += now.elapsed().as_secs_f64() * 1e3;
@@ -1224,59 +1225,6 @@ fn cfg_for(rows: i32) -> LaunchConfig {
         block_dim: (BLOCK, 1, 1),
         shared_mem_bytes: 0,
     }
-}
-
-/// The device's compute capability, used to pick an NVRTC arch.
-fn capability(ctx: &Arc<CudaContext>) -> (i32, i32) {
-    use cudarc::driver::sys::CUdevice_attribute as A;
-    let read = |a: A| ctx.attribute(a).unwrap_or(0);
-    (
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
-    )
-}
-
-/// Compile the kernel for this device. `compute_XXa` exists for architectures
-/// with an accelerated variant (90a, 120a); fall back to the plain arch when
-/// NVRTC will not take the suffix.
-fn compile(maj: i32, min: i32) -> Result<Ptx, String> {
-    let base = format!("compute_{maj}{min}");
-    let mut last = String::new();
-    for arch in [format!("{base}a"), base] {
-        let opts = CompileOptions {
-            options: vec![format!("--gpu-architecture={arch}")],
-            ..Default::default()
-        };
-        match compile_ptx_with_opts(SOURCE, opts) {
-            Ok(ptx) => return Ok(ptx),
-            Err(e) => last = format!("{arch}: {e}"),
-        }
-    }
-    compile_ptx_with_opts(SOURCE, CompileOptions::default())
-        .map_err(|e| format!("NVRTC: {last}; default: {e}"))
-}
-
-/// The PTX image for `(maj, min)`, plus how long the compile took when this
-/// call is the one that compiled it.
-fn ptx_image(maj: i32, min: i32) -> Result<(Vec<u8>, Option<f64>), String> {
-    if let Ok(g) = PTX.lock() {
-        if let Some(((a, b), bytes)) = g.as_ref() {
-            if (*a, *b) == (maj, min) {
-                return Ok((bytes.clone(), None));
-            }
-        }
-    }
-    let t = std::time::Instant::now();
-    let ptx = compile(maj, min)?;
-    let ms = t.elapsed().as_secs_f64() * 1e3;
-    let bytes = ptx
-        .as_bytes()
-        .ok_or("NVRTC returned no PTX bytes")?
-        .to_vec();
-    if let Ok(mut g) = PTX.lock() {
-        *g = Some(((maj, min), bytes.clone()));
-    }
-    Ok((bytes, Some(ms)))
 }
 
 #[cfg(test)]

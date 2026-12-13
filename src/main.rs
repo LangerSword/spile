@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use spile::config::{Config, KvKind, Mb};
 use spile::gguf::GgufFile;
 
 const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata] [--dump NAME]
@@ -14,6 +15,9 @@ const USAGE: &str = "usage: spile inspect <model.gguf> [--tensors] [--metadata] 
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The only environment read in this binary: every `SPILE_*` knob below
+    // comes from here.
+    let config = Config::from_env();
     match args.first().map(String::as_str) {
         Some("inspect") => {
             let mut path: Option<PathBuf> = None;
@@ -119,7 +123,15 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match load_qwen4(&path, prompt_text.as_deref(), &tokens, n_new, ctx, cache_mb) {
+            match load_qwen4(
+                &path,
+                prompt_text.as_deref(),
+                &tokens,
+                n_new,
+                ctx,
+                cache_mb,
+                &config,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("spile: {path}: {e}", path = path.display());
@@ -183,6 +195,7 @@ fn main() -> ExitCode {
                     sampler,
                     seed,
                 },
+                &config,
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -234,36 +247,40 @@ fn dequant_file(path: &Path, ty: spile::quant::GgmlType) -> Result<(), Box<dyn s
     Ok(())
 }
 
-fn configure_cuda(offload: impl FnOnce(usize) -> Result<(), String>) -> Result<(), String> {
-    if let Ok(value) = std::env::var("SPILE_CUDA_MB") {
-        let budget = value
-            .parse::<usize>()
-            .ok()
-            .and_then(|v| v.checked_mul(1 << 20))
-            .ok_or("invalid SPILE_CUDA_MB")?;
-        if budget > 0 {
+fn configure_cuda(
+    config: &Config,
+    offload: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(), String> {
+    match config.cuda_mb {
+        Mb::Unset => Ok(()),
+        // An explicit zero is the documented "off"; anything unreadable is an
+        // error the CLI has always reported under this name.
+        Mb::Bytes(0) => Ok(()),
+        Mb::Bytes(budget) => {
             if let Err(e) = offload(budget) {
                 eprintln!("CUDA unavailable: {e}; using CPU");
             }
+            Ok(())
         }
+        Mb::Invalid(_) | Mb::Overflow => Err("invalid SPILE_CUDA_MB".into()),
     }
-    Ok(())
 }
 
-fn configure_gpu(offload: impl FnOnce(usize) -> Result<(), String>) -> Result<(), String> {
-    if let Ok(value) = std::env::var("SPILE_GPU_MB") {
-        let budget = value
-            .parse::<usize>()
-            .ok()
-            .and_then(|v| v.checked_mul(1 << 20))
-            .ok_or("invalid SPILE_GPU_MB")?;
-        if budget > 0 {
+fn configure_gpu(
+    config: &Config,
+    offload: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(), String> {
+    match config.gpu_mb {
+        Mb::Unset => Ok(()),
+        Mb::Bytes(0) => Ok(()),
+        Mb::Bytes(budget) => {
             if let Err(e) = offload(budget) {
                 eprintln!("GPU unavailable: {e}; using CPU");
             }
+            Ok(())
         }
+        Mb::Invalid(_) | Mb::Overflow => Err("invalid SPILE_GPU_MB".into()),
     }
-    Ok(())
 }
 
 fn positions(tokens: &[u32], vocab: usize, new: usize, ctx: usize) -> Result<usize, String> {
@@ -320,6 +337,7 @@ fn load_qwen4(
     n_new: usize,
     ctx: usize,
     cache_mb: usize,
+    config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = GgufFile::open(path)?;
     let g = file.parse()?;
@@ -365,25 +383,13 @@ fn load_qwen4(
     };
 
     let ctx = positions(&tokens, model.cfg.vocab, n_new, ctx)?;
-    let half = match std::env::var("SPILE_KV").as_deref() {
-        Ok("f16") => true,
-        Ok("f32") | Err(_) => false,
-        _ => return Err("SPILE_KV must be f16 or f32".into()),
-    };
-    let limit = std::env::var("SPILE_KV_MB")
-        .unwrap_or_else(|_| "2048".into())
-        .parse::<usize>()?
-        .checked_mul(1 << 20)
-        .ok_or("KV budget overflow")?;
-    let mtp = std::env::var("SPILE_MTP").as_deref() == Ok("1");
+    let half = config.kv_strict()? == KvKind::F16;
+    let limit = config.kv_limit_bytes()?;
+    let mtp = config.mtp;
     // Depth-K drafting is measurement mode: sequential verification cannot
     // beat one target forward per token, but acceptance at depth tells us
     // whether batched verification would pay. Output tokens never change.
-    let mtp_depth: usize = std::env::var("SPILE_MTP_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
-        .max(1);
+    let mtp_depth = config.mtp_depth;
     let chain_mode = mtp && mtp_depth > 1;
     let bytes = spile::qwen4::block::ModelState::kv_bytes_with_mtp(&model.cfg, ctx, half, mtp)
         .ok_or("KV size overflow")?;
@@ -397,9 +403,9 @@ fn load_qwen4(
         )
         .into());
     }
-    configure_gpu(|budget| model.output.offload(budget))?;
-    configure_cuda(|budget| model.output.offload_cuda(budget))?;
-    let dump_stages = std::env::var_os("SPILE_DUMP_STAGES").is_some();
+    configure_gpu(config, |budget| model.output.offload(budget))?;
+    configure_cuda(config, |budget| model.output.offload_cuda(budget))?;
+    let dump_stages = config.dump_stages;
     let mut stage_sink = |stage: spile::qwen4::block::Stage, pos: usize, values: &[f32]| {
         // Every stage of one forward carries the position, which is the block
         // index inside the loop: name it the way the reference graph does.
@@ -423,70 +429,68 @@ fn load_qwen4(
             .checked_mul(1 << 20)
             .ok_or("expert cache size overflow")?,
         half,
-    );
+    )
+    .with_config(config.clone());
     if mtp {
         st.enable_mtp(&model, half)?;
     }
     if chain_mode {
         st.set_draft_internal(false);
     }
-    if let Ok(value) = std::env::var("SPILE_DELTA_MB") {
-        let bytes = value
-            .parse::<usize>()?
-            .checked_mul(1 << 20)
-            .ok_or("DeltaNet budget overflow")?;
-        if bytes > 0 {
-            #[cfg(feature = "gpu")]
-            match st.offload_delta(&model, bytes) {
-                Ok(n) => eprintln!("Vulkan DeltaNet: {n} resident layers"),
-                Err(e) => eprintln!("DeltaNet on CPU: {e}"),
-            }
-            #[cfg(not(feature = "gpu"))]
+    if let Some(bytes) = config.delta_mb.strict("DeltaNet budget overflow")? {
+        #[cfg(feature = "gpu")]
+        match st.offload_delta(&model, bytes) {
+            Ok(n) => eprintln!("Vulkan DeltaNet: {n} resident layers"),
+            Err(e) => eprintln!("DeltaNet on CPU: {e}"),
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = bytes;
             eprintln!("DeltaNet on CPU: build with --features gpu");
         }
     }
-    if let Ok(value) = std::env::var("SPILE_CUDA_DELTA_MB") {
-        let bytes = value
-            .parse::<usize>()?
-            .checked_mul(1 << 20)
-            .ok_or("CUDA DeltaNet budget overflow")?;
-        if bytes > 0 {
-            #[cfg(feature = "cuda")]
-            match st.offload_cuda_delta(&model, bytes) {
-                Ok(n) => eprintln!("CUDA DeltaNet: {n} resident layers"),
-                Err(e) => eprintln!("DeltaNet on CPU: {e}"),
-            }
-            #[cfg(not(feature = "cuda"))]
+    if let Some(bytes) = config
+        .cuda_delta_mb
+        .strict("CUDA DeltaNet budget overflow")?
+    {
+        #[cfg(feature = "cuda")]
+        match st.offload_cuda_delta(&model, bytes) {
+            Ok(n) => eprintln!("CUDA DeltaNet: {n} resident layers"),
+            Err(e) => eprintln!("DeltaNet on CPU: {e}"),
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
             eprintln!("DeltaNet on CPU: build with --features cuda");
         }
     }
-    if let Ok(value) = std::env::var("SPILE_CUDA_ATTN_MB") {
-        let bytes = value
-            .parse::<usize>()?
-            .checked_mul(1 << 20)
-            .ok_or("CUDA attention budget overflow")?;
-        if bytes > 0 {
-            #[cfg(feature = "cuda")]
-            match st.offload_cuda_attention(&model, bytes) {
-                Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
-                Err(e) => eprintln!("attention on CPU: {e}"),
-            }
-            #[cfg(not(feature = "cuda"))]
+    if let Some(bytes) = config
+        .cuda_attn_mb
+        .strict("CUDA attention budget overflow")?
+    {
+        #[cfg(feature = "cuda")]
+        match st.offload_cuda_attention(&model, bytes) {
+            Ok(n) => eprintln!("CUDA attention: {n} resident layers"),
+            Err(e) => eprintln!("attention on CPU: {e}"),
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
             eprintln!("attention on CPU: build with --features cuda");
         }
     }
-    if let Ok(value) = std::env::var("SPILE_CUDA_EXPERT_MB") {
-        let bytes = value
-            .parse::<usize>()?
-            .checked_mul(1 << 20)
-            .ok_or("CUDA expert budget overflow")?;
-        if bytes > 0 {
-            #[cfg(feature = "cuda")]
-            match st.enable_cuda_experts(bytes) {
-                Ok(()) => eprintln!("CUDA expert: {} MiB routed-expert slab", bytes >> 20),
-                Err(e) => eprintln!("experts on CPU: {e}"),
-            }
-            #[cfg(not(feature = "cuda"))]
+    if let Some(bytes) = config
+        .cuda_expert_mb
+        .strict("CUDA expert budget overflow")?
+    {
+        #[cfg(feature = "cuda")]
+        match st.enable_cuda_experts(bytes) {
+            Ok(()) => eprintln!("CUDA expert: {} MiB routed-expert slab", bytes >> 20),
+            Err(e) => eprintln!("experts on CPU: {e}"),
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
             eprintln!("experts on CPU: build with --features cuda");
         }
     }
@@ -498,10 +502,7 @@ fn load_qwen4(
     // prefill for every prompt token but the last; unset or 0 keeps the
     // per-token loop. `SPILE_DUMP_STAGES` needs the per-token forward, and an
     // MTP draft owns the last token itself, so both keep the sequential path.
-    let prefill_chunk = std::env::var("SPILE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0);
+    let prefill_chunk = config.prefill_chunk;
     let chunked =
         prefill_chunk.is_some() && !dump_stages && st.draft_stats().is_none() && tokens.len() > 1;
     if chunked {
@@ -525,7 +526,7 @@ fn load_qwen4(
     }
     let mut ids: Vec<u32> = tokens.clone();
     print!("{}", tok.decode(&tokens, false));
-    let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
+    let debug_margin = config.debug_margin;
     let decode = std::time::Instant::now();
     // Depth-K chain verification state: draft tokens still awaiting their
     // target argmax, and the rollback point taken before that chain.
@@ -619,7 +620,7 @@ fn load_qwen4(
         "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",
         pos as f64 / secs, s.hits, s.misses, s.evictions, s.bytes_used / (1024 * 1024)
     );
-    if std::env::var_os("SPILE_PROFILE").is_some() {
+    if config.profile {
         let t = spile::qwen4::block::take_times();
         let total: f64 = t.iter().sum();
         eprintln!("profile over {pos} forwards ({:.0} ms):", total * 1e3);
@@ -702,6 +703,7 @@ fn forward(
     prompt_text: Option<&str>,
     prompt_ids: &[u32],
     opts: &GenOptions,
+    config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let GenOptions {
         n_new,
@@ -729,16 +731,16 @@ fn forward(
         n_new,
         ctx.unwrap_or(model.cfg.ctx),
     )?;
-    configure_gpu(|budget| model.offload_head(budget))?;
-    configure_cuda(|budget| model.offload_head_cuda(budget))?;
+    configure_gpu(config, |budget| model.offload_head(budget))?;
+    configure_cuda(config, |budget| model.offload_head_cuda(budget))?;
     let mut cache = spile::model::KvCache::with_ctx(&model.cfg, needed);
     let mut scratch = spile::model::Scratch::new(&model.cfg);
-    let profiling = std::env::var_os("SPILE_PROFILE").is_some();
+    let profiling = config.profile;
     if profiling {
         spile::model::profile_start();
     }
     let mut ids = prompt.clone();
-    let dump_logits = std::env::var_os("SPILE_DUMP_LOGITS").is_some();
+    let dump_logits = config.dump_logits;
     let dump = |pos: usize, logits: &[f32]| {
         if dump_logits {
             eprintln!("# {pos}");
@@ -757,7 +759,7 @@ fn forward(
         pos += 1;
     }
     print!("{}", tok.decode(&prompt, false));
-    let debug_margin = std::env::var_os("SPILE_DEBUG_MARGIN").is_some();
+    let debug_margin = config.debug_margin;
     let mut raw_out = std::io::stdout();
     for i in 0..n_new {
         ids.push(next);

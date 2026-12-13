@@ -12,10 +12,8 @@
 use crate::quant::GgmlType;
 use crate::qwen4::{LinearAttn, Qwen4Config};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
-    PushKernelArg,
+    CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use std::sync::Arc;
 
 /// The kernel source, embedded so the binary is self-contained.
@@ -233,11 +231,9 @@ impl HostSplit {
     }
 }
 
-/// One PTX image per architecture: a 30-layer model builds 30 of these and
-/// NVRTC is the expensive half, so the second layer reuses the first's image.
-type PtxCache = std::sync::Mutex<Option<((i32, i32), Vec<u8>)>>;
-static PTX: PtxCache = std::sync::Mutex::new(None);
-
+// One PTX image per architecture: a 30-layer model builds 30 of these and
+// NVRTC is the expensive half, so the image and its loaded module are shared
+// process-wide through [`crate::cuda_common`].
 impl CudaDelta {
     /// The bytes the layer would own: both packed projections plus every
     /// device activation and state buffer. `None` on a shape the kernels or
@@ -312,22 +308,26 @@ impl CudaDelta {
         let qkv_kind = kind_of(w.qkv_gate.ty())?;
         let out_kind = kind_of(w.out.ty())?;
 
-        let ctx = CudaContext::new(0).map_err(|e| format!("CUDA context: {e}"))?;
+        // One device for the whole process: every DeltaNet layer shares the
+        // context and the loaded image instead of paying its own NVRTC compile.
+        let shared = crate::cuda_common::shared()?;
+        let ctx = &shared.ctx;
+        let (maj, min) = shared.cc;
         // A created (non-blocking) stream: graph capture is rejected on the
         // legacy default stream, and the implicit syncs it carries with the
         // legacy default stream are exactly what the assembled path paid for.
-        let stream = ctx.new_stream().map_err(|e| format!("CUDA stream: {e}"))?;
         // Every slice below is owned by this module and touched only on this
-        // stream, so cudarc's per-slice event tracking buys nothing and costs
-        // the capture: a wait recorded before `begin_capture` trips
-        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION (same call as `cuda.rs`).
-        // SAFETY: single stream, single owner per buffer (see above).
-        unsafe { ctx.disable_event_tracking() };
-        let (maj, min) = capability(&ctx);
-        let (ptx, compiled) = ptx_image(maj, min)?;
-        let module = ctx
-            .load_module(Ptx::from_binary(ptx))
-            .map_err(|e| format!("CUDA load: {e}"))?;
+        // stream, so the factory also disables cudarc's per-slice event
+        // tracking — a wait recorded before `begin_capture` trips
+        // CUDA_ERROR_STREAM_CAPTURE_ISOLATION.
+        let stream = crate::cuda_common::make_stream(ctx)?;
+        let (module, compiled) = crate::cuda_common::module_cached(
+            SOURCE,
+            ctx,
+            shared.cc,
+            &[],
+            &crate::cuda_common::archs(shared.cc),
+        )?;
         let func = |name: &str| {
             module
                 .load_function(name)
@@ -442,11 +442,9 @@ impl CudaDelta {
         // Plain flags, not WRITECOMBINED: WC writes are not ordered against the
         // driver's DMA read without a fence, and a stale activation word would
         // make replay diverge from the direct path.
-        let x_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(c.hidden, 0) }
-            .map_err(|e| format!("CUDA pinned x: {e}"))?;
+        let x_host = crate::cuda_common::pinned_f32(ctx, c.hidden)?;
         // SAFETY: same contract for the readback side.
-        let y_host = unsafe { ctx.alloc_pinned_with_flags::<f32>(c.hidden, 0) }
-            .map_err(|e| format!("CUDA pinned y: {e}"))?;
+        let y_host = crate::cuda_common::pinned_f32(ctx, c.hidden)?;
 
         if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let name = ctx.name().unwrap_or_else(|_| "unknown CUDA device".into());
@@ -1007,55 +1005,6 @@ impl CudaDelta {
             Err("non-finite output".into())
         }
     }
-}
-
-/// The device's compute capability, used to pick an NVRTC arch.
-fn capability(ctx: &Arc<CudaContext>) -> (i32, i32) {
-    use cudarc::driver::sys::CUdevice_attribute as A;
-    let read = |a: A| ctx.attribute(a).unwrap_or(0);
-    (
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
-        read(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
-    )
-}
-
-/// Compile the kernel for this device. `compute_XXa` exists for architectures
-/// with an accelerated variant (90a, 120a); fall back to the plain arch when
-/// NVRTC will not take the suffix, and to NVRTC's own default as a last resort.
-fn compile(maj: i32, min: i32) -> Result<Ptx, String> {
-    let base = format!("compute_{maj}{min}");
-    let mut last = String::new();
-    for arch in [format!("{base}a"), base] {
-        let opts = CompileOptions {
-            options: vec![format!("--gpu-architecture={arch}")],
-            ..Default::default()
-        };
-        match compile_ptx_with_opts(SOURCE, opts) {
-            Ok(ptx) => return Ok(ptx),
-            Err(e) => last = format!("{arch}: {e}"),
-        }
-    }
-    compile_ptx_with_opts(SOURCE, CompileOptions::default())
-        .map_err(|e| format!("NVRTC: {last}; default: {e}"))
-}
-
-/// The PTX image for `(maj, min)`, plus how long the compile took when this
-/// call is the one that did it.
-fn ptx_image(maj: i32, min: i32) -> Result<(Vec<u8>, Option<f64>), String> {
-    if let Some(((m, n), bytes)) = &*PTX.lock().map_err(|_| "PTX cache poisoned")? {
-        if (*m, *n) == (maj, min) {
-            return Ok((bytes.clone(), None));
-        }
-    }
-    let start = std::time::Instant::now();
-    let ptx = compile(maj, min)?;
-    let ms = start.elapsed().as_secs_f64() * 1e3;
-    let bytes = ptx
-        .as_bytes()
-        .ok_or("NVRTC: compiled PTX has no image")?
-        .to_vec();
-    *PTX.lock().map_err(|_| "PTX cache poisoned")? = Some(((maj, min), bytes.clone()));
-    Ok((bytes, Some(ms)))
 }
 
 #[cfg(test)]

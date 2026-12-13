@@ -22,70 +22,27 @@ use crate::ops::{rmsnorm, silu};
 use crate::qwen4::{Hc, Qwen4Config};
 use std::cell::RefCell;
 
-/// Host-glue timers, gated by `SPILE_GLUE_PROFILE=1`.
+/// Host-glue timers, gated by `SPILE_PROFILE` (or `SPILE_GLUE_PROFILE`).
 ///
 /// Each slot accumulates wall time spent in one piece of host code that the
 /// device arms cannot hide: the hyper-connection's norm/projection/mix-tail
 /// work and the CPU attention block's stages. Reported per 410 hyper-connection
 /// mixes (41 decoder layers per token), so one line is one token's worth.
+///
+/// The slots, names and the env probe live in [`crate::profile`]; this module is
+/// the glue-shaped view of that registry, kept so the call sites in `attention`
+/// and `cuda_attention` read the same as they always have.
 pub(crate) mod glue {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    /// Qwen4-35B-A3B: 41 decoder layers (one mix per hyper-connection site) and
-    /// 10 full-attention layers. Only used to turn per-call means into ms/token.
-    pub const LAYERS: u64 = 41;
-    pub const ATTN_LAYERS: u64 = 10;
-
-    pub const MIX_NORM: usize = 0;
-    pub const MIX_DOWN: usize = 1;
-    pub const MIX_UP: usize = 2;
-    pub const MIX_TAIL: usize = 3;
-    pub const APPLY_NORM: usize = 4;
-    pub const APPLY_INJ: usize = 5;
-    pub const APPLY_SCATTER: usize = 6;
-    pub const ATTN_PROJ: usize = 7;
-    pub const ATTN_NORM_ROPE: usize = 8;
-    /// Cache append, indexer pool and the sparse block selection.
-    pub const ATTN_IDX_WRITE: usize = 9;
-    pub const ATTN_CORE: usize = 10;
-    pub const ATTN_O: usize = 11;
     /// Used only by the CUDA attention path's glue timer.
-    #[allow(dead_code)]
-    pub const ATTN_ROPE_TABLE: usize = 12;
-    pub const SLOTS: usize = 13;
-    const NAMES: [&str; SLOTS] = [
-        "mix_norm",
-        "mix_down",
-        "mix_up",
-        "mix_tail",
-        "apply_norm",
-        "apply_inj",
-        "apply_scatter",
-        "attn_proj",
-        "attn_norm_rope",
-        "attn_idx_write",
-        "attn_core",
-        "attn_o",
-        "attn_rope_table",
-    ];
-
-    pub static NS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-    pub static MIX_CALLS: AtomicU64 = AtomicU64::new(0);
-    pub static ATTN_CALLS: AtomicU64 = AtomicU64::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-
-    /// Whether the timers are live. Cached: one relaxed read per call site.
-    #[inline]
-    pub fn on() -> bool {
-        *ON.get_or_init(|| std::env::var_os("SPILE_GLUE_PROFILE").is_some())
-    }
-
-    #[inline]
-    pub fn add(slot: usize, since: Instant) {
-        NS[slot].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
-    }
+    #[cfg(feature = "cuda")]
+    pub use crate::profile::ATTN_ROPE_TABLE;
+    pub use crate::profile::{
+        add, on, APPLY_INJ, APPLY_NORM, APPLY_SCATTER, ATTN_CALLS, ATTN_CORE, ATTN_IDX_WRITE,
+        ATTN_LAYERS, ATTN_NORM_ROPE, ATTN_O, ATTN_PROJ, LAYERS, MIX_CALLS, MIX_DOWN, MIX_NORM,
+        MIX_TAIL, MIX_UP,
+    };
+    use crate::profile::{ns, GLUE_SLOTS, NAMES};
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// Count one hyper-connection mix; every 410 print the running means.
     pub fn tick_mix() {
@@ -98,8 +55,8 @@ pub(crate) mod glue {
         let mut per_mix_ms = 0.0f64;
         let mut per_apply_ms = 0.0f64;
         let mut per_attn_ms = 0.0f64;
-        for (slot, name) in NAMES.iter().enumerate() {
-            let ns = NS[slot].load(Relaxed) as f64;
+        for (slot, &name) in NAMES.iter().enumerate().take(GLUE_SLOTS) {
+            let ns = ns(slot) as f64;
             if ns == 0.0 {
                 continue;
             }

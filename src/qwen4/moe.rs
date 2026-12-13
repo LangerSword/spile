@@ -10,8 +10,11 @@ use crate::tensor::Qt;
 use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use crate::profile;
 
 /// `1 / (1 + e^-x)`.
 fn sigmoid(x: f32) -> f32 {
@@ -40,29 +43,66 @@ pub struct MoeTimes {
     pub copies: u64,
 }
 
-static MOE_TIMES: OnceLock<Mutex<MoeTimes>> = OnceLock::new();
+/// Traffic counters that ride alongside the phase timers: expert bytes touched,
+/// experts served, cache hits/misses and expert entries copied in.
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static EXPERTS: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static COPIES: AtomicU64 = AtomicU64::new(0);
 
-fn moe_times() -> &'static Mutex<MoeTimes> {
-    MOE_TIMES.get_or_init(|| Mutex::new(MoeTimes::default()))
-}
-
+/// Whether the timers are live. One cached probe, shared with every other
+/// host-side timer through [`crate::profile`].
 fn profiling() -> bool {
-    static P: OnceLock<bool> = OnceLock::new();
-    *P.get_or_init(|| std::env::var_os("SPILE_PROFILE").is_some())
+    crate::profile::on()
 }
 
-/// Accumulate the per-call timings into the process-wide profile and reset.
+/// Read and reset the MoE breakdown: phase seconds plus traffic counters.
+///
+/// The phase timers are [`crate::profile`] slots (`MOE_ROUTE`..`MOE_EXPERT_COPY`),
+/// read-and-reset here so `main.rs` keeps the shape it prints.
 pub fn take_moe_times() -> MoeTimes {
-    let mut t = moe_times().lock().unwrap();
-    let out = *t;
-    *t = MoeTimes::default();
-    out
+    MoeTimes {
+        route: profile::take_secs(profile::MOE_ROUTE),
+        gate_up: profile::take_secs(profile::MOE_GATE_UP),
+        gate: profile::take_secs(profile::MOE_GATE),
+        up: profile::take_secs(profile::MOE_UP),
+        down: profile::take_secs(profile::MOE_DOWN),
+        shared: profile::take_secs(profile::MOE_SHARED),
+        cache_get: profile::take_secs(profile::MOE_CACHE_GET),
+        expert_copy: profile::take_secs(profile::MOE_EXPERT_COPY),
+        bytes: BYTES.swap(0, Relaxed),
+        experts: EXPERTS.swap(0, Relaxed),
+        hits: HITS.swap(0, Relaxed),
+        misses: MISSES.swap(0, Relaxed),
+        copies: COPIES.swap(0, Relaxed),
+    }
 }
 
+/// Fold one accumulated phase/traffic delta into the registry slots.
+///
+/// The local `MoeTimes` is only a per-call accumulator: a token touches the
+/// shared atomics once per phase instead of once per expert.
 fn acc_moe_times(f: impl FnOnce(&mut MoeTimes)) {
-    if profiling() {
-        f(&mut moe_times().lock().unwrap());
+    if !profiling() {
+        return;
     }
+    let mut d = MoeTimes::default();
+    f(&mut d);
+    let add = |slot: usize, secs: f64| profile::slot_add(slot, Duration::from_secs_f64(secs));
+    add(profile::MOE_ROUTE, d.route);
+    add(profile::MOE_GATE_UP, d.gate_up);
+    add(profile::MOE_GATE, d.gate);
+    add(profile::MOE_UP, d.up);
+    add(profile::MOE_DOWN, d.down);
+    add(profile::MOE_SHARED, d.shared);
+    add(profile::MOE_CACHE_GET, d.cache_get);
+    add(profile::MOE_EXPERT_COPY, d.expert_copy);
+    BYTES.fetch_add(d.bytes, Relaxed);
+    EXPERTS.fetch_add(d.experts, Relaxed);
+    HITS.fetch_add(d.hits, Relaxed);
+    MISSES.fetch_add(d.misses, Relaxed);
+    COPIES.fetch_add(d.copies, Relaxed);
 }
 
 /// Pick the top-k experts for one token with their renormalised weights,
@@ -117,11 +157,9 @@ fn forward_rows(cfg: &Qwen4Config, w: &Moe, x: &[f32], rows_per_item: usize) -> 
 
     // Each picked expert runs its own SwiGLU over a row window of the stacked
     // tensors: expert e owns rows e * ffn_expert of gate/up, e * hidden of down.
-    let t = prof.then(Instant::now);
-    let picked = route(cfg, w, x);
-    if let Some(t) = t {
-        times.route = t.elapsed().as_secs_f64();
-    }
+    // The router is charged to its own slot, so it is read straight through the
+    // registry instead of through the per-call accumulator below.
+    let picked = profile::scope(profile::MOE_ROUTE, || route(cfg, w, x));
     // Two parallel regions across all experts; preserve route order for reduction.
     let f = cfg.ffn_expert;
     let hidden = cfg.hidden;
