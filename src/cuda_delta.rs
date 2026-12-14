@@ -242,6 +242,9 @@ mod hostprof {
     }
 
     pub fn tick() {
+        if !on() {
+            return;
+        }
         let n = CALLS.fetch_add(1, Relaxed) + 1;
         if !n.is_multiple_of(LAYERS) {
             return;
