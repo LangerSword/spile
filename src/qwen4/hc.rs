@@ -133,6 +133,7 @@ fn lowrank(cfg: &Qwen4Config, hc: &Hc) -> usize {
 /// Each hidden-sized stream is normalized on its own, then scaled by its slice
 /// of the gamma. A gamma of `hidden` values (rather than `hc_count * hidden`)
 /// is shared by every stream.
+#[cfg(test)]
 fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0; hc_dim(cfg)];
     norm_streams_into(cfg, hc, stream, &mut out);
@@ -173,6 +174,27 @@ fn norm_streams_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]
 /// over the normalized streams. The final output mixer is the same function
 /// with the head's hyper-connection.
 pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
+    // One pass over the reused scratch buffers: the projection rows are read
+    // exactly as before, only the per-call allocations are gone.
+    XN.with(|xn_cell| mix_into(cfg, hc, stream, &mut xn_cell.borrow_mut()))
+}
+
+/// [`mix`] that also hands back the grouped RMS norm of `stream`.
+///
+/// The decode path always follows a mix with an [`apply`] over the very same
+/// (unmodified) stream, and the apply normalizes it again with the same
+/// arithmetic. Carrying the normalized row across the call removes that
+/// duplicate norm without changing a single value: the returned buffer holds
+/// exactly what `norm_streams_into` wrote inside the mix.
+pub fn mix_with_norm(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let mut xn = XN.with(|xn_cell| std::mem::take(&mut *xn_cell.borrow_mut()));
+    let out = mix_into(cfg, hc, stream, &mut xn);
+    (out, xn)
+}
+
+/// The body of [`mix`], with the normalized-stream buffer supplied by the
+/// caller so it survives the call for [`apply_with_norm`].
+fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Vec<f32> {
     let prof = glue::on();
     if prof {
         glue::tick_mix();
@@ -184,54 +206,49 @@ pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
 
     let lowrank = lowrank(cfg, hc);
     let mut out = vec![0.0; hidden];
-    // One pass over the reused scratch buffers: the projection rows are read
-    // exactly as before, only the per-call allocations are gone.
-    XN.with(|xn_cell| {
-        let mut xn = xn_cell.borrow_mut();
-        xn.clear();
-        xn.resize(dim, 0.0);
-        let t = prof.then(std::time::Instant::now);
-        norm_streams_into(cfg, hc, stream, &mut xn);
+    xn.clear();
+    xn.resize(dim, 0.0);
+    let t = prof.then(std::time::Instant::now);
+    norm_streams_into(cfg, hc, stream, xn);
+    if let Some(t) = t {
+        glue::add(glue::MIX_NORM, t);
+    }
+
+    let t = prof.then(std::time::Instant::now);
+    LO.with(|lo_cell| {
+        let mut lo = lo_cell.borrow_mut();
+        lo.clear();
+        lo.resize(lowrank, 0.0);
+        hc.down_inject.matvec_rows(0, xn, &mut lo);
+        for v in lo.iter_mut() {
+            *v = silu(*v * inv);
+        }
         if let Some(t) = t {
-            glue::add(glue::MIX_NORM, t);
+            glue::add(glue::MIX_DOWN, t);
         }
 
         let t = prof.then(std::time::Instant::now);
-        LO.with(|lo_cell| {
-            let mut lo = lo_cell.borrow_mut();
-            lo.clear();
-            lo.resize(lowrank, 0.0);
-            hc.down_inject.matvec_rows(0, &xn, &mut lo);
-            for v in lo.iter_mut() {
-                *v = silu(*v * inv);
-            }
+        GATE.with(|gate_cell| {
+            let mut gate = gate_cell.borrow_mut();
+            gate.clear();
+            gate.resize(dim, 0.0);
+            hc.up.matvec(&lo, &mut gate);
             if let Some(t) = t {
-                glue::add(glue::MIX_DOWN, t);
+                glue::add(glue::MIX_UP, t);
             }
 
             let t = prof.then(std::time::Instant::now);
-            GATE.with(|gate_cell| {
-                let mut gate = gate_cell.borrow_mut();
-                gate.clear();
-                gate.resize(dim, 0.0);
-                hc.up.matvec(&lo, &mut gate);
-                if let Some(t) = t {
-                    glue::add(glue::MIX_UP, t);
+            for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
+                for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
+                    *o += sigmoid(*g) * x;
                 }
-
-                let t = prof.then(std::time::Instant::now);
-                for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
-                    for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
-                        *o += sigmoid(*g) * x;
-                    }
-                }
-                for v in out.iter_mut() {
-                    *v *= inv;
-                }
-                if let Some(t) = t {
-                    glue::add(glue::MIX_TAIL, t);
-                }
-            });
+            }
+            for v in out.iter_mut() {
+                *v *= inv;
+            }
+            if let Some(t) = t {
+                glue::add(glue::MIX_TAIL, t);
+            }
         });
     });
     out
@@ -244,7 +261,8 @@ pub fn mix(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
 /// split out at placement so it is its own `Qt`) and `up` is `hc.up`. Returns
 /// `None` on any launch failure so the caller can fall back to [`mix`]; the
 /// device reduction tree is not the AVX2 dot order, so callers must treat a
-/// GPU mix as potentially bit-drifting from the CPU one.
+/// GPU mix as potentially bit-drifting from the CPU one. On success the second
+/// value is the normalized stream, for [`apply_with_norm`].
 #[cfg(feature = "cuda")]
 pub fn mix_cuda(
     cfg: &Qwen4Config,
@@ -252,7 +270,7 @@ pub fn mix_cuda(
     stream: &[f32],
     down: &mut crate::cuda::CudaHead,
     up: &mut crate::cuda::CudaHead,
-) -> Option<Vec<f32>> {
+) -> Option<(Vec<f32>, Vec<f32>)> {
     let prof = glue::on();
     if prof {
         glue::tick_mix();
@@ -322,8 +340,8 @@ pub fn mix_cuda(
     if let Some(t) = t {
         glue::add(glue::MIX_TAIL, t);
     }
-    restore(xn, lo, gate);
-    Some(out)
+    restore(xn.clone(), lo, gate);
+    Some((out, xn))
 }
 
 /// Add a sublayer's output back into every stream.
@@ -333,6 +351,45 @@ pub fn mix_cuda(
 /// flattened (`hc_count * hidden`). A zero sublayer output leaves the streams
 /// untouched, as the reference's plain residual add implies.
 pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -> Vec<f32> {
+    XN.with(|xn_cell| {
+        let mut xn = xn_cell.borrow_mut();
+        xn.clear();
+        xn.resize(hc_dim(cfg), 0.0);
+        let prof = glue::on();
+        let t = prof.then(std::time::Instant::now);
+        norm_streams_into(cfg, hc, stream, &mut xn);
+        if let Some(t) = t {
+            glue::add(glue::APPLY_NORM, t);
+        }
+        apply_normed_into(cfg, hc, stream, sublayer_out, &xn)
+    })
+}
+
+/// [`apply`] with the grouped RMS norm already computed by [`mix_with_norm`].
+///
+/// `norm` must be that mix's returned buffer and `stream` must not have changed
+/// since; the scatter arithmetic is otherwise identical, so the result is
+/// bit-identical to calling [`apply`]. The buffer is returned to the thread's
+/// scratch pool rather than dropped.
+pub fn apply_with_norm(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    stream: &[f32],
+    sublayer_out: &[f32],
+    norm: Vec<f32>,
+) -> Vec<f32> {
+    let out = apply_normed_into(cfg, hc, stream, sublayer_out, &norm);
+    XN.with(|xn_cell| *xn_cell.borrow_mut() = norm);
+    out
+}
+
+fn apply_normed_into(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    stream: &[f32],
+    sublayer_out: &[f32],
+    xn: &[f32],
+) -> Vec<f32> {
     let prof = glue::on();
     let hidden = cfg.hidden;
     let hc_count = cfg.hc_count;
@@ -349,38 +406,28 @@ pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -
         lowrank + hc_count,
         "this hyper-connection has no inject rows to weight the sublayer output with"
     );
+    assert_eq!(xn.len(), dim, "hyper-connection norm has the wrong length");
     let mut out = stream.to_vec();
-    XN.with(|xn_cell| {
-        let mut xn = xn_cell.borrow_mut();
-        xn.clear();
-        xn.resize(dim, 0.0);
+    LOGITS.with(|log_cell| {
+        let mut logits = log_cell.borrow_mut();
+        logits.clear();
+        logits.resize(hc_count, 0.0);
         let t = prof.then(std::time::Instant::now);
-        norm_streams_into(cfg, hc, stream, &mut xn);
+        hc.down_inject.matvec_rows(lowrank, xn, &mut logits);
         if let Some(t) = t {
-            glue::add(glue::APPLY_NORM, t);
+            glue::add(glue::APPLY_INJ, t);
         }
 
         let t = prof.then(std::time::Instant::now);
-        LOGITS.with(|log_cell| {
-            let mut logits = log_cell.borrow_mut();
-            logits.clear();
-            logits.resize(hc_count, 0.0);
-            hc.down_inject.matvec_rows(lowrank, &xn, &mut logits);
-            if let Some(t) = t {
-                glue::add(glue::APPLY_INJ, t);
+        for (s, o) in out.chunks_exact_mut(hidden).enumerate() {
+            let w = 2.0 * sigmoid(logits[s] * inv);
+            for (o, b) in o.iter_mut().zip(sublayer_out) {
+                *o += w * b;
             }
-
-            let t = prof.then(std::time::Instant::now);
-            for (s, o) in out.chunks_exact_mut(hidden).enumerate() {
-                let w = 2.0 * sigmoid(logits[s] * inv);
-                for (o, b) in o.iter_mut().zip(sublayer_out) {
-                    *o += w * b;
-                }
-            }
-            if let Some(t) = t {
-                glue::add(glue::APPLY_SCATTER, t);
-            }
-        });
+        }
+        if let Some(t) = t {
+            glue::add(glue::APPLY_SCATTER, t);
+        }
     });
     out
 }
@@ -393,6 +440,30 @@ pub fn apply(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], sublayer_out: &[f32]) -
 /// [`dot_row`](crate::quant::dot_row) the per-token [`mix`] uses, so the rows
 /// are bit-identical to calling `mix` once per token.
 pub fn mix_batch(cfg: &Qwen4Config, hc: &Hc, streams: &[f32], tokens: usize) -> Vec<f32> {
+    let mut xn = Vec::new();
+    mix_batch_into(cfg, hc, streams, tokens, &mut xn)
+}
+
+/// [`mix_batch`] that also hands back the normalized chunk for
+/// [`apply_batch_with_norm`], so a chunk's norm is computed once.
+pub fn mix_batch_with_norm(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    streams: &[f32],
+    tokens: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut xn = Vec::new();
+    let out = mix_batch_into(cfg, hc, streams, tokens, &mut xn);
+    (out, xn)
+}
+
+fn mix_batch_into(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    streams: &[f32],
+    tokens: usize,
+    xn: &mut Vec<f32>,
+) -> Vec<f32> {
     let hidden = cfg.hidden;
     let hc_count = cfg.hc_count;
     let dim = hc_dim(cfg);
@@ -402,14 +473,15 @@ pub fn mix_batch(cfg: &Qwen4Config, hc: &Hc, streams: &[f32], tokens: usize) -> 
         tokens * dim,
         "hyper-connection chunk has the wrong length"
     );
-    let mut xn = vec![0.0; tokens * dim];
+    xn.clear();
+    xn.resize(tokens * dim, 0.0);
     for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
-        row.copy_from_slice(&norm_streams(cfg, hc, x));
+        norm_streams_into(cfg, hc, x, row);
     }
 
     let lowrank = lowrank(cfg, hc);
     let mut lo = vec![0.0; tokens * lowrank];
-    hc.down_inject.matmul_rows(0, lowrank, &xn, tokens, &mut lo);
+    hc.down_inject.matmul_rows(0, lowrank, xn, tokens, &mut lo);
     for v in lo.iter_mut() {
         *v = silu(*v * inv);
     }
@@ -441,6 +513,39 @@ pub fn apply_batch(
     sublayer_out: &[f32],
     tokens: usize,
 ) -> Vec<f32> {
+    let mut xn = Vec::new();
+    xn.resize(tokens * hc_dim(cfg), 0.0);
+    for (row, x) in xn
+        .chunks_exact_mut(cfg.hidden * cfg.hc_count)
+        .zip(streams.chunks_exact(cfg.hidden * cfg.hc_count))
+    {
+        norm_streams_into(cfg, hc, x, row);
+    }
+    apply_batch_normed(cfg, hc, streams, sublayer_out, tokens, &xn)
+}
+
+/// [`apply_batch`] with the normalization already computed by
+/// [`mix_batch_with_norm`]; bit-identical to [`apply_batch`] over the same
+/// (unchanged) stream chunk.
+pub fn apply_batch_with_norm(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    streams: &[f32],
+    sublayer_out: &[f32],
+    tokens: usize,
+    norm: &[f32],
+) -> Vec<f32> {
+    apply_batch_normed(cfg, hc, streams, sublayer_out, tokens, norm)
+}
+
+fn apply_batch_normed(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    streams: &[f32],
+    sublayer_out: &[f32],
+    tokens: usize,
+    xn: &[f32],
+) -> Vec<f32> {
     let hidden = cfg.hidden;
     let hc_count = cfg.hc_count;
     let dim = hc_dim(cfg);
@@ -461,14 +566,15 @@ pub fn apply_batch(
         lowrank + hc_count,
         "this hyper-connection has no inject rows to weight the sublayer output with"
     );
-    let mut xn = vec![0.0; tokens * dim];
-    for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
-        row.copy_from_slice(&norm_streams(cfg, hc, x));
-    }
+    assert_eq!(
+        xn.len(),
+        tokens * dim,
+        "hyper-connection norm chunk has the wrong length"
+    );
     // One matmul for the whole chunk's per-stream inject logits.
     let mut logits = vec![0.0; tokens * hc_count];
     hc.down_inject
-        .matmul_rows(lowrank, hc_count, &xn, tokens, &mut logits);
+        .matmul_rows(lowrank, hc_count, xn, tokens, &mut logits);
 
     let mut out = streams.to_vec();
     for (t, o) in out.chunks_exact_mut(dim).enumerate() {

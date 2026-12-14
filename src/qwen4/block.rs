@@ -151,6 +151,11 @@ pub struct ModelState {
 enum LayerSnap {
     Recurrent(deltanet::DeltaState),
     Attention(attention::Snapshot),
+    /// A DeltaNet block resident on the CUDA device: its conv window and
+    /// delta-rule state, copied off the device when the snapshot was taken
+    /// (see [`crate::cuda_delta::CudaDelta::export_state`]).
+    #[cfg(feature = "cuda")]
+    CudaRecurrent(crate::cuda_delta::CudaDeltaState),
 }
 
 /// A restorable copy of a sequence's mutable state; see
@@ -492,7 +497,8 @@ impl ModelState {
         #[cfg(feature = "cuda")]
         if let Some(slots) = self.hc_gpu.as_mut() {
             if let Some(plan) = slots.get_mut(site).and_then(Option::as_mut) {
-                if let Some(x) = hc::mix_cuda(cfg, hc, stream, &mut plan.down, &mut plan.up) {
+                if let Some((x, _xn)) = hc::mix_cuda(cfg, hc, stream, &mut plan.down, &mut plan.up)
+                {
                     return x;
                 }
             }
@@ -632,14 +638,25 @@ impl ModelState {
     /// attention caches, token window, PLE history) so a later request with
     /// a common token prefix can resume instead of re-prefilling. The expert
     /// weight cache is excluded (pure cache; restoring it is never required
-    /// for correctness). `None` when any layer is device-resident, whose
-    /// state this API cannot see.
+    /// for correctness).
+    ///
+    /// GPU-placed DeltaNet blocks are included: their conv window and delta
+    /// state are copied to the host here ([`LayerSnap::CudaRecurrent`]), which
+    /// is a constant-size copy per layer and does not grow with the sequence.
+    /// The capture is therefore only restorable into a state whose layers sit
+    /// in the same placement; see [`restore_state_checked`](Self::restore_state_checked).
+    /// `None` for any other device-resident layer (`CudaAttn`, Vulkan), whose
+    /// state this API still cannot see, and on a device copy failure.
     pub fn snapshot_state(&self) -> Option<StateSnapshot> {
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             match l {
                 LayerState::Recurrent(s) => layers.push(LayerSnap::Recurrent(s.clone())),
                 LayerState::Attention(c) => layers.push(LayerSnap::Attention(c.snapshot_full())),
+                #[cfg(feature = "cuda")]
+                LayerState::Cuda(d) => {
+                    layers.push(LayerSnap::CudaRecurrent(d.export_state().ok()?))
+                }
                 #[cfg(any(feature = "gpu", feature = "cuda"))]
                 _ => return None,
             }
@@ -652,9 +669,33 @@ impl ModelState {
     }
 
     /// Restore a [`snapshot_state`] capture into this state (which must be
-    /// the same model with the same capacity). Device-resident layers are
-    /// left untouched; snapshots are only produced for all-CPU states.
+    /// the same model with the same capacity).
+    ///
+    /// A capture is only applicable to the placement it came from: a
+    /// device-resident DeltaNet block takes a [`LayerSnap::CudaRecurrent`] and
+    /// a CPU block takes a [`LayerSnap::Recurrent`], and the reverse in each
+    /// case is a mismatch. Panics on a mismatch (the form the serve prefix
+    /// cache relies on to switch itself off rather than resume a sequence with
+    /// half of its state stale); [`restore_state_checked`](Self::restore_state_checked)
+    /// is the non-panicking form.
     pub fn restore_state(&mut self, snap: &StateSnapshot) {
+        assert!(
+            self.restore_state_checked(snap),
+            "snapshot does not fit this state: layer placement or shape differs"
+        );
+    }
+
+    /// [`restore_state`](Self::restore_state) with the placement check
+    /// surfaced instead of panicking: `false` when any layer of `snap` was
+    /// captured in a different placement (or shape) than this state runs it
+    /// in. The token window and PLE history are only committed when every
+    /// layer took its state, so a rejected snapshot never leaves the sequence
+    /// half-resumed.
+    pub fn restore_state_checked(&mut self, snap: &StateSnapshot) -> bool {
+        if self.layers.len() != snap.layers.len() {
+            return false;
+        }
+        let mut all = true;
         for (l, s) in self.layers.iter_mut().zip(&snap.layers) {
             match (l, s) {
                 (LayerState::Recurrent(cur), LayerSnap::Recurrent(saved)) => {
@@ -663,11 +704,18 @@ impl ModelState {
                 (LayerState::Attention(cur), LayerSnap::Attention(saved)) => {
                     cur.restore(saved);
                 }
-                _ => {}
+                #[cfg(feature = "cuda")]
+                (LayerState::Cuda(d), LayerSnap::CudaRecurrent(saved)) => {
+                    all &= d.import_state(saved).unwrap_or(false);
+                }
+                _ => all = false,
             }
         }
-        self.tokens.clone_from(&snap.tokens);
-        self.ple_conv.clone_from(&snap.ple_conv);
+        if all {
+            self.tokens.clone_from(&snap.tokens);
+            self.ple_conv.clone_from(&snap.ple_conv);
+        }
+        all
     }
 }
 

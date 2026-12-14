@@ -33,6 +33,50 @@ use super::{FullAttn, Qwen4Config};
 use crate::ops::softmax;
 use crate::qwen4::hc::glue;
 use half::{f16, slice::HalfFloatSliceExt};
+use std::cell::RefCell;
+
+/// Per-thread reused buffers for one attention step. `forward` takes the whole
+/// set by value and puts it back before returning, so a token reuses the
+/// previous token's allocations. Every buffer is cleared and re-sized to the
+/// same values a fresh `vec![0.0; n]` would hold, so the arithmetic is
+/// unchanged.
+#[derive(Default)]
+struct Scratch {
+    q: Vec<f32>,
+    both: Vec<f32>,
+    gate: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    key: Vec<f32>,
+    q_idx: Vec<f32>,
+    out: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+/// `theta^(-i / (n_rot/2))` for one rotary width, rebuilt only when the width
+/// or theta changes (they are per-run constants today).
+struct RopeFreqs {
+    key: (usize, u32),
+    freqs: Vec<f32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch {
+        q: Vec::new(),
+        both: Vec::new(),
+        gate: Vec::new(),
+        k: Vec::new(),
+        v: Vec::new(),
+        key: Vec::new(),
+        q_idx: Vec::new(),
+        out: Vec::new(),
+        scores: Vec::new(),
+    }) };
+    static ROPE_FREQS: RefCell<RopeFreqs> = const { RefCell::new(RopeFreqs {
+        key: (0, 0),
+        freqs: Vec::new(),
+    }) };
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Rows {
@@ -246,12 +290,24 @@ fn rope_tables(n_rot: usize, theta: f32, pos: usize) -> (Vec<f32>, Vec<f32>) {
     let half = n_rot / 2;
     let mut cos = Vec::with_capacity(half);
     let mut sin = Vec::with_capacity(half);
-    for i in 0..half {
-        let freq = theta.powf(-(i as f32) / half as f32);
-        let angle = pos as f32 * freq;
-        cos.push(angle.cos());
-        sin.push(angle.sin());
-    }
+    ROPE_FREQS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.key != (n_rot, theta.to_bits()) {
+            cache.freqs.clear();
+            cache.freqs.reserve(half);
+            for i in 0..half {
+                // Same expression as before; caching only hoists it out of the
+                // per-token call, so every stored value is bit-identical.
+                cache.freqs.push(theta.powf(-(i as f32) / half as f32));
+            }
+            cache.key = (n_rot, theta.to_bits());
+        }
+        for &freq in &cache.freqs {
+            let angle = pos as f32 * freq;
+            cos.push(angle.cos());
+            sin.push(angle.sin());
+        }
+    });
     (cos, sin)
 }
 
@@ -343,29 +399,44 @@ pub fn forward(
         glue::ATTN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let mut stage = prof.then(std::time::Instant::now);
+    let Scratch {
+        mut q,
+        mut both,
+        gate: mut gate_buf,
+        mut k,
+        mut v,
+        mut key,
+        mut q_idx,
+        mut out,
+        mut scores,
+    } = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
 
     // q_proj: per head the reference emits [query, gate]. A tensor without the
     // gate rows is read as query only (no gate), which the reference never has.
-    let mut q = vec![0.0f32; q_row];
-    let gate = if w.q.rows() == 2 * q_row {
-        let mut both = vec![0.0f32; 2 * q_row];
+    q.clear();
+    q.resize(q_row, 0.0);
+    let has_gate = w.q.rows() == 2 * q_row;
+    if has_gate {
+        both.clear();
+        both.resize(2 * q_row, 0.0);
         w.q.matvec(x, &mut both);
-        let mut gate = vec![0.0f32; q_row];
+        gate_buf.clear();
+        gate_buf.resize(q_row, 0.0);
         for ((qs, gs), src) in q
             .chunks_exact_mut(hd)
-            .zip(gate.chunks_exact_mut(hd))
+            .zip(gate_buf.chunks_exact_mut(hd))
             .zip(both.chunks_exact(2 * hd))
         {
             qs.copy_from_slice(&src[..hd]);
             gs.copy_from_slice(&src[hd..]);
         }
-        Some(gate)
     } else {
         w.q.matvec(x, &mut q);
-        None
-    };
-    let mut k = vec![0.0f32; kv_row];
-    let mut v = vec![0.0f32; kv_row];
+    }
+    k.clear();
+    k.resize(kv_row, 0.0);
+    v.clear();
+    v.resize(kv_row, 0.0);
     w.k.matvec(x, &mut k);
     w.v.matvec(x, &mut v);
     if let Some(t) = stage.take() {
@@ -394,12 +465,13 @@ pub fn forward(
     cache.v.put(pos * kv_row, &v);
 
     cache.len += 1;
-    let mut q_idx = Vec::new();
+    q_idx.clear();
     let ratio = cache.ratio;
     if ratio != 0 {
-        let mut key = vec![0.; cache.idx_row];
+        key.clear();
+        key.resize(cache.idx_row, 0.);
         w.idx_k.matvec(x, &mut key);
-        for (sum, val) in cache.pending.iter_mut().zip(key) {
+        for (sum, val) in cache.pending.iter_mut().zip(&key) {
             *sum += val;
         }
         if cache.len.is_multiple_of(ratio) {
@@ -432,8 +504,10 @@ pub fn forward(
     // value aggregation, then the gate.
     let group = cfg.n_heads / cfg.n_kv_heads;
     let scale = 1.0 / (hd as f32).sqrt();
-    let mut out = vec![0.0f32; q_row];
-    let mut scores = vec![0.0f32; selected.len()];
+    out.clear();
+    out.resize(q_row, 0.0);
+    scores.clear();
+    scores.resize(selected.len(), 0.0);
     for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
         let kbase = (h / group) * hd;
         for (s, &t) in scores.iter_mut().zip(&selected) {
@@ -446,8 +520,8 @@ pub fn forward(
                 *o += p * val;
             }
         }
-        if let Some(g) = &gate {
-            for (o, g) in oh.iter_mut().zip(&g[h * hd..(h + 1) * hd]) {
+        if has_gate {
+            for (o, g) in oh.iter_mut().zip(&gate_buf[h * hd..(h + 1) * hd]) {
                 *o *= sigmoid(*g);
             }
         }
@@ -462,6 +536,19 @@ pub fn forward(
     if let Some(t) = stage.take() {
         glue::add(glue::ATTN_O, t);
     }
+    SCRATCH.with(|c| {
+        *c.borrow_mut() = Scratch {
+            q,
+            both,
+            gate: gate_buf,
+            k,
+            v,
+            key,
+            q_idx,
+            out,
+            scores,
+        };
+    });
     y
 }
 

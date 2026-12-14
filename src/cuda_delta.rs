@@ -166,6 +166,28 @@ pub struct CudaDelta {
     failed: bool,
 }
 
+/// A DeltaNet block's sequence state, copied off the device (see
+/// [`CudaDelta::export_state`]).
+///
+/// These two buffers are the whole of what a recurrent block carries between
+/// tokens: `qkv`, `value` and `factors` are per-token scratch that every `run`
+/// rewrites before use. `Clone` so a snapshot can be kept and restored more
+/// than once, matching the CPU [`crate::qwen4::deltanet::DeltaState`].
+#[derive(Clone, Debug)]
+pub struct CudaDeltaState {
+    /// `conv_dim * (conv_k - 1)` floats: the short-conv inputs, oldest first.
+    pub history: Vec<f32>,
+    /// `n_v_heads * head_dim * head_dim` floats: `S[k][v]` transposed per head.
+    pub state: Vec<f32>,
+}
+
+impl CudaDeltaState {
+    /// Host bytes this capture costs: the per-layer cost of a device snapshot.
+    pub fn len_bytes(&self) -> usize {
+        (self.history.len() + self.state.len()) * std::mem::size_of::<f32>()
+    }
+}
+
 impl std::fmt::Debug for CudaDelta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CudaDelta")
@@ -1365,6 +1387,53 @@ impl CudaDelta {
         self.launch_matvec(true, false)
     }
 
+    /// Copy the two device-resident sequence buffers to the host.
+    ///
+    /// This is what a prefix snapshot needs from a GPU-placed block, and it is
+    /// constant-size: the conv window and the delta state are both shaped by
+    /// the model alone, so the capture does not grow with the sequence. `Err`
+    /// only on a driver failure; the caller treats that as "no snapshot".
+    pub fn export_state(&self) -> Result<CudaDeltaState, String> {
+        // `clone_dtoh` is the async copy with no sync of its own, so the
+        // stream is drained before the host buffers are handed out.
+        let history = self
+            .stream
+            .clone_dtoh(&self.history)
+            .map_err(|e| format!("CUDA state export: {e}"))?;
+        let state = self
+            .stream
+            .clone_dtoh(&self.state)
+            .map_err(|e| format!("CUDA state export: {e}"))?;
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("CUDA state export: {e}"))?;
+        Ok(CudaDeltaState { history, state })
+    }
+
+    /// Put an [`export_state`](Self::export_state) capture back into this
+    /// block's device buffers.
+    ///
+    /// `Ok(false)` when the capture came from a block of another shape, so a
+    /// caller can treat it as "not mine" instead of as a fault; `Err` only on
+    /// a driver failure. Weights are untouched: a capture is only meaningful in
+    /// the placement and shape it was taken from.
+    pub fn import_state(&mut self, s: &CudaDeltaState) -> Result<bool, String> {
+        if s.history.len() != self.history.len() || s.state.len() != self.state.len() {
+            return Ok(false);
+        }
+        self.stream
+            .memcpy_htod(&s.history, &mut self.history)
+            .map_err(|e| format!("CUDA state import: {e}"))?;
+        self.stream
+            .memcpy_htod(&s.state, &mut self.state)
+            .map_err(|e| format!("CUDA state import: {e}"))?;
+        // The next token's kernels must not read these buffers mid-copy.
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("CUDA state import: {e}"))?;
+        Ok(true)
+    }
+
     /// Pull the block's output row back through the pinned staging buffer and
     /// reject a non-finite one.
     fn readback(&mut self) -> Result<Vec<f32>, String> {
@@ -1993,6 +2062,72 @@ mod tests {
             println!("{qkv_ty:?}: graph vs direct bits differing {bad}");
             assert_eq!(bad, 0, "{qkv_ty:?} graph replay is not bit-identical");
         }
+    }
+
+    /// A prefix snapshot of a GPU-placed block must survive the round trip
+    /// through the host buffers **bit for bit**: run, capture, run further,
+    /// restore, run the same tokens again. Anything the export misses shows up
+    /// as a diverging output row, so this is the gate for device-state
+    /// snapshots (snapshot_state used to return `None` for such layers).
+    #[test]
+    #[ignore = "requires CUDA hardware and NVRTC"]
+    fn state_roundtrip_bits() {
+        let c = real_cfg();
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 29) as f32 - 14.) * 0.013)
+            .collect();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+
+        let head: Vec<Vec<f32>> = (0..3).map(|_| gpu.run(&w, &x).unwrap()).collect();
+        let t0 = std::time::Instant::now();
+        let snap_a = gpu.export_state().unwrap();
+        let export_us = t0.elapsed().as_secs_f64() * 1e6;
+        println!(
+            "snapshot: {} floats ({} KiB) per layer, export {export_us:.0} us",
+            snap_a.history.len() + snap_a.state.len(),
+            snap_a.len_bytes() / 1024
+        );
+        assert_eq!(snap_a.history.len(), gpu.history.len());
+        assert_eq!(snap_a.state.len(), gpu.state.len());
+
+        let tail: Vec<Vec<f32>> = (0..3).map(|_| gpu.run(&w, &x).unwrap()).collect();
+        let snap_b = gpu.export_state().unwrap();
+        // The sequence moved on: otherwise a no-op import would pass.
+        let moved = snap_a
+            .state
+            .iter()
+            .zip(&snap_b.state)
+            .chain(snap_a.history.iter().zip(&snap_b.history))
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        assert!(
+            moved > 0,
+            "recurrent state did not evolve; check is vacuous"
+        );
+        assert!(head.iter().flatten().any(|v| *v != 0.0));
+
+        let t0 = std::time::Instant::now();
+        assert!(gpu.import_state(&snap_a).unwrap());
+        let import_us = t0.elapsed().as_secs_f64() * 1e6;
+        let again: Vec<Vec<f32>> = (0..3).map(|_| gpu.run(&w, &x).unwrap()).collect();
+        let bad = tail
+            .iter()
+            .flatten()
+            .zip(again.iter().flatten())
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        println!("restore {import_us:.0} us, bits after restore differing {bad}");
+        assert_eq!(bad, 0, "restored state is not bit-identical to the capture");
+
+        // The same capture restores twice, and a capture from another shape is
+        // refused rather than written into mismatched buffers.
+        assert!(gpu.import_state(&snap_b).unwrap());
+        let mut other = CudaDelta::new(&cfg(), &weights(&cfg()), 1 << 30).unwrap();
+        assert!(
+            !other.import_state(&snap_a).unwrap(),
+            "shape mismatch accepted"
+        );
     }
 
     /// Per-phase cost of one real-shape block, then the end-to-end step next to
