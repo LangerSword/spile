@@ -5,7 +5,22 @@ use std::sync::Arc;
 use memmap2::Mmap;
 use rayon::prelude::*;
 
-use crate::quant::{dequantize, dot_row, GgmlType};
+use crate::quant::{dequantize, dot_row, dot_row_q8_act, GgmlType, Q8Act};
+
+/// `SPILE_QUANT_ACT=1` swaps the f32 activation dots for the int8
+/// (`Q8_0` activation x quantized weights) kernels where a type has one.
+///
+/// Read once: the flag decides a per-call branch, and the environment cannot
+/// change under a running process in a way callers expect to observe.
+fn quant_act_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SPILE_QUANT_ACT").as_deref() == Ok("1"))
+}
+
+/// Types [`crate::quant::dot_row_q8_act`] has an integer kernel for.
+fn quant_act_type(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0)
+}
 
 /// Where a tensor's bytes live.
 #[derive(Clone)]
@@ -219,6 +234,27 @@ impl Qt {
         {
             return;
         }
+        // Env-gated fast path: quantize the activation once for the whole
+        // matvec and run the int8 kernels. The quantization cost is amortized
+        // over every row, and the numbers drift by the 8-bit rounding of `x`
+        // (see `quant::Q8Act`), which is why it is off by default.
+        if quant_act_on() && quant_act_type(ty) {
+            let act = Q8Act::quantize(x);
+            let dot = |r: usize| {
+                let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
+                dot_row_q8_act(ty, row, &act).unwrap_or_else(|| dot_row(ty, row, x))
+            };
+            if out.len() >= PAR_MIN_ROWS {
+                out.par_iter_mut()
+                    .enumerate()
+                    .for_each(|(r, o)| *o = dot(r));
+            } else {
+                for (r, o) in out.iter_mut().enumerate() {
+                    *o = dot(r);
+                }
+            }
+            return;
+        }
         let dot = |r: usize| {
             dot_row(
                 ty,
@@ -300,6 +336,34 @@ impl Qt {
         scratch.clear();
         scratch.resize(rows * tokens, 0.0);
         let tmp = &mut scratch[..rows * tokens];
+        // Env-gated fast path for prefill: quantize each token's activation
+        // once, then every row dots all of them with the int8 kernels. Unlike
+        // the `lattice` path below this re-reads each row's grid/packed bytes
+        // per token, so it only pays off when the integer dot's extra
+        // throughput beats the once-per-row decode.
+        if quant_act_on() && quant_act_type(ty) {
+            let acts: Vec<Q8Act> = (0..tokens)
+                .map(|t| Q8Act::quantize(&xs[t * cols..(t + 1) * cols]))
+                .collect();
+            let run = |r: usize, slot: &mut [f32]| {
+                let row = &window[r * row_bytes..(r + 1) * row_bytes];
+                for (t, o) in slot.iter_mut().enumerate() {
+                    *o = dot_row_q8_act(ty, row, &acts[t])
+                        .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
+                }
+            };
+            if rows >= 256 || rows * tokens >= 4096 {
+                tmp.par_chunks_mut(tokens)
+                    .enumerate()
+                    .for_each(|(r, slot)| run(r, slot));
+            } else {
+                for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
+                    run(r, slot);
+                }
+            }
+            transpose_token_major(tmp, tokens, rows, out);
+            return;
+        }
         // Fast path: decode each row's blocks into the exact per-element
         // lattice plus its group scales once, then dot every token of the
         // chunk against that buffer. Reproduces `dot_row`'s per-output

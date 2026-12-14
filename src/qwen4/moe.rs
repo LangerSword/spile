@@ -4,7 +4,7 @@ use crate::cache::ExpertCache;
 #[cfg(feature = "cuda")]
 use crate::cuda_expert::{CudaExpertRegistry, RegistryStats};
 use crate::ops::{silu, softmax};
-use crate::quant::{dot_row, GgmlType};
+use crate::quant::{dot_row, dot_row_q8_act, GgmlType, Q8Act};
 use crate::qwen4::{Moe, Qwen4Config};
 use crate::tensor::Qt;
 use rayon::prelude::*;
@@ -385,9 +385,25 @@ fn forward_rows(
         1
     };
     let picks: Vec<usize> = picked.iter().map(|&(e, _)| e).collect();
-    let dot = |t: &Qt, r: usize, input: &[f32]| {
+    // SPILE_QUANT_ACT=1: int8 activation kernels (same gate as tensor.rs).
+    static QACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let qact = *QACT.get_or_init(|| std::env::var("SPILE_QUANT_ACT").as_deref() == Ok("1"));
+    let qact_ty = |t: &Qt| {
+        matches!(
+            t.ty(),
+            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0
+        )
+    };
+    let ax = (qact && qact_ty(&w.gate_exps)).then(|| Q8Act::quantize(x));
+    let dot_q = |t: &Qt, r: usize, input: &[f32], act: Option<&Q8Act>| -> f32 {
         let stride = t.ty().n_bytes_for(t.cols()).unwrap();
-        dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
+        let row = &t.data()[r * stride..(r + 1) * stride];
+        match act {
+            Some(a) => {
+                dot_row_q8_act(t.ty(), row, a).unwrap_or_else(|| dot_row(t.ty(), row, input))
+            }
+            None => dot_row(t.ty(), row, input),
+        }
     };
     let t = prof.then(Instant::now);
     let mut activated = vec![0.; picked.len() * f];
@@ -396,7 +412,7 @@ fn forward_rows(
     // the per-group horizontal sums a single chain has to serialise.
     let gate_up_at = |i: usize| -> f32 {
         let row = picks[i / f] * f + i % f;
-        silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x)
+        silu(dot_q(&w.gate_exps, row, x, ax.as_ref())) * dot_q(&w.up_exps, row, x, ax.as_ref())
     };
     if r == 1 {
         activated
@@ -419,13 +435,21 @@ fn forward_rows(
         times.gate_up = t.elapsed().as_secs_f64();
     }
     let t = prof.then(Instant::now);
+    let aacts: Vec<Option<Q8Act>> = if qact && qact_ty(&w.down_exps) {
+        (0..picked.len())
+            .map(|s| Some(Q8Act::quantize(&activated[s * f..(s + 1) * f])))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut outputs = vec![0.; picked.len() * hidden];
     let down_at = |i: usize| -> f32 {
         let slot = i / hidden;
-        dot(
+        dot_q(
             &w.down_exps,
             picks[slot] * hidden + i % hidden,
             &activated[slot * f..(slot + 1) * f],
+            aacts.get(slot).and_then(|a| a.as_ref()),
         )
     };
     if r == 1 {
@@ -952,9 +976,26 @@ fn routed_uncached(
 ) {
     let f = cfg.ffn_expert;
     let hidden = cfg.hidden;
-    let dot = |t: &Qt, r: usize, input: &[f32]| {
+    // SPILE_QUANT_ACT=1: quantize each input once and use the int8 kernels
+    // (same gate as tensor.rs; quantized weight types only).
+    static QACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let qact = *QACT.get_or_init(|| std::env::var("SPILE_QUANT_ACT").as_deref() == Ok("1"));
+    let qact_ty = |t: &Qt| {
+        matches!(
+            t.ty(),
+            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0
+        )
+    };
+    let ax = (qact && qact_ty(&w.gate_exps)).then(|| Q8Act::quantize(x));
+    let dot_q = |t: &Qt, r: usize, input: &[f32], act: Option<&Q8Act>| -> f32 {
         let stride = t.ty().n_bytes_for(t.cols()).unwrap();
-        dot_row(t.ty(), &t.data()[r * stride..(r + 1) * stride], input)
+        let row = &t.data()[r * stride..(r + 1) * stride];
+        match act {
+            Some(a) => {
+                dot_row_q8_act(t.ty(), row, a).unwrap_or_else(|| dot_row(t.ty(), row, input))
+            }
+            None => dot_row(t.ty(), row, input),
+        }
     };
     let mut activated = vec![0.; picked.len() * f];
     activated
@@ -963,8 +1004,16 @@ fn routed_uncached(
         .enumerate()
         .for_each(|(i, y)| {
             let row = picked[i / f].0 * f + i % f;
-            *y = silu(dot(&w.gate_exps, row, x)) * dot(&w.up_exps, row, x);
+            *y = silu(dot_q(&w.gate_exps, row, x, ax.as_ref()))
+                * dot_q(&w.up_exps, row, x, ax.as_ref());
         });
+    let aacts: Vec<Option<Q8Act>> = if qact && qact_ty(&w.down_exps) {
+        (0..picked.len())
+            .map(|s| Some(Q8Act::quantize(&activated[s * f..(s + 1) * f])))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut outputs = vec![0.; picked.len() * hidden];
     outputs
         .par_iter_mut()
@@ -972,10 +1021,12 @@ fn routed_uncached(
         .enumerate()
         .for_each(|(i, y)| {
             let slot = i / hidden;
-            *y = dot(
+            let input = &activated[slot * f..(slot + 1) * f];
+            *y = dot_q(
                 &w.down_exps,
                 picked[slot].0 * hidden + i % hidden,
-                &activated[slot * f..(slot + 1) * f],
+                input,
+                aacts.get(slot).and_then(|a| a.as_ref()),
             );
         });
     for ((_, weight), values) in picked.iter().zip(outputs.chunks_exact(hidden)) {

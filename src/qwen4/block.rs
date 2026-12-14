@@ -499,15 +499,27 @@ impl ModelState {
     }
 
     /// One hyper-connection mix: the resident site's CUDA pair when placement
-    /// succeeded, otherwise [`hc::mix`]. Any device failure latches that site
-    /// back to the CPU for the rest of the run.
-    fn hc_mix(&mut self, cfg: &Qwen4Config, hc: &Hc, stream: &[f32], site: usize) -> Vec<f32> {
+    /// succeeded, otherwise [`hc::mix_with_norm`]. Any device failure latches
+    /// that site back to the CPU for the rest of the run.
+    ///
+    /// Returns the mixed hidden vector and the grouped RMS norm of `stream`,
+    /// which [`hc::apply_with_norm`] then reuses: the decode step always
+    /// follows this call with an apply over the same, still unmodified stream,
+    /// and the apply would otherwise recompute the identical norm. Both paths
+    /// hand back exactly what their own `norm_streams_into` wrote, so the
+    /// arithmetic downstream is unchanged.
+    fn hc_mix(
+        &mut self,
+        cfg: &Qwen4Config,
+        hc: &Hc,
+        stream: &[f32],
+        site: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
         #[cfg(feature = "cuda")]
         if let Some(slots) = self.hc_gpu.as_mut() {
             if let Some(plan) = slots.get_mut(site).and_then(Option::as_mut) {
-                if let Some((x, _xn)) = hc::mix_cuda(cfg, hc, stream, &mut plan.down, &mut plan.up)
-                {
-                    return x;
+                if let Some((x, xn)) = hc::mix_cuda(cfg, hc, stream, &mut plan.down, &mut plan.up) {
+                    return (x, xn);
                 }
             }
             if slots.get(site).is_some_and(Option::is_some) {
@@ -518,7 +530,7 @@ impl ModelState {
             }
         }
         let _ = site;
-        hc::mix(cfg, hc, stream)
+        hc::mix_with_norm(cfg, hc, stream)
     }
 
     /// Attempt the hyper-connection placement once, from the startup
@@ -1270,7 +1282,7 @@ fn step(
         // The attention half: mix the streams down, run the attention or the
         // DeltaNet, scatter the output back into every stream.
         let t = prof.then(Instant::now);
-        let x = st.hc_mix(cfg, &layer.hc_attn, &stream, i * 2);
+        let (x, xn) = st.hc_mix(cfg, &layer.hc_attn, &stream, i * 2);
         if let Some(t) = t {
             sub[SUB_ATTN_MIX] += t.elapsed().as_secs_f64();
         }
@@ -1330,7 +1342,7 @@ fn step(
             sink(Stage::AttnOut, i, &y);
         }
         let t = prof.then(Instant::now);
-        stream = hc::apply(cfg, &layer.hc_attn, &stream, &y);
+        stream = hc::apply_with_norm(cfg, &layer.hc_attn, &stream, &y, xn);
         if let Some(t) = t {
             sub[SUB_ATTN_APPLY] += t.elapsed().as_secs_f64();
         }
@@ -1341,7 +1353,7 @@ fn step(
         // The MoE half: the same mix / run / apply.
         let t_ffn = prof.then(Instant::now);
         let t = prof.then(Instant::now);
-        let x = st.hc_mix(cfg, &layer.hc_ffn, &stream, i * 2 + 1);
+        let (x, xn) = st.hc_mix(cfg, &layer.hc_ffn, &stream, i * 2 + 1);
         if let Some(t) = t {
             sub[SUB_MOE_MIX] += t.elapsed().as_secs_f64();
         }
@@ -1373,7 +1385,7 @@ fn step(
             sink(Stage::FfnOut, i, &y);
         }
         let t = prof.then(Instant::now);
-        stream = hc::apply(cfg, &layer.hc_ffn, &stream, &y);
+        stream = hc::apply_with_norm(cfg, &layer.hc_ffn, &stream, &y, xn);
         if let Some(t) = t {
             sub[SUB_MOE_APPLY] += t.elapsed().as_secs_f64();
         }

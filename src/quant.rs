@@ -858,14 +858,93 @@ pub fn dot_row_q8_act(ty: GgmlType, row: &[u8], act: &Q8Act) -> Option<f32> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn hsum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+unsafe fn hsum_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
-    let hi = _mm256_extracti128_si256(v, 1);
-    let lo = _mm256_castsi256_si128(v);
-    let s = _mm_add_epi32(lo, hi);
-    let s = _mm_hadd_epi32(s, s);
-    let s = _mm_hadd_epi32(s, s);
-    _mm_cvtsi128_si32(s)
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(s)
+}
+
+// The three kernels below share one shape: the integer madd produces an
+// 8-lane i32 vector of partial sums over a 32-value group, that vector is
+// converted to f32 and scaled by `weight_scale * act_scale` for the group,
+// and it is folded into an f32 accumulator vector. Only the very last
+// reduction is horizontal (one `hsum_ps` per row), so a group costs
+// `cvtepi32_ps + mul + add` instead of a serial `vextracti128/hadd/hadd/
+// cvtsi128` chain plus three scalar ops - the old shape spent more cycles
+// reducing the group than computing it.
+
+/// The 8-lane integer dot of one 32-value IQ3_XXS group.
+///
+/// `grid` bytes are magnitudes 0..62 (unsigned) and the sign mask comes from
+/// the 7-bit code, so the mask goes on `x` via `psignb` and the magnitudes
+/// stay the usable `maddubs` operand.
+///
+/// # Safety
+/// AVX2; `qs` must point at this group's 8 grid indices and `xq` at its 32
+/// activation quants.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn iq3_group_dots(
+    sign: &[u64; 256],
+    aux: u32,
+    qs: *const u8,
+    xq: *const i8,
+) -> std::arch::x86_64::__m256i {
+    use crate::iq_tables::IQ3XXS_GRID;
+    use std::arch::x86_64::*;
+    // Grid word `k` occupies bytes 4k..4k+4 of the 32-value vector, so the
+    // eight words load straight into consecutive 32-bit lanes.
+    let w = _mm256_setr_epi32(
+        IQ3XXS_GRID[*qs as usize] as i32,
+        IQ3XXS_GRID[*qs.add(1) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(2) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(3) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(4) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(5) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(6) as usize] as i32,
+        IQ3XXS_GRID[*qs.add(7) as usize] as i32,
+    );
+    let sg = _mm256_setr_epi64x(
+        sign[(aux & 127) as usize] as i64,
+        sign[((aux >> 7) & 127) as usize] as i64,
+        sign[((aux >> 14) & 127) as usize] as i64,
+        sign[((aux >> 21) & 127) as usize] as i64,
+    );
+    let x = _mm256_loadu_si256(xq as *const __m256i);
+    // grid is 0..62 and x is -127..127, so a pair sums to at most
+    // 2*62*127 = 15748: `maddubs` cannot saturate i16 here.
+    let pairs = _mm256_maddubs_epi16(w, _mm256_sign_epi8(x, sg));
+    _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
+}
+
+/// The 32 signed codebook values of one IQ4_XS group, as an i8 vector.
+///
+/// Low nibbles (values 0..16) fill the low lane and high nibbles (16..32) the
+/// high lane, so byte `i` of the result multiplies activation quant `i`.
+///
+/// # Safety
+/// AVX2; `qp` must point at this group's 16 packed bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn iq4_group_values(
+    qp: *const u8,
+    table: std::arch::x86_64::__m256i,
+    low_mask: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // One broadcast load feeds both nibble planes; the blend drops the low
+    // nibbles into lane 0 and the high nibbles into lane 1, which is the
+    // "values 0..16 then 16..32" order the dequantizer uses.
+    let q = _mm256_broadcastsi128_si256(_mm_loadu_si128(qp as *const __m128i));
+    let lo = _mm256_and_si256(q, low_mask);
+    let hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), low_mask);
+    _mm256_shuffle_epi8(table, _mm256_blend_epi32(lo, hi, 0b1111_0000))
 }
 
 /// IQ3_XXS against a Q8_0 activation: 256 values per 98-byte block, eight
@@ -882,7 +961,7 @@ unsafe fn hsum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn q8_act_dot_iq3_xxs(row: &[u8], act: &Q8Act) -> f32 {
-    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    use crate::iq_tables::KSIGNS_IQ2XS;
     use std::arch::x86_64::*;
     // 8 bytes of 0x01/0xff per 7-bit sign group: the byte form `psignb` wants.
     // The sign byte must come from `KSIGNS_IQ2XS`, which is a scatter table
@@ -907,56 +986,33 @@ pub unsafe fn q8_act_dot_iq3_xxs(row: &[u8], act: &Q8Act) -> f32 {
         t
     }
     static SIGN: [u64; 256] = sign_bytes();
-    let ones = _mm256_set1_epi16(1);
-    let aq = act.quants();
-    let ad = act.scales();
-    let mut total = 0.0f32;
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let mut acc = _mm256_setzero_ps();
     let (blocks, _) = row.as_chunks::<98>();
     for (b, block) in blocks.iter().enumerate() {
         let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
         let qp = block.as_ptr().add(2);
         let sp = block.as_ptr().add(66);
+        let xb = aq.add(b * 256);
         for ib32 in 0..8usize {
             let aux = u32::from_le_bytes(*sp.add(4 * ib32).cast::<[u8; 4]>());
             let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
-            let qs = qp.add(ib32 * 8);
-            // Four sign groups of 8 values, assembled into one 32-value vector:
-            // each group's packed grid word pair is grid[i1] | grid[i2] << 32,
-            // whose little-endian bytes are grid1[0..4] then grid2[0..4].
-            let w = _mm256_set_epi64x(
-                (IQ3XXS_GRID[*qs.add(6) as usize] as u64
-                    | (IQ3XXS_GRID[*qs.add(7) as usize] as u64) << 32) as i64,
-                (IQ3XXS_GRID[*qs.add(4) as usize] as u64
-                    | (IQ3XXS_GRID[*qs.add(5) as usize] as u64) << 32) as i64,
-                (IQ3XXS_GRID[*qs.add(2) as usize] as u64
-                    | (IQ3XXS_GRID[*qs.add(3) as usize] as u64) << 32) as i64,
-                (IQ3XXS_GRID[*qs.add(0) as usize] as u64
-                    | (IQ3XXS_GRID[*qs.add(1) as usize] as u64) << 32) as i64,
-            );
-            let sg = _mm256_set_epi64x(
-                SIGN[((aux >> 21) & 127) as usize] as i64,
-                SIGN[((aux >> 14) & 127) as usize] as i64,
-                SIGN[((aux >> 7) & 127) as usize] as i64,
-                SIGN[(aux & 127) as usize] as i64,
-            );
             let g = b * 8 + ib32;
-            let xq = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
-            // grid is 0..62 and x is -127..127, so a pair sums to at most
-            // 2*62*127 = 15748: `maddubs` cannot saturate i16 here.
-            let xs = _mm256_sign_epi8(xq, sg);
-            let pairs = _mm256_maddubs_epi16(w, xs);
-            let dots = _mm256_madd_epi16(pairs, ones);
-            let s = hsum_epi32(dots);
-            total += s as f32 * db * ad[g];
+            let dots = iq3_group_dots(&SIGN, aux, qp.add(ib32 * 8), xb.add(ib32 * 32));
+            let scale = _mm256_set1_ps(db * *ad.add(g));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scale));
         }
     }
-    total
+    hsum_ps(acc)
 }
 
 /// IQ4_XS against a Q8_0 activation: 136 bytes per block, 8 groups of 32 with
-/// a 6-bit group scale `d*(ls-32)`. The codebook is signed, so both sides go
-/// through `cvtepi8_epi16` and `madd_epi16` (i16 x i16, no saturation), low
-/// nibbles (values 0..16) before high nibbles (16..32) as in the dequantizer.
+/// a 6-bit group scale `d*(ls-32)`. The 16-entry codebook is signed, so it goes
+/// in as its magnitude (`abs_epi8`, <= 127) with the sign applied to the
+/// activation, letting one `maddubs` cover a whole group; low nibbles
+/// (values 0..16) fill the low lane and high nibbles (16..32) the high lane, as
+/// in the dequantizer.
 ///
 /// # Safety
 /// The CPU must support AVX2 and `act` must match this row's length.
@@ -969,11 +1025,14 @@ pub unsafe fn q8_act_dot_iq4_xs(row: &[u8], act: &Q8Act) -> f32 {
     for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
         *k = v as u8;
     }
-    let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
-    let low_mask = _mm_set1_epi8(0x0F);
-    let aq = act.quants();
-    let ad = act.scales();
-    let mut total = 0.0f32;
+    // The 16-entry codebook in both lanes, so a single 256-bit shuffle decodes
+    // a whole group's 32 nibbles.
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(kv.as_ptr() as *const __m128i));
+    let low_mask = _mm256_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let mut acc = _mm256_setzero_ps();
     let (blocks, _) = row.as_chunks::<136>();
     for (b, block) in blocks.iter().enumerate() {
         let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
@@ -985,21 +1044,20 @@ pub unsafe fn q8_act_dot_iq4_xs(row: &[u8], act: &Q8Act) -> f32 {
             // from scales_h; both collapse to a shift by 4*ib and 2*ib.
             let ls = ((scales_l >> (4 * ib)) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
             let dl = d * (ls as i32 - 32) as f32;
-            let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
-            let lo = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
-            let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
             let g = b * 8 + ib;
-            let xp = aq.as_ptr().add(g * 32);
-            let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
-            let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
-            let w0 = _mm256_cvtepi8_epi16(lo);
-            let w1 = _mm256_cvtepi8_epi16(hi);
-            let dots = _mm256_add_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
-            let s = hsum_epi32(dots);
-            total += s as f32 * dl * ad[g];
+            let w = iq4_group_values(qp.add(ib * 16), table, low_mask);
+            let x = _mm256_loadu_si256(aq.add(g * 32) as *const __m256i);
+            // The codebook is signed, so its magnitude is the unsigned operand
+            // (`maddubs` wants u8 x i8) and its sign rides on `x` through
+            // `psignb`: |codebook| <= 127 and |x| <= 127, so a pair sums to at
+            // most 2*127*127 = 32258 and cannot saturate i16.
+            let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
+            let dots = _mm256_madd_epi16(pairs, ones);
+            let scale = _mm256_set1_ps(dl * *ad.add(g));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scale));
         }
     }
-    total
+    hsum_ps(acc)
 }
 
 /// Q8_0 weights against a Q8_0 activation: 34 bytes per block, one integer
@@ -1011,23 +1069,49 @@ pub unsafe fn q8_act_dot_iq4_xs(row: &[u8], act: &Q8Act) -> f32 {
 #[target_feature(enable = "avx2")]
 pub unsafe fn q8_act_dot_q8_0(row: &[u8], act: &Q8Act) -> f32 {
     use std::arch::x86_64::*;
-    let aq = act.quants();
-    let ad = act.scales();
-    let mut total = 0.0f32;
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let ones = _mm256_set1_epi16(1);
+    // Two accumulators: the single `acc` chain would serialise one f32 add
+    // (3 cycles) per 32 values, which is the whole budget for a block.
+    let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
     let (blocks, _) = row.as_chunks::<34>();
-    for (b, block) in blocks.iter().enumerate() {
-        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
-        // 32 quants per block: two 16-lane halves, low half first.
-        let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(block.as_ptr().add(2).cast::<__m128i>()));
-        let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(block.as_ptr().add(18).cast::<__m128i>()));
-        let xp = aq.as_ptr().add(b * 32);
-        let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
-        let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
-        let dots = _mm256_add_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
-        let s = hsum_epi32(dots);
-        total += s as f32 * d * ad[b];
+    let n = blocks.len();
+    let mut b = 0;
+    while b + 1 < n {
+        // 32 quants per block: -128 is valid in the weights (never in the
+        // activation), so the magnitude is the unsigned `maddubs` operand and
+        // the weight's sign is applied to `x` - a pair of the extremes is
+        // 2*128*127 = 32512, inside i16.
+        let blk0 = &blocks[b];
+        let blk1 = &blocks[b + 1];
+        let d0 = f16::from_bits(u16::from_le_bytes([blk0[0], blk0[1]])).to_f32();
+        let d1 = f16::from_bits(u16::from_le_bytes([blk1[0], blk1[1]])).to_f32();
+        let w0 = _mm256_loadu_si256(blk0.as_ptr().add(2).cast::<__m256i>());
+        let w1 = _mm256_loadu_si256(blk1.as_ptr().add(2).cast::<__m256i>());
+        let x0 = _mm256_loadu_si256(aq.add(b * 32) as *const __m256i);
+        let x1 = _mm256_loadu_si256(aq.add((b + 1) * 32) as *const __m256i);
+        let p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0));
+        let p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1));
+        let s0 = _mm256_madd_epi16(p0, ones);
+        let s1 = _mm256_madd_epi16(p1, ones);
+        let k0 = _mm256_set1_ps(d0 * *ad.add(b));
+        let k1 = _mm256_set1_ps(d1 * *ad.add(b + 1));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
+        b += 2;
     }
-    total
+    if b < n {
+        let blk = &blocks[b];
+        let d = f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+        let w = _mm256_loadu_si256(blk.as_ptr().add(2).cast::<__m256i>());
+        let x = _mm256_loadu_si256(aq.add(b * 32) as *const __m256i);
+        let p = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
+        let s = _mm256_madd_epi16(p, ones);
+        let k = _mm256_set1_ps(d * *ad.add(b));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
 }
 
 fn dequant_q5_k(src: &[u8], dst: &mut [f32]) {

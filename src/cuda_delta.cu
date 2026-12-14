@@ -211,6 +211,77 @@ __device__ __forceinline__ void matvec_body_q8(const unsigned char* __restrict__
     }
 }
 
+__device__ __forceinline__ float spile_h2f_hw(unsigned int h) {
+    // cvt.f32.f16 is exact for every fp16 input (subnormals widen to normal
+    // fp32, no FTZ without the .ftz modifier), so it reproduces `spile_h2f`
+    // bit for bit while costing one instruction instead of a bit-twiddle.
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
+    return f;
+}
+
+// Q8_0 with a placement-time repack: the host stores each 128-element group as
+// one 136-byte quad record -- four f16 scales (bytes 0..7, same 16 bits as the
+// packed block, in block order) then 128 quant bytes transposed so that byte
+// `8 + 4*element + k` is block k's quant for that element. Every value is
+// unchanged; only the address arithmetic differs. 136 bytes per four blocks is
+// 34 per block, so the buffer is exactly the packed size, and both real row
+// strides (16 quad records for 2048 cols, 32 for 4096) are multiples of 16.
+//
+// The element->thread map, the four accumulator slots, the `(d*q)*x` product
+// and the shuffle tree are the ones in `matvec_body_q8`. What changes is that
+// lane L's four block bytes are now one aligned 32-bit load at `8 + 4*L`, and
+// the four scales one aligned 64-bit load, instead of four byte loads and four
+// two-byte loads scattered 34 bytes apart. The adds land in the same order, so
+// the row sum is bit-identical.
+__device__ __forceinline__ void matvec_body_q8rp(const unsigned char* __restrict__ w,
+                                                 const float* __restrict__ x,
+                                                 float* __restrict__ y, int cols,
+                                                 long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int q = 0; j + 96 < cols; j += 128, q += 136) {
+            const unsigned char* p0 = rowp + q;
+            const unsigned int qb = __ldg((const unsigned int*)(p0 + 8) + lane);
+            const uint2 scb = __ldg((const uint2*)p0);
+            s0 += (spile_h2f_hw(scb.x & 0xffffu) * (float)(int)(signed char)(qb & 0xffu)) *
+                  __ldg(x + j);
+            s1 += (spile_h2f_hw(scb.x >> 16) *
+                   (float)(int)(signed char)((qb >> 8) & 0xffu)) *
+                  __ldg(x + j + 32);
+            s2 += (spile_h2f_hw(scb.y & 0xffffu) *
+                   (float)(int)(signed char)((qb >> 16) & 0xffu)) *
+                  __ldg(x + j + 64);
+            s3 += (spile_h2f_hw(scb.y >> 16) *
+                   (float)(int)(signed char)((qb >> 24) & 0xffu)) *
+                  __ldg(x + j + 96);
+        }
+        // Tail: same element map on the repacked offsets. Unreached at the real
+        // shapes (cols is a multiple of 128) but kept so the row is complete.
+        for (; j < cols; j += 32) {
+            const int b = j >> 5, qi = b >> 2, k = b & 3;
+            const unsigned char* p0 = rowp + qi * 136;
+            s0 += (spile_half_at(p0, 2 * k) *
+                   (float)(int)(signed char)p0[8 + 4 * (j & 31) + k]);
+        }
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q8rp(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int kind, int rows) {
+    matvec_body_q8rp(w, x, y, cols, row_bytes, rows);
+}
+
 extern "C" __global__ void spile_delta_matvec_q6(const unsigned char* __restrict__ w,
                                                  const float* __restrict__ x,
                                                  float* __restrict__ y, int cols,

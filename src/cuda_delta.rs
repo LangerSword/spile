@@ -97,6 +97,15 @@ pub struct CudaDelta {
     /// `SPILE_DELTA_TRANSCODE=f16`: read the Q8_0 projections from the fp16
     /// device copies instead of decoding packed bytes per element.
     transcode: bool,
+    /// `spile_delta_matvec_q8rp`: the Q8_0 projection over the aligned quad
+    /// records [`q8_repack`] writes, so a lane's four block bytes are one
+    /// 32-bit load instead of four byte loads 34 bytes apart.
+    matvec_q8rp: Option<CudaFunction>,
+    /// Which projection buffer is in the repacked layout. A repacked projection
+    /// replaces its packed upload (same byte count), so the footprint is
+    /// unchanged at 34 bytes per block; `false` keeps the packed decode.
+    qkv_rp: bool,
+    out_rp: bool,
     beta: CudaFunction,
     beta_k: [Option<CudaFunction>; 6],
     /// `spile_delta_beta_f16`: the beta/alpha head kernel over fp16 weights.
@@ -320,6 +329,65 @@ fn q8_to_f16(w: &crate::tensor::Qt) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// `SPILE_DELTA_REPACK`: keep the Q8_0 projections in the aligned quad-record
+/// layout of [`q8_repack`] instead of the packed 34-byte blocks. The values are
+/// identical (the repack moves bytes, it does not round), so this only changes
+/// which addresses the decode reads.
+fn repack_q8() -> bool {
+    matches!(
+        std::env::var("SPILE_DELTA_REPACK").as_deref(),
+        Ok("1") | Ok("on")
+    )
+}
+
+/// Transcode a Q8_0 tensor into 136-byte quad records: four 32-element blocks
+/// per record, four fp16 scales (the packed block's own 16 bits, in block
+/// order) at bytes 0..7, then 128 quant bytes transposed so byte
+/// `8 + 4*element + k` is block `k`'s quant for that element. Four packed
+/// blocks are 4*34 = 136 bytes, so the buffer is exactly the packed size.
+///
+/// Why: the packed 34-byte stride leaves a block only 2-byte aligned, so the
+/// decode reads one byte per element per block. In this layout the four values
+/// a lane needs for its four accumulators are adjacent and 4-byte aligned, and
+/// the four scales are one 8-byte load. `None` for a non-Q8_0 tensor or a row
+/// that is not a whole number of 128-element groups.
+fn q8_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
+    if w.ty() != GgmlType::Q8_0 {
+        return None;
+    }
+    let (rows, cols) = (w.rows(), w.cols());
+    if rows == 0 || cols == 0 || cols % 128 != 0 {
+        return None;
+    }
+    let src = w.data();
+    let row_bytes = src.len() / rows;
+    let quads = cols / 128;
+    if row_bytes != quads * 136 {
+        return None;
+    }
+    let mut out = vec![0u8; src.len()];
+    for (s, d) in src
+        .chunks_exact(row_bytes)
+        .zip(out.chunks_exact_mut(row_bytes))
+    {
+        for (sb, db) in s
+            .as_chunks::<136>()
+            .0
+            .iter()
+            .zip(d.as_chunks_mut::<136>().0.iter_mut())
+        {
+            for (k, blk) in sb.as_chunks::<34>().0.iter().enumerate() {
+                db[2 * k] = blk[0];
+                db[2 * k + 1] = blk[1];
+                for (e, &q) in blk[2..34].iter().enumerate() {
+                    db[8 + 4 * e + k] = q;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 // One PTX image per architecture: a 30-layer model builds 30 of these and
 // NVRTC is the expensive half, so the image and its loaded module are shared
 // process-wide through [`crate::cuda_common`].
@@ -390,7 +458,7 @@ impl CudaDelta {
     }
 
     pub fn new(c: &Qwen4Config, w: &LinearAttn, budget: usize) -> Result<Self, String> {
-        Self::new_impl(c, w, budget, transcode_f16())
+        Self::new_impl(c, w, budget, transcode_f16(), repack_q8())
     }
 
     /// [`new`] at an explicit transcode mode. `transcode` turns each Q8_0
@@ -401,6 +469,7 @@ impl CudaDelta {
         w: &LinearAttn,
         budget: usize,
         transcode: bool,
+        repack: bool,
     ) -> Result<Self, String> {
         let need = Self::bytes_impl(c, w, transcode).ok_or("unsupported DeltaNet shape")?;
         if need > budget {
@@ -483,6 +552,9 @@ impl CudaDelta {
         // fp16 transcode kernels; absent only on an image older than this one,
         // in which case the transcode arm refuses rather than run the wrong path.
         let matvec_f16 = optional("spile_delta_matvec_f16");
+        // The aligned-layout Q8_0 kernel: same signature, `row_bytes` is the
+        // repacked stride (identical to the packed one, 34 bytes per block).
+        let matvec_q8rp = optional("spile_delta_matvec_q8rp");
         // Off by default, and now measured: the solo A/B on an exclusive
         // RTX 5060 (no compute co-tenant; the 3050 host has neither the repo nor
         // nvcc, so the wave-16/17 numbers above stay UNVERIFIED) ran byte /
@@ -552,13 +624,27 @@ impl CudaDelta {
         } else {
             None
         };
+        // The repacked layout is a placement-time permute of the same bytes, so
+        // it takes the place of the packed upload rather than adding to it.
+        let repack = repack && !transcode;
+        let qkv_rp_bytes = if repack { q8_repack(&w.qkv_gate) } else { None };
+        let out_rp_bytes = if repack { q8_repack(&w.out) } else { None };
+        if (qkv_rp_bytes.is_some() || out_rp_bytes.is_some()) && matvec_q8rp.is_none() {
+            return Err("CUDA repack kernel spile_delta_matvec_q8rp missing".into());
+        }
+        let qkv_rp = qkv_rp_bytes.is_some();
+        let out_rp = out_rp_bytes.is_some();
         let qkv_w = if qkv_f16 {
             dummy_w()?
+        } else if let Some(b) = &qkv_rp_bytes {
+            upload(b)?
         } else {
             upload(w.qkv_gate.data())?
         };
         let out_w = if out_f16 {
             dummy_w()?
+        } else if let Some(b) = &out_rp_bytes {
+            upload(b)?
         } else {
             upload(w.out.data())?
         };
@@ -652,6 +738,9 @@ impl CudaDelta {
             matvec_f16,
             stage_mode,
             transcode,
+            matvec_q8rp,
+            qkv_rp,
+            out_rp,
             beta,
             beta_k,
             beta_f16,
@@ -1097,6 +1186,11 @@ impl CudaDelta {
                 return self.launch_matvec_f16(out, rows_total, cols, block);
             }
         }
+        // The repacked layout needs its own kernel (different addressing, same
+        // sum); the packed/staged paths below never see those buffers.
+        if !generic && kind == 3 && (if out { self.out_rp } else { self.qkv_rp }) {
+            return self.launch_matvec_q8rp(out, block);
+        }
         // Q8_0 rows that are 16-byte aligned take the staged kernel; every
         // other kind and shape keeps the byte-addressed one.
         if !generic && kind == 3 {
@@ -1188,6 +1282,48 @@ impl CudaDelta {
             .arg(&rows_i);
         // SAFETY: grid, block and arguments match spile_delta_matvec_f16; the
         // buffer holds rows*cols fp16 values.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// The repacked Q8_0 projection: same launch signature as the byte kernel,
+    /// `row_bytes` is 136 bytes per 128-element group (34 per block), and the
+    /// weight buffer holds the transposed quads [`q8_repack`] builds.
+    fn launch_matvec_q8rp(&mut self, out: bool, block: u32) -> Result<(), String> {
+        let warps = (block / 32) as usize;
+        let (rows_total, cols, row_bytes, _) = self.matvec_shape(out);
+        let f = self
+            .matvec_q8rp
+            .clone()
+            .ok_or("CUDA symbol spile_delta_matvec_q8rp")?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,
+                1,
+                1,
+            ),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let kind = 3i32;
+        let (cols_i, rows_i) = (cols as i32, rows_total as i32);
+        let stream = self.stream.clone();
+        let (w, out_buf, x) = if out {
+            (&self.out_w, &mut self.y, &self.value)
+        } else {
+            (&self.qkv_w, &mut self.proj, &self.x)
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(out_buf)
+            .arg(&cols_i)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows_i);
+        // SAFETY: grid, block and arguments match spile_delta_matvec_q8rp; the
+        // buffer holds rows * row_bytes repacked bytes.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -2747,8 +2883,8 @@ mod tests {
         // round_f16(d*q) actually loses bits.
         w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
         w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
-        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false).unwrap();
-        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true).unwrap();
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true, false).unwrap();
         assert!(
             f16.qkv_wf16.is_some() && f16.out_wf16.is_some(),
             "fp16 buffers missing -- transcode arm did not build"
@@ -2824,8 +2960,8 @@ mod tests {
         let mut w = real_weights(&c, GgmlType::Q8_0);
         w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
         w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
-        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false).unwrap();
-        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true).unwrap();
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+        let mut f16 = CudaDelta::new_impl(&c, &w, 1 << 30, true, false).unwrap();
         packed.stage_mode = 0;
         let xv: Vec<f32> = (0..c.hidden)
             .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
@@ -2876,6 +3012,149 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The repacked layout must be an exact permute of the packed bytes: at the
+    /// real Q8_0 shapes the repacked kernel has to reproduce the packed kernel's
+    /// row sums bit for bit, on the same activation and the same non-trivial
+    /// scale fixture the drift bench uses. A launch failure measures as a zero
+    /// buffer, which would "match" a zero base, so the base is asserted non-zero.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn repack_bit_exact() {
+        let c = real_cfg();
+        let mut w = real_weights(&c, GgmlType::Q8_0);
+        w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
+        w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+        let mut rp = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+        assert!(rp.qkv_rp && rp.out_rp, "repack arm did not build");
+        packed.stage_mode = 0;
+        rp.stage_mode = 0;
+        let xv: Vec<f32> = (0..c.hidden)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        packed.stream.memcpy_htod(&xv, &mut packed.x).unwrap();
+        rp.stream.memcpy_htod(&xv, &mut rp.x).unwrap();
+        let vv: Vec<f32> = (0..c.ssm_dt_rank * c.ssm_state)
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        packed.stream.memcpy_htod(&vv, &mut packed.value).unwrap();
+        rp.stream.memcpy_htod(&vv, &mut rp.value).unwrap();
+        packed.stream.synchronize().unwrap();
+        rp.stream.synchronize().unwrap();
+        for out in [false, true] {
+            let (rows_total, _, _, _) = packed.matvec_shape(out);
+            packed.launch_matvec_block(out, false, BLOCK).unwrap();
+            rp.launch_matvec_block(out, false, BLOCK).unwrap();
+            let mut base = vec![0f32; rows_total];
+            let mut got = vec![0f32; rows_total];
+            packed
+                .stream
+                .memcpy_dtoh(if out { &packed.y } else { &packed.proj }, &mut base)
+                .unwrap();
+            rp.stream
+                .memcpy_dtoh(if out { &rp.y } else { &rp.proj }, &mut got)
+                .unwrap();
+            assert!(base.iter().any(|v| *v != 0.0), "packed came back all zero");
+            let bad = got
+                .iter()
+                .zip(&base)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!(
+                "repack {} bits differing {bad}/{rows_total}",
+                if out { "out" } else { "proj" }
+            );
+            assert_eq!(bad, 0, "repack is not bit-identical (out={out})");
+        }
+    }
+
+    /// The repacked kernel's solo budget at the real shapes: three interleaved
+    /// rounds with the launch order reversed each round, a 20-launch ramp and 30
+    /// launches per arm, the same activation in both arms, and the outputs
+    /// compared bit-for-bit every round (a wrong launch otherwise reads as a
+    /// suspiciously fast arm).
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware and an exclusive GPU"]
+    fn bench_repack_ab_solo() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let mut w = real_weights(&c, GgmlType::Q8_0);
+        w.qkv_gate = q8_scale(w.qkv_gate.rows(), w.qkv_gate.cols(), 11, 0x3655);
+        w.out = q8_scale(w.out.rows(), w.out.cols(), 18, 0x3944);
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+        let mut rp = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+        assert!(rp.qkv_rp && rp.out_rp, "repack arm did not build");
+        packed.stage_mode = 0;
+        rp.stage_mode = 0;
+        let xv: Vec<f32> = (0..c.hidden)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        packed.stream.memcpy_htod(&xv, &mut packed.x).unwrap();
+        rp.stream.memcpy_htod(&xv, &mut rp.x).unwrap();
+        let vv: Vec<f32> = (0..c.ssm_dt_rank * c.ssm_state)
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        packed.stream.memcpy_htod(&vv, &mut packed.value).unwrap();
+        rp.stream.memcpy_htod(&vv, &mut rp.value).unwrap();
+        packed.stream.synchronize().unwrap();
+        rp.stream.synchronize().unwrap();
+        let it = 30usize;
+        for out in [false, true] {
+            let name = if out { "out" } else { "proj" };
+            let (rows, _cols, row_bytes, _) = packed.matvec_shape(out);
+            let mib = (rows * row_bytes as usize) as f64 / 1048576.0;
+            for _ in 0..20 {
+                packed.launch_matvec_block(out, false, BLOCK).unwrap();
+                rp.launch_matvec_block(out, false, BLOCK).unwrap();
+            }
+            packed.stream.synchronize().unwrap();
+            rp.stream.synchronize().unwrap();
+            for round in 0..3 {
+                let order: [&str; 2] = if round % 2 == 0 {
+                    ["packed", "repack"]
+                } else {
+                    ["repack", "packed"]
+                };
+                for arm in order {
+                    let g = if arm == "packed" {
+                        &mut packed
+                    } else {
+                        &mut rp
+                    };
+                    g.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..it {
+                        g.launch_matvec_block(out, false, BLOCK).unwrap();
+                    }
+                    g.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    println!(
+                        "RPB {name} r{round} {arm:<6} {us:8.1} us {:6.1} GB/s ({mib:.1} MiB)",
+                        mib * 1048576.0 / (us * 1e3)
+                    );
+                }
+            }
+            // Same buffers, same activation: the outputs must agree exactly.
+            let (rows_total, _, _, _) = packed.matvec_shape(out);
+            let mut base = vec![0f32; rows_total];
+            let mut got = vec![0f32; rows_total];
+            packed
+                .stream
+                .memcpy_dtoh(if out { &packed.y } else { &packed.proj }, &mut base)
+                .unwrap();
+            rp.stream
+                .memcpy_dtoh(if out { &rp.y } else { &rp.proj }, &mut got)
+                .unwrap();
+            let bad = got
+                .iter()
+                .zip(&base)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            println!("RPB {name} bits differing {bad}/{rows_total}");
+            assert_eq!(bad, 0, "repack bench arms disagree ({out})");
         }
     }
 

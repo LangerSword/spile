@@ -778,6 +778,34 @@ mod tests {
     }
 
     #[test]
+    fn the_norm_dedup_pair_is_bit_identical_to_mix_then_apply() {
+        // The decode step now calls `mix_with_norm` and `apply_with_norm`
+        // instead of `mix` and `apply` over the same stream. Both share the
+        // norm buffer, so nothing about the arithmetic may move.
+        let c = cfg(3, 5);
+        let h = hc(&c, 2);
+        let stream: Vec<f32> = (0..3 * 5).map(|i| (i as f32) * 0.37 - 1.1).collect();
+        let y = [0.5, -0.25, 1.5, 0.0, -2.0];
+        let plain_mix = mix(&c, &h, &stream);
+        let plain_apply = apply(&c, &h, &stream, &y);
+        let (dedup_mix, xn) = mix_with_norm(&c, &h, &stream);
+        assert_eq!(plain_mix, dedup_mix, "mix_with_norm must match mix");
+        assert_eq!(
+            xn,
+            norm_streams(&c, &h, &stream),
+            "the carried norm is the mix's own"
+        );
+        let dedup_apply = apply_with_norm(&c, &h, &stream, &y, xn);
+        assert_eq!(
+            plain_apply, dedup_apply,
+            "apply_with_norm must match apply bit for bit"
+        );
+        // And the buffer goes back to the scratch pool, so a following plain
+        // apply still lands on the same values.
+        assert_eq!(apply(&c, &h, &stream, &y), plain_apply);
+    }
+
+    #[test]
     fn the_norm_is_grouped_per_stream() {
         // A gamma that zeroes the second stream: the first stream's norm must
         // not depend on the second stream's magnitude.
