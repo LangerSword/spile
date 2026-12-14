@@ -732,6 +732,304 @@ unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32]) -> f32 {
     total
 }
 
+// ---------------------------------------------------------------------------
+// Quantized activations (Q8_0 x) with int8 dot kernels.
+//
+// The shipped kernels keep `x` in f32 and multiply dequantized weights by it,
+// one f32 multiply per value. Quantizing `x` to Q8_0 the way llama.cpp does
+// (32-value blocks, one f32 scale per block, i8 quants) lets the per-value work
+// become an 8-bit integer multiply-add: `psignb` + `maddubs_epi16` for the
+// IQ3_XXS lattice, `madd_epi16` for the signed-codebook types. The block scale
+// is applied once per 32 values in f32 afterwards.
+//
+// This is deliberately *not* bit-identical to `dot_row`: the integer path
+// rounds `x` to 8 bits, so each element is off by at most half a quantum of
+// `max|x_block|/127`, and the summation order differs. Callers opt in.
+// ---------------------------------------------------------------------------
+
+/// An activation vector quantized to Q8_0: 32 values per block, one f32 scale
+/// per block, quants clamped to `[-127, 127]` so negation stays representable.
+///
+/// Build one per matvec ([`Q8Act::quantize`]) and reuse it across every row of
+/// the matrix: the quantization cost is then amortized over the whole matvec,
+/// which is the entire point of the trick.
+#[derive(Clone, Debug)]
+pub struct Q8Act {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+    len: usize,
+}
+
+impl Q8Act {
+    /// Quantize `x` into 32-value Q8_0 blocks. A trailing partial block is
+    /// zero-padded, which cannot change a dot product.
+    pub fn quantize(x: &[f32]) -> Self {
+        let nblocks = x.len().div_ceil(32);
+        let mut quants = vec![0i8; nblocks * 32];
+        let mut scales = vec![0.0f32; nblocks];
+        for (b, sc) in scales.iter_mut().enumerate() {
+            let lo = b * 32;
+            let hi = (lo + 32).min(x.len());
+            let block = &x[lo..hi];
+            let absmax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            // Same guard as ggml's quantize_row_q8_0: an all-zero block gets a
+            // zero scale and zero quants rather than a NaN from 0 * inf.
+            let d = absmax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            for (q, &v) in quants[lo..hi].iter_mut().zip(block) {
+                *q = (v * id).round().clamp(-127.0, 127.0) as i8;
+            }
+            *sc = d;
+        }
+        Self {
+            quants,
+            scales,
+            len: x.len(),
+        }
+    }
+
+    /// Number of f32 values this activation represents.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of 32-value blocks (padded).
+    pub fn blocks(&self) -> usize {
+        self.scales.len()
+    }
+
+    pub fn quants(&self) -> &[i8] {
+        &self.quants
+    }
+
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// The reconstructed f32 vector, i.e. what the integer kernels see.
+    pub fn dequantize(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.len];
+        for (b, &d) in self.scales.iter().enumerate() {
+            let lo = b * 32;
+            let hi = (lo + 32).min(self.len);
+            for (o, &q) in out[lo..hi].iter_mut().zip(&self.quants[lo..hi]) {
+                *o = q as f32 * d;
+            }
+        }
+        out
+    }
+
+    /// Largest per-element quantization error in the vector.
+    pub fn max_abs_error(&self, x: &[f32]) -> f32 {
+        let dq = self.dequantize();
+        dq.iter()
+            .zip(x)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+    }
+}
+
+/// Dot `row` (a tensor row of type `ty`) against a pre-quantized activation.
+///
+/// `None` when the type has no integer kernel or the shapes disagree, so a
+/// caller can fall back to [`dot_row`].
+pub fn dot_row_q8_act(ty: GgmlType, row: &[u8], act: &Q8Act) -> Option<f32> {
+    let (be, bb) = ty.block();
+    if !row.len().is_multiple_of(bb) || act.len() != row.len() / bb * be {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return Some(unsafe {
+            match ty {
+                GgmlType::IQ3_XXS => q8_act_dot_iq3_xxs(row, act),
+                GgmlType::IQ4_XS => q8_act_dot_iq4_xs(row, act),
+                GgmlType::Q8_0 => q8_act_dot_q8_0(row, act),
+                _ => return None,
+            }
+        });
+    }
+    // Portable path: dequantize the activation and reuse the exact kernels.
+    Some(dot_row(ty, row, &act.dequantize()))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256(v, 1);
+    let lo = _mm256_castsi256_si128(v);
+    let s = _mm_add_epi32(lo, hi);
+    let s = _mm_hadd_epi32(s, s);
+    let s = _mm_hadd_epi32(s, s);
+    _mm_cvtsi128_si32(s)
+}
+
+/// IQ3_XXS against a Q8_0 activation: 256 values per 98-byte block, eight
+/// 32-value groups, one lattice scale `db` and one activation scale per group.
+///
+/// The lattice magnitudes are unsigned (0..62), so they go in as the u8
+/// operand of `maddubs_epi16` while the sign mask is applied to the i8
+/// activation with `psignb` - the sign of a product is symmetric, so flipping
+/// x instead of w is free and keeps the madd usable. The 7-bit mask semantics
+/// (bit j negates lattice byte j) are reproduced here, not copied as a table.
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_iq3_xxs(row: &[u8], act: &Q8Act) -> f32 {
+    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    use std::arch::x86_64::*;
+    // 8 bytes of 0x01/0xff per 7-bit sign group: the byte form `psignb` wants.
+    // The sign byte must come from `KSIGNS_IQ2XS`, which is a scatter table
+    // (bit j of the index is *not* bit j of the mask), so the table is built
+    // over the post-scatter byte: bit j still means "negate value j".
+    const fn sign_bytes() -> [u64; 256] {
+        let mut t = [0u64; 256];
+        let mut c = 0;
+        while c < 256 {
+            let mask = if c < 128 { KSIGNS_IQ2XS[c] } else { 0 };
+            let mut b = [1u8; 8];
+            let mut j = 0;
+            while j < 8 {
+                if (mask >> j) & 1 != 0 {
+                    b[j] = 0xff;
+                }
+                j += 1;
+            }
+            t[c] = u64::from_le_bytes(b);
+            c += 1;
+        }
+        t
+    }
+    static SIGN: [u64; 256] = sign_bytes();
+    let ones = _mm256_set1_epi16(1);
+    let aq = act.quants();
+    let ad = act.scales();
+    let mut total = 0.0f32;
+    let (blocks, _) = row.as_chunks::<98>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let qp = block.as_ptr().add(2);
+        let sp = block.as_ptr().add(66);
+        for ib32 in 0..8usize {
+            let aux = u32::from_le_bytes(*sp.add(4 * ib32).cast::<[u8; 4]>());
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            let qs = qp.add(ib32 * 8);
+            // Four sign groups of 8 values, assembled into one 32-value vector:
+            // each group's packed grid word pair is grid[i1] | grid[i2] << 32,
+            // whose little-endian bytes are grid1[0..4] then grid2[0..4].
+            let w = _mm256_set_epi64x(
+                (IQ3XXS_GRID[*qs.add(6) as usize] as u64
+                    | (IQ3XXS_GRID[*qs.add(7) as usize] as u64) << 32) as i64,
+                (IQ3XXS_GRID[*qs.add(4) as usize] as u64
+                    | (IQ3XXS_GRID[*qs.add(5) as usize] as u64) << 32) as i64,
+                (IQ3XXS_GRID[*qs.add(2) as usize] as u64
+                    | (IQ3XXS_GRID[*qs.add(3) as usize] as u64) << 32) as i64,
+                (IQ3XXS_GRID[*qs.add(0) as usize] as u64
+                    | (IQ3XXS_GRID[*qs.add(1) as usize] as u64) << 32) as i64,
+            );
+            let sg = _mm256_set_epi64x(
+                SIGN[((aux >> 21) & 127) as usize] as i64,
+                SIGN[((aux >> 14) & 127) as usize] as i64,
+                SIGN[((aux >> 7) & 127) as usize] as i64,
+                SIGN[(aux & 127) as usize] as i64,
+            );
+            let g = b * 8 + ib32;
+            let xq = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
+            // grid is 0..62 and x is -127..127, so a pair sums to at most
+            // 2*62*127 = 15748: `maddubs` cannot saturate i16 here.
+            let xs = _mm256_sign_epi8(xq, sg);
+            let pairs = _mm256_maddubs_epi16(w, xs);
+            let dots = _mm256_madd_epi16(pairs, ones);
+            let s = hsum_epi32(dots);
+            total += s as f32 * db * ad[g];
+        }
+    }
+    total
+}
+
+/// IQ4_XS against a Q8_0 activation: 136 bytes per block, 8 groups of 32 with
+/// a 6-bit group scale `d*(ls-32)`. The codebook is signed, so both sides go
+/// through `cvtepi8_epi16` and `madd_epi16` (i16 x i16, no saturation), low
+/// nibbles (values 0..16) before high nibbles (16..32) as in the dequantizer.
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_iq4_xs(row: &[u8], act: &Q8Act) -> f32 {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    use std::arch::x86_64::*;
+    let mut kv = [0u8; 16];
+    for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+        *k = v as u8;
+    }
+    let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
+    let low_mask = _mm_set1_epi8(0x0F);
+    let aq = act.quants();
+    let ad = act.scales();
+    let mut total = 0.0f32;
+    let (blocks, _) = row.as_chunks::<136>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let scales_h = u16::from_le_bytes([block[2], block[3]]) as u32;
+        let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap());
+        let qp = block.as_ptr().add(8);
+        for ib in 0..8usize {
+            // Group scale: low nibble from scales_l byte ib/2, two high bits
+            // from scales_h; both collapse to a shift by 4*ib and 2*ib.
+            let ls = ((scales_l >> (4 * ib)) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
+            let dl = d * (ls as i32 - 32) as f32;
+            let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
+            let lo = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+            let hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+            let g = b * 8 + ib;
+            let xp = aq.as_ptr().add(g * 32);
+            let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
+            let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
+            let w0 = _mm256_cvtepi8_epi16(lo);
+            let w1 = _mm256_cvtepi8_epi16(hi);
+            let dots = _mm256_add_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
+            let s = hsum_epi32(dots);
+            total += s as f32 * dl * ad[g];
+        }
+    }
+    total
+}
+
+/// Q8_0 weights against a Q8_0 activation: 34 bytes per block, one integer
+/// dot per 32 values scaled by `d_w * d_act` (the delta/head path shape).
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_q8_0(row: &[u8], act: &Q8Act) -> f32 {
+    use std::arch::x86_64::*;
+    let aq = act.quants();
+    let ad = act.scales();
+    let mut total = 0.0f32;
+    let (blocks, _) = row.as_chunks::<34>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        // 32 quants per block: two 16-lane halves, low half first.
+        let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(block.as_ptr().add(2).cast::<__m128i>()));
+        let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(block.as_ptr().add(18).cast::<__m128i>()));
+        let xp = aq.as_ptr().add(b * 32);
+        let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp as *const __m128i));
+        let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(16) as *const __m128i));
+        let dots = _mm256_add_epi32(_mm256_madd_epi16(w0, x0), _mm256_madd_epi16(w1, x1));
+        let s = hsum_epi32(dots);
+        total += s as f32 * d * ad[b];
+    }
+    total
+}
+
 fn dequant_q5_k(src: &[u8], dst: &mut [f32]) {
     let (blocks, rem) = src.as_chunks::<176>();
     debug_assert!(rem.is_empty());
@@ -1955,6 +2253,282 @@ mod tests {
                 dot_row(ty, &rows[r][..bb * nb], &x[..COLS]).to_bits(),
                 unsafe { iq4_variants::four_block(&rows[r][..bb * nb], &x[..COLS]) }.to_bits(),
                 unsafe { iq4_variants::wide_table(&rows[r][..bb * nb], &x[..COLS]) }.to_bits()
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Quantized activations (Q8_0 x) vs exact f32 activations.
+    // ------------------------------------------------------------------
+
+    /// Drift of the int8-activation kernel against the shipped f32-activation
+    /// kernel, over a set of rows.
+    #[cfg(target_arch = "x86_64")]
+    struct Q8Drift {
+        /// `|Δ| / (||w||₂ * ||x||₂)` per row: a scale-free error, ~1e-7 for a
+        /// pure f32 re-association.
+        norm_rel: Vec<f64>,
+        /// The same for `dot_row` on the *dequantized* activation. Comparing
+        /// this with `norm_rel` separates "the activation was rounded to 8
+        /// bits" (real drift, both columns) from "the integer kernel computes
+        /// something else" (a bug, the columns disagree).
+        deq_rel: Vec<f64>,
+        /// `|Δ| / |exact|` per row - the number that matters if you care about
+        /// a single logit, but it blows up where the dot nearly cancels.
+        dot_rel: Vec<f64>,
+        max_abs: f64,
+        act_elem_err: f32,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn q8_act_drift(ty: GgmlType, rows: &[&[u8]], x: &[f32]) -> Q8Drift {
+        let (be, bb) = ty.block();
+        let nb = x.len() / be;
+        let x_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let act = Q8Act::quantize(x);
+        let xq = act.dequantize();
+        let mut out = Q8Drift {
+            norm_rel: Vec::with_capacity(rows.len()),
+            deq_rel: Vec::with_capacity(rows.len()),
+            dot_rel: Vec::with_capacity(rows.len()),
+            max_abs: 0.0,
+            act_elem_err: act.max_abs_error(x),
+        };
+        let mut w = vec![0.0f32; x.len()];
+        for r in rows {
+            assert_eq!(r.len(), nb * bb);
+            let old = dot_row(ty, r, x);
+            let new = dot_row_q8_act(ty, r, &act).expect("type has an int8 kernel");
+            let deq = dot_row(ty, r, &xq);
+            dequantize(ty, r, &mut w).expect("well-formed row");
+            let w_norm = w.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let denom = (w_norm * x_norm).max(1e-30) as f64;
+            let abs = (new - old).abs() as f64;
+            out.max_abs = out.max_abs.max(abs);
+            out.norm_rel.push(abs / denom);
+            out.deq_rel.push((deq - old).abs() as f64 / denom);
+            out.dot_rel.push(abs / (old.abs() as f64).max(denom * 1e-3));
+        }
+        out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn stat(v: &[f64]) -> (f64, f64) {
+        (
+            v.iter().sum::<f64>() / v.len() as f64,
+            v.iter().cloned().fold(0.0f64, f64::max),
+        )
+    }
+
+    /// An activation vector with the outlier structure real activations have:
+    /// a sine-modulated bulk plus a handful of large spikes, seeded so runs
+    /// are reproducible.
+    fn activation(cols: usize, seed: u32) -> Vec<f32> {
+        let mut x: Vec<f32> = (0..cols)
+            .map(|i| {
+                let t = i as f32 * 0.7 + seed as f32;
+                (t.sin() * 0.6 + (t * 2.3).cos() * 0.4) * (1.0 + (t * 0.11).sin())
+            })
+            .collect();
+        for k in 0..4 {
+            let i = (seed as usize * 977 + k * 331) % cols;
+            x[i] = 8.0 - k as f32;
+        }
+        x
+    }
+
+    /// Every element must land within half a quantum of its block absmax, and
+    /// the padded tail must not disturb the represented length.
+    #[test]
+    fn q8_act_quantizes_within_half_a_quantum() {
+        for (cols, seed) in [(32usize, 1u32), (2048, 2), (100, 3)] {
+            let x = activation(cols, seed);
+            let act = Q8Act::quantize(&x);
+            assert_eq!(act.len(), cols);
+            assert_eq!(act.blocks(), cols.div_ceil(32));
+            let dq = act.dequantize();
+            for b in 0..act.blocks() {
+                let lo = b * 32;
+                let hi = (lo + 32).min(cols);
+                let absmax = x[lo..hi].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let bound = absmax / 254.0 * 1.001 + 1e-30;
+                for i in lo..hi {
+                    let e = (dq[i] - x[i]).abs();
+                    assert!(
+                        e <= bound,
+                        "block {b} elem {i}: |{dq} - {x}| = {e} > {bound} (absmax {absmax})",
+                        dq = dq[i],
+                        x = x[i]
+                    );
+                }
+            }
+            // A zero vector must quantize to zeros, not NaNs.
+            let z = Q8Act::quantize(&vec![0.0f32; cols]);
+            assert!(z.dequantize().iter().all(|v| *v == 0.0));
+            assert!(z.scales().iter().all(|s| s.is_finite()));
+        }
+    }
+
+    /// The integer kernels must reproduce `dot_row` on the *dequantized*
+    /// activation: same weights, same activation values, so the only
+    /// differences left are f32 re-association. This isolates the int8 madd
+    /// math from the quantization drift and is the tight correctness gate.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q8_act_int_kernels_match_the_dequantized_activation_dot() {
+        if !avx2_available() {
+            return;
+        }
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+            for (blocks, seed) in [(1usize, 0u32), (3, 5), (8, 11)] {
+                let (src, x) = fixture(ty, blocks, seed);
+                let mut w = vec![0.0f32; x.len()];
+                let act = Q8Act::quantize(&x);
+                let xq = act.dequantize();
+                let want = dot_row(ty, &src, &xq);
+                let got = dot_row_q8_act(ty, &src, &act).expect("supported");
+                // Scale by the norm product, not by |dot|: this fixture's rows
+                // nearly cancel, so |dot| is tiny and useless as a scale.
+                dequantize(ty, &src, &mut w).expect("well-formed row");
+                let w_norm = w.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let x_norm = xq.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let denom = (w_norm * x_norm).max(1e-30);
+                let rel = (got - want).abs() / denom;
+                assert!(
+                    rel <= 1e-6,
+                    "{ty:?} blocks={blocks} seed={seed}: int8 {got:e} vs dequantized-f32 {want:e} (rel {rel:e})"
+                );
+            }
+        }
+    }
+
+    /// Drift against the shipped exact kernel on the real MoE shape, including
+    /// the outlier-heavy activation. The threshold is deliberately loose (the
+    /// experiment trades exactness); the printed numbers are the evidence.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q8_act_dots_drift_within_budget() {
+        if !avx2_available() {
+            return;
+        }
+        const ROWS: usize = 64;
+        const COLS: usize = 2048;
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+            let (be, bb) = ty.block();
+            let nb = COLS / be;
+            let (buf, _) = fixture(ty, nb * ROWS, 1);
+            let rows: Vec<&[u8]> = (0..ROWS)
+                .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+                .collect();
+            for (name, x) in [
+                ("sine+spikes", activation(COLS, 7)),
+                ("fixture-ramp", fixture(ty, nb, 1).1),
+            ] {
+                let d = q8_act_drift(ty, &rows, &x);
+                let (n_mean, n_max) = stat(&d.norm_rel);
+                let (d_mean, d_max) = stat(&d.deq_rel);
+                let (r_mean, r_max) = stat(&d.dot_rel);
+                println!(
+                    "{ty:?} {name}: norm_rel(||w||·||x||) mean {n_mean:.2e} max {n_max:.2e} | same via dequantized x mean {d_mean:.2e} max {d_max:.2e} | |Δ|/|dot| mean {r_mean:.2e} max {r_max:.2e} | max|Δ| {:.2e} | act elem err {:.2e}",
+                    d.max_abs, d.act_elem_err
+                );
+                // The integer kernel and the dequantized-f32 reference must
+                // agree: that isolates "8-bit rounding of x" (both agree) from
+                // "the madd path computes something else" (they would not).
+                assert!(
+                    (n_max - d_max).abs() < 1e-5,
+                    "{ty:?} {name}: int8 kernel drift {n_max:.3e} != dequantized-activation drift {d_max:.3e}"
+                );
+                // Loose budget: the spike case is the honest worst case for
+                // Q8_0 activations of this shape.
+                assert!(n_max < 5e-2, "{ty:?} {name}: norm_rel {n_max:.3e} > 5e-2");
+                assert!(d.max_abs.is_finite() && d.act_elem_err.is_finite());
+            }
+        }
+    }
+
+    /// Unsupported types and shape mismatches must decline instead of guessing.
+    #[test]
+    fn dot_row_q8_act_declines_unsupported_inputs() {
+        let act = Q8Act::quantize(&[0.5f32; 32]);
+        assert!(dot_row_q8_act(GgmlType::F32, &[0u8; 128], &act).is_none());
+        assert!(
+            dot_row_q8_act(GgmlType::Q8_0, &[0u8; 34], &Q8Act::quantize(&[0.5f32; 64])).is_none()
+        ); // 64 != 34/34*32
+        let act_ok = Q8Act::quantize(&[0.5f32; 256]);
+        assert!(dot_row_q8_act(GgmlType::IQ3_XXS, &[0u8; 98], &act_ok).is_some());
+    }
+
+    /// Old kernel vs Q8_0-activation kernel at the real MoE shape (512x2048),
+    /// single-threaded, best of 25, with per-row drift. Run:
+    /// `cargo test --release --lib bench_q8_act_dots -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn bench_q8_act_dots() {
+        if !avx2_available() {
+            return;
+        }
+        use std::time::Instant;
+        const ROWS: usize = 512;
+        const COLS: usize = 2048;
+        const REPEATS: usize = 25;
+        println!(
+            "{:>8} {:>10} {:>10} {:>9} {:>9} {:>8} {:>8}",
+            "type", "old GMAC/s", "q8a GMAC/s", "speedup", "quant ms", "rel mean", "rel max"
+        );
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+            let (be, bb) = ty.block();
+            let nb = COLS / be;
+            let (buf, _) = fixture(ty, nb * ROWS, 1);
+            let rows: Vec<&[u8]> = (0..ROWS)
+                .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+                .collect();
+            let x = activation(COLS, 7);
+            let act = Q8Act::quantize(&x);
+
+            let mut best_old = f64::MAX;
+            let mut best_new = f64::MAX;
+            let mut sink = 0f32;
+            for _rep in 0..REPEATS {
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in &rows {
+                    acc += dot_row(ty, r, &x);
+                }
+                best_old = best_old.min(t.elapsed().as_secs_f64());
+                sink += acc;
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in &rows {
+                    acc += dot_row_q8_act(ty, r, &act).expect("supported");
+                }
+                best_new = best_new.min(t.elapsed().as_secs_f64());
+                sink += acc;
+            }
+            // Quantization cost on its own (once per matvec, so amortized over
+            // all 512 rows above).
+            let mut best_q = f64::MAX;
+            for _rep in 0..REPEATS {
+                let t = Instant::now();
+                let a = Q8Act::quantize(&x);
+                best_q = best_q.min(t.elapsed().as_secs_f64());
+                sink += a.scales()[0];
+            }
+            let d = q8_act_drift(ty, &rows, &x);
+            let (_n_mean, n_max) = stat(&d.norm_rel);
+            let (_r_mean, r_max) = stat(&d.dot_rel);
+            let gmac = |dt: f64| (ROWS * COLS) as f64 / dt / 1e9;
+            println!(
+                "{:>8} {:>10.2} {:>10.2} {:>8.2}x {:>9.4} {:>8.2e} {:>8.2e}  max|Δ| {:.2e} sink {sink:.3}",
+                format!("{ty:?}"),
+                gmac(best_old),
+                gmac(best_new),
+                best_old / best_new,
+                best_q * 1e3,
+                n_max,
+                r_max,
+                d.max_abs
             );
         }
     }

@@ -1135,50 +1135,6 @@ pub fn forward_chunk_mode(
     out
 }
 
-/// `out[r * tokens + t] = dot(row r, xs[t])` over cached expert bytes: the
-/// grouped counterpart of [`matvec_bytes`], row-outer so a weight row is
-/// dequantized once and dotted against every token of the group.
-///
-/// Every element is the same `dot_row` call [`Qt::matvec_rows`] makes, so the
-/// result is bit-identical to running the matvec once per token.
-fn matmul_bytes(
-    ty: GgmlType,
-    rows_bytes: &[u8],
-    rows: usize,
-    xs: &[f32],
-    tokens: usize,
-    cols: usize,
-    out: &mut [f32],
-) {
-    let (block_elems, block_bytes) = ty.block();
-    let row_bytes = (cols / block_elems) * block_bytes;
-    debug_assert_eq!(rows_bytes.len(), rows * row_bytes);
-    // Row-major scratch: one weight row's dots for the whole group are
-    // contiguous, so a worker owns a whole row and reads its bytes once.
-    let mut tmp = vec![0.0f32; rows * tokens];
-    let run = |r: usize, slot: &mut [f32]| {
-        let row = &rows_bytes[r * row_bytes..(r + 1) * row_bytes];
-        for (t, o) in slot.iter_mut().enumerate() {
-            *o = dot_row(ty, row, &xs[t * cols..(t + 1) * cols]);
-        }
-    };
-    if rows * tokens >= 4096 {
-        tmp.par_chunks_mut(tokens)
-            .enumerate()
-            .for_each(|(r, slot)| run(r, slot));
-    } else {
-        for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
-            run(r, slot);
-        }
-    }
-    // Transpose into the token-major layout the callers read.
-    for (t, row) in out.chunks_exact_mut(rows).enumerate() {
-        for (r, o) in row.iter_mut().enumerate() {
-            *o = tmp[r * tokens + t];
-        }
-    }
-}
-
 /// The routed experts of a chunk with the chunk's picks grouped by expert.
 ///
 /// Grouping only reorders the loop nest: expert `e`'s gate and up rows are
@@ -1203,7 +1159,6 @@ fn grouped_routed(
     let hidden = cfg.hidden;
     let f = cfg.ffn_expert;
     let k = cfg.n_experts_used.min(cfg.n_experts);
-    let layout = ExpertLayout::of(w);
     // (token, route slot, router weight) per expert, in token order so a
     // group's rows stay in the order the per-token path visits them.
     let mut groups: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); cfg.n_experts];
@@ -1217,11 +1172,13 @@ fn grouped_routed(
 
     // Cache bookkeeping matches the per-token path: one affinity record per
     // token's picks, and a streamed miss per pick when nothing can be held.
+    // The grouped path itself never reads bytes out of the cache: every expert
+    // window is dotted straight from the mapping, so an expert's weights are
+    // read once per chunk and never copied into a staging buffer.
     for p in picks {
         cache.record(block, p);
     }
-    let fits = cache.fits(1);
-    if !fits {
+    if !cache.fits(1) {
         for _ in 0..tokens {
             cache.streamed(k);
         }
@@ -1235,6 +1192,9 @@ fn grouped_routed(
     let mut up: Vec<f32> = Vec::new();
     let mut act: Vec<f32> = Vec::new();
     let mut down: Vec<f32> = Vec::new();
+    // One transpose scratch for the whole chunk: every expert's three
+    // projections reuse it instead of allocating `rows * tokens` apiece.
+    let mut scratch: Vec<f32> = Vec::new();
 
     for (e, group) in groups.iter().enumerate() {
         if group.is_empty() {
@@ -1242,6 +1202,8 @@ fn grouped_routed(
         }
         let n = group.len();
         // The group's input rows, gathered so the kernel walks them contiguously.
+        // This is the only gather the grouped path does: `n` hidden rows of
+        // activations (64 tokens is 0.5 MiB), never weight bytes.
         xs_e.clear();
         xs_e.reserve(n * hidden);
         for &(t, _, _) in group {
@@ -1252,54 +1214,27 @@ fn grouped_routed(
         act.resize(n * f, 0.0);
         down.resize(n * hidden, 0.0);
 
-        let mut run = |bytes: Option<&[u8]>| {
-            match bytes {
-                Some(b) => {
-                    let gate_len = f * layout.gate_row_bytes;
-                    let up_len = f * layout.up_row_bytes;
-                    let (gate_up, down_bytes) = b.split_at(gate_len + up_len);
-                    let (gate_bytes, up_bytes) = gate_up.split_at(gate_len);
-                    matmul_bytes(layout.gate_ty, gate_bytes, f, &xs_e, n, hidden, &mut gate);
-                    matmul_bytes(layout.up_ty, up_bytes, f, &xs_e, n, hidden, &mut up);
-                    for i in 0..act.len() {
-                        act[i] = silu(gate[i]) * up[i];
-                    }
-                    matmul_bytes(layout.down_ty, down_bytes, hidden, &act, n, f, &mut down);
-                }
-                None => {
-                    w.gate_exps.matmul_rows(e * f, f, &xs_e, n, &mut gate);
-                    w.up_exps.matmul_rows(e * f, f, &xs_e, n, &mut up);
-                    for i in 0..act.len() {
-                        act[i] = silu(gate[i]) * up[i];
-                    }
-                    w.down_exps
-                        .matmul_rows(e * hidden, hidden, &act, n, &mut down);
-                }
-            }
-            for (i, &(t, slot, weight)) in group.iter().enumerate() {
-                let base = (t * k + slot) * hidden;
-                let d = &down[i * hidden..(i + 1) * hidden];
-                for (p, v) in prod[base..base + hidden].iter_mut().zip(d) {
-                    *p = weight * v;
-                }
-            }
-        };
+        // Expert `e` owns rows `e * f ..` of gate/up and `e * hidden ..` of
+        // down. Each call is one GEMM of the expert's rows against the group's
+        // gathered tokens -- a weight row is decoded once and dotted against
+        // every token of the group, straight out of the mapping, which is
+        // llama.cpp's `mul_mat_id` shape. No expert bytes are copied anywhere.
+        w.gate_exps
+            .matmul_rows_scratch(e * f, f, &xs_e, n, &mut gate, &mut scratch);
+        w.up_exps
+            .matmul_rows_scratch(e * f, f, &xs_e, n, &mut up, &mut scratch);
+        for i in 0..act.len() {
+            act[i] = silu(gate[i]) * up[i];
+        }
+        w.down_exps
+            .matmul_rows_scratch(e * hidden, hidden, &act, n, &mut down, &mut scratch);
 
-        if fits {
-            if let Some(bytes) = cache.get(block, e as u16) {
-                run(Some(bytes));
-            } else if cache.admit(block, e) {
-                let size = f * (layout.gate_row_bytes + layout.up_row_bytes)
-                    + hidden * layout.down_row_bytes;
-                let mut entry = Vec::with_capacity(size);
-                copy_expert_rows(cfg, w, e, &layout, &mut entry);
-                run(Some(&entry));
-                cache.insert(block, e as u16, entry);
-            } else {
-                run(None);
+        for (i, &(t, slot, weight)) in group.iter().enumerate() {
+            let base = (t * k + slot) * hidden;
+            let d = &down[i * hidden..(i + 1) * hidden];
+            for (p, v) in prod[base..base + hidden].iter_mut().zip(d) {
+                *p = weight * v;
             }
-        } else {
-            run(None);
         }
     }
 
@@ -1727,6 +1662,72 @@ mod tests {
                 &want[..],
                 "token {t} differs from the sequential forward_cached row"
             );
+        }
+    }
+
+    /// Grouped batching must stay bit-identical for the quant types the real
+    /// checkpoint uses, not only for F32.
+    ///
+    /// This is the substitution the grouped path makes: it dots the expert's
+    /// rows straight out of the mapping with the dequantize-once kernel, while
+    /// the per-token path dots cached bytes with `dot_row` once per token.
+    /// `Q8_0` and `IQ3_XXS` are the two group-32 plans the model's gate/up
+    /// tensors use.
+    #[test]
+    fn grouped_chunk_is_bit_identical_for_quant_types() {
+        // 256-value rows so an IQ3_XXS block covers a whole row.
+        let iq3 = |rows: usize, seed: u8| -> Qt {
+            let data: Vec<u8> = (0..rows)
+                .flat_map(|_| {
+                    let mut b = vec![0u8; 98];
+                    b[0..2].copy_from_slice(&half::f16::from_f32(0.05).to_bits().to_le_bytes());
+                    for (i, q) in b[2..].iter_mut().enumerate() {
+                        *q = ((i as u8).wrapping_mul(37).wrapping_add(seed)) % 251;
+                    }
+                    b
+                })
+                .collect();
+            Qt::from_parts(GgmlType::IQ3_XXS, rows, 256, data).unwrap()
+        };
+        for ty in [GgmlType::Q8_0, GgmlType::IQ3_XXS] {
+            let c = cfg(256, 4, 2, 256, 256);
+            // `qt_typed` only quantizes F32/F16/Q8_0, so build the IQ tensors
+            // from raw blocks.
+            let w = if ty == GgmlType::IQ3_XXS {
+                Moe {
+                    gate_inp: iq3(4, 11),
+                    gate_inp_shexp: ramp(256, 0.25),
+                    gate_exps: iq3(4 * 256, 3),
+                    up_exps: iq3(4 * 256, 5),
+                    down_exps: iq3(4 * 256, 7),
+                    gate_sh: iq3(256, 13),
+                    up_sh: iq3(256, 17),
+                    down_sh: iq3(256, 19),
+                }
+            } else {
+                moe_of(ty, 256, 4, 256)
+            };
+            let tokens = 5;
+            let mut xs = Vec::new();
+            for t in 0..tokens {
+                xs.extend(ramp(256, 0.1 + t as f32 * 0.06));
+            }
+            // Warm cache (per-token path reads cached bytes) and a budget that
+            // cannot hold an expert (it reads the mapping instead).
+            for budget in [1usize << 22, 16] {
+                let mut a = ExpertCache::new(budget);
+                let mut b = ExpertCache::new(budget);
+                let per_token =
+                    forward_chunk_mode(&c, &w, &xs, tokens, &mut a, 0, Routed::PerToken);
+                let grouped = forward_chunk_mode(&c, &w, &xs, tokens, &mut b, 0, Routed::Grouped);
+                for (i, (p, g)) in per_token.iter().zip(&grouped).enumerate() {
+                    assert_eq!(
+                        p.to_bits(),
+                        g.to_bits(),
+                        "{ty:?} budget {budget} element {i}"
+                    );
+                }
+            }
         }
     }
 

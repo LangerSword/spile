@@ -262,6 +262,14 @@ impl ModelState {
             .map_or_else(Vec::new, |d| d.propose_chain(model, token, depth))
     }
 
+    /// Advance the draft history by one committed token, without proposing.
+    /// See [`super::mtp::Draft::advance`].
+    pub fn draft_advance(&mut self, model: &Qwen4Model, token: u32) {
+        if let Some(d) = self.draft.as_mut() {
+            d.advance(model, token);
+        }
+    }
+
     /// Rewind the draft KV history to `snap`.
     pub fn draft_restore(&mut self, snap: &super::mtp::KvSnapshot) {
         if let Some(d) = self.draft.as_mut() {
@@ -648,11 +656,39 @@ impl ModelState {
     /// `None` for any other device-resident layer (`CudaAttn`, Vulkan), whose
     /// state this API still cannot see, and on a device copy failure.
     pub fn snapshot_state(&self) -> Option<StateSnapshot> {
+        self.snapshot_layers(true)
+    }
+
+    /// The speculative-verification capture: the recoverable part of the state
+    /// only, with every attention KV rewind represented as a *length*, not a
+    /// copy (see [`attention::AttnCache::snapshot`]).
+    ///
+    /// A batched verify forward consumes `K + 1` positions before it knows how
+    /// many of them the target keeps. Attention is position-indexed, so a
+    /// rewind is a truncation; the recurrent blocks (CPU `DeltaState` clone,
+    /// CUDA `CudaDeltaState` export) cannot be truncated and are copied here.
+    /// Per layer that copy is constant-size, which is why this is the form the
+    /// decode loop can afford once per verified batch while
+    /// [`snapshot_state`](Self::snapshot_state) - whose K/V rows grow with the
+    /// sequence - is not.
+    ///
+    /// `None` when any block is device-resident in a form with no rollback
+    /// ([`LayerState::CudaAttn`]): a verify forward that cannot be rewound
+    /// must not run.
+    pub fn snapshot_light(&self) -> Option<StateSnapshot> {
+        self.snapshot_layers(false)
+    }
+
+    fn snapshot_layers(&self, full_kv: bool) -> Option<StateSnapshot> {
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             match l {
                 LayerState::Recurrent(s) => layers.push(LayerSnap::Recurrent(s.clone())),
-                LayerState::Attention(c) => layers.push(LayerSnap::Attention(c.snapshot_full())),
+                LayerState::Attention(c) => layers.push(LayerSnap::Attention(if full_kv {
+                    c.snapshot_full()
+                } else {
+                    c.snapshot()
+                })),
                 #[cfg(feature = "cuda")]
                 LayerState::Cuda(d) => {
                     layers.push(LayerSnap::CudaRecurrent(d.export_state().ok()?))
@@ -853,6 +889,56 @@ pub fn prefill_tokens_with(
     st: &mut ModelState,
     grouped: Option<bool>,
 ) -> Vec<f32> {
+    prefill_core(model, tokens, start_pos, st, grouped, None)
+}
+
+/// The batched verify forward of speculative decoding: one pass over the whole
+/// chunk `[last, d1 .. dK]`, returning the target's greedy token *after every
+/// row* instead of only the last one.
+///
+/// Row `j`'s argmax is what the target would have emitted had it stopped after
+/// `tokens[j]`, so the longest run of `tokens[j + 1] == argmax(row j)` is
+/// exactly the set of draft tokens a sequential decode would have produced.
+/// The tokens come from the same [`prefill_core`] the chunked prefill uses -
+/// same layer loop, same per-token state order, same `dot_row` summation - so
+/// each row is the bit-identical value a single-token forward would return
+/// (see `chunked_prefill_matches_sequential`).
+///
+/// The chunk must fit in one prefill chunk so every row runs at `start_pos`
+/// relative to a single base, and the caller must have taken a
+/// [`ModelState::snapshot_light`] if it intends to rewind: this advances the
+/// state by `tokens.len()` positions unconditionally.
+pub fn verify_tokens(
+    model: &Qwen4Model,
+    tokens: &[u32],
+    start_pos: usize,
+    st: &mut ModelState,
+) -> Vec<u32> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let chunk = st.config.prefill_chunk.unwrap_or(PREFILL_CHUNK);
+    assert!(
+        tokens.len() <= chunk,
+        "a verify batch must fit one prefill chunk ({} > {})",
+        tokens.len(),
+        chunk
+    );
+    let logits = prefill_core(model, tokens, start_pos, st, None, Some(&mut out));
+    debug_assert_eq!(out.len(), tokens.len(), "every row is projected");
+    let _ = logits;
+    out
+}
+
+fn prefill_core(
+    model: &Qwen4Model,
+    tokens: &[u32],
+    start_pos: usize,
+    st: &mut ModelState,
+    grouped: Option<bool>,
+    mut collect: Option<&mut Vec<u32>>,
+) -> Vec<f32> {
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -874,7 +960,7 @@ pub fn prefill_tokens_with(
     if st.failed {
         return Vec::new();
     }
-    if st.draft.is_some() {
+    if st.draft.is_some() && collect.is_none() {
         let (head, tail) = tokens.split_at(tokens.len() - 1);
         for (i, &token) in head.iter().enumerate() {
             prefill_token(model, token, start_pos + i, st);
@@ -1043,9 +1129,30 @@ pub fn prefill_tokens_with(
             }
         }
 
-        // Only the last token of the prompt needs a projection: it is what the
-        // caller samples the first generated token from.
-        if ci + 1 == chunks {
+        // A verify pass projects every row of its (single) chunk; a prefill
+        // only needs the last, which is what the caller samples from.
+        if let Some(out) = collect.as_deref_mut() {
+            let t_head = prof.then(Instant::now);
+            let mut mixed = vec![0.0f32; n * hidden];
+            for j in 0..n {
+                let x = hc::mix(
+                    cfg,
+                    &model.output_hc,
+                    &streams[j * hc_dim..(j + 1) * hc_dim],
+                );
+                mixed[j * hidden..(j + 1) * hidden].copy_from_slice(&x);
+            }
+            let mut rows = vec![0.0f32; n * cfg.vocab];
+            model.output.matmul_rows(0, cfg.vocab, &mixed, n, &mut rows);
+            for row in rows.chunks_exact(cfg.vocab) {
+                out.push(crate::model::argmax(row) as u32);
+            }
+            let last = (n - 1) * cfg.vocab;
+            logits = rows[last..].to_vec();
+            if let Some(t0) = t_head {
+                times().lock().unwrap()[2] += t0.elapsed().as_secs_f64();
+            }
+        } else if ci + 1 == chunks {
             let t_head = prof.then(Instant::now);
             let last = &streams[(n - 1) * hc_dim..n * hc_dim];
             let x = hc::mix(cfg, &model.output_hc, last);

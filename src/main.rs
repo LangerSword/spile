@@ -533,67 +533,154 @@ fn load_qwen4(
     let mut pending: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     let mut snap = st.draft_snapshot();
     let (mut chain_accepted, mut chain_drafted) = (0usize, 0usize);
-    for i in 0..n_new {
-        apply_cache_pressure(&mut st);
-        ids.push(next);
-        use std::io::Write;
-        std::io::stdout()
-            .write_all(&tok.decode_bytes(&[next], false))
-            .ok();
-        std::io::stdout().flush().ok();
-        if i + 1 == n_new {
-            break;
-        }
-        let fed = next;
-        let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
-        st.check()?;
-        if debug_margin {
-            let mut order: Vec<usize> = (0..logits.len()).collect();
-            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-            eprintln!(
-                "step {pos} best {} ({:.6}) second {} ({:.6}) margin {:.6}",
-                order[0],
-                logits[order[0]],
-                order[1],
-                logits[order[1]],
-                logits[order[0]] - logits[order[1]]
-            );
-        }
-        pos += 1;
-        next = spile::model::argmax(&logits) as u32;
-        if chain_mode && !dump_stages {
-            // Each token is verified exactly once: either as a pending chain
-            // entry from an earlier iteration, or as the first entry of a
-            // chain drafted now (free, against the argmax just computed).
-            // A mismatch rewinds the whole chain; the draft history then
-            // lags the target by the accepted prefix, which only degrades
-            // draft quality, never the emitted tokens.
-            let had_pending = !pending.is_empty();
-            if let Some(expected) = pending.pop_front() {
-                if expected == next {
-                    chain_accepted += 1;
-                } else {
-                    if let Some(s) = &snap {
-                        st.draft_restore_history(s);
-                    }
-                    pending.clear();
-                    snap = None;
+    // Batched verification arm: one target forward per speculative batch, not
+    // one per draft token (see `verify_tokens`). Opt-in on top of the depth-K
+    // chain; the sequential chain stays the default until this measures a win.
+    let batch_mode = chain_mode && std::env::var("SPILE_MTP_BATCH").as_deref() == Ok("1");
+    let (mut batch_secs, mut batches) = (0.0f64, 0usize);
+    if batch_mode {
+        let mut emitted = 0usize;
+        while emitted < n_new {
+            apply_cache_pressure(&mut st);
+            ids.push(next);
+            {
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&tok.decode_bytes(&[next], false))
+                    .ok();
+                std::io::stdout().flush().ok();
+            }
+            emitted += 1;
+            if emitted == n_new {
+                break;
+            }
+            // One sequential forward: the fallback whenever the batch cannot be
+            // undone (device-resident attention) or the draft has nothing.
+            let snap = st.draft_snapshot();
+            let chain = st.draft_chain(&model, next, mtp_depth);
+            let k = chain.len();
+            let Some(vsnap) = st.snapshot_light().filter(|_| k > 0) else {
+                let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
+                st.check()?;
+                pos += 1;
+                next = spile::model::argmax(&logits) as u32;
+                continue;
+            };
+            let mut toks = Vec::with_capacity(k + 1);
+            toks.push(next);
+            toks.extend_from_slice(&chain);
+            let t_batch = std::time::Instant::now();
+            let rows = spile::qwen4::block::verify_tokens(&model, &toks, pos, &mut st);
+            batch_secs += t_batch.elapsed().as_secs_f64();
+            batches += 1;
+            st.check()?;
+            chain_drafted += k;
+            // Greedy exactness: the draft token is kept exactly when the target
+            // row's argmax is that same id, which is the bit-identity a temp-0
+            // baseline produces.
+            let mut acc = 0usize;
+            while acc < k && rows[acc] == chain[acc] {
+                acc += 1;
+            }
+            chain_accepted += acc;
+            // Rewind: the batch consumed k + 1 positions, the target keeps
+            // acc + 1. Attention is truncated by the light snapshot's lengths;
+            // the recurrent blocks cannot be truncated, so the accepted prefix
+            // is replayed from the snapshot (acc + 1 forward-prefill steps).
+            if let Some(s) = &snap {
+                st.draft_restore(s);
+            }
+            if acc < k {
+                st.restore_state(&vsnap);
+                for (j, &tok) in toks.iter().enumerate().take(acc + 1) {
+                    spile::qwen4::block::prefill_token(&model, tok, pos + j, &mut st);
+                    st.check()?;
+                }
+            } else {
+                // Nothing to rewind: the whole batch is kept, and only the
+                // draft's own history has to be walked to match it.
+                for &tok in toks.iter().take(k + 1) {
+                    st.draft_advance(&model, tok);
                 }
             }
-            if !had_pending {
-                snap = st.draft_snapshot();
-                let chain = st.draft_chain(&model, fed, mtp_depth);
-                chain_drafted += chain.len();
-                match chain.first() {
-                    Some(&d0) if d0 == next => {
+            pos += acc + 1;
+            for &r in rows.iter().take(acc + 1) {
+                next = r;
+                if emitted >= n_new {
+                    break;
+                }
+                ids.push(next);
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&tok.decode_bytes(&[next], false))
+                    .ok();
+                std::io::stdout().flush().ok();
+                emitted += 1;
+            }
+        }
+    } else {
+        for i in 0..n_new {
+            apply_cache_pressure(&mut st);
+            ids.push(next);
+            use std::io::Write;
+            std::io::stdout()
+                .write_all(&tok.decode_bytes(&[next], false))
+                .ok();
+            std::io::stdout().flush().ok();
+            if i + 1 == n_new {
+                break;
+            }
+            let fed = next;
+            let logits = run_forward(&model, next, pos, &mut st, dump_stages, &mut stage_sink);
+            st.check()?;
+            if debug_margin {
+                let mut order: Vec<usize> = (0..logits.len()).collect();
+                order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                eprintln!(
+                    "step {pos} best {} ({:.6}) second {} ({:.6}) margin {:.6}",
+                    order[0],
+                    logits[order[0]],
+                    order[1],
+                    logits[order[1]],
+                    logits[order[0]] - logits[order[1]]
+                );
+            }
+            pos += 1;
+            next = spile::model::argmax(&logits) as u32;
+            if chain_mode && !dump_stages {
+                // Each token is verified exactly once: either as a pending chain
+                // entry from an earlier iteration, or as the first entry of a
+                // chain drafted now (free, against the argmax just computed).
+                // A mismatch rewinds the whole chain; the draft history then
+                // lags the target by the accepted prefix, which only degrades
+                // draft quality, never the emitted tokens.
+                let had_pending = !pending.is_empty();
+                if let Some(expected) = pending.pop_front() {
+                    if expected == next {
                         chain_accepted += 1;
-                        pending.extend(&chain[1..]);
-                    }
-                    _ => {
+                    } else {
                         if let Some(s) = &snap {
                             st.draft_restore_history(s);
                         }
+                        pending.clear();
                         snap = None;
+                    }
+                }
+                if !had_pending {
+                    snap = st.draft_snapshot();
+                    let chain = st.draft_chain(&model, fed, mtp_depth);
+                    chain_drafted += chain.len();
+                    match chain.first() {
+                        Some(&d0) if d0 == next => {
+                            chain_accepted += 1;
+                            pending.extend(&chain[1..]);
+                        }
+                        _ => {
+                            if let Some(s) = &snap {
+                                st.draft_restore_history(s);
+                            }
+                            snap = None;
+                        }
                     }
                 }
             }
@@ -615,6 +702,13 @@ fn load_qwen4(
     }
     if chain_mode {
         eprintln!("MTP depth-{mtp_depth} chain: {chain_accepted}/{chain_drafted} accepted");
+    }
+    if batch_mode {
+        eprintln!(
+            "MTP batch verify: {batches} batches, {:.1} ms/batch, {:.2} batches per 100 tokens",
+            batch_secs * 1e3 / batches.max(1) as f64,
+            100.0 * batches.max(1) as f64 / (n_new.max(1)) as f64
+        );
     }
     println!(
         "ids {ids:?}\n{pos} positions in {secs:.2} s ({:.2} tok/s), expert cache: {} hits {} misses {} evictions {} MiB",

@@ -254,6 +254,30 @@ impl Qt {
         tokens: usize,
         out: &mut [f32],
     ) {
+        // Row-major scratch: one weight row's dots for the whole chunk are
+        // contiguous, so the parallel worker owns a whole row's output and the
+        // row's bytes are read once for every token in the chunk.
+        let mut tmp = vec![0.0f32; rows * tokens];
+        self.matmul_rows_scratch(start, rows, xs, tokens, out, &mut tmp);
+    }
+
+    /// [`Qt::matmul_rows`] with the row-major transpose scratch supplied by the
+    /// caller.
+    ///
+    /// A caller that runs many windows in a row (the grouped MoE runs one per
+    /// expert, three per expert) would otherwise allocate `rows * tokens`
+    /// floats -- and fault in a fresh page range -- for every window. The
+    /// buffer is resized to `rows * tokens` and fully overwritten here, so a
+    /// reused buffer cannot leak a previous window's values.
+    pub fn matmul_rows_scratch(
+        &self,
+        start: usize,
+        rows: usize,
+        xs: &[f32],
+        tokens: usize,
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+    ) {
         assert!(tokens > 0, "matmul needs at least one row");
         assert_eq!(
             xs.len(),
@@ -273,17 +297,21 @@ impl Qt {
         let ty = self.ty;
         let cols = self.cols;
         let window = &data[start * row_bytes..(start + rows) * row_bytes];
-        // Row-major scratch: one weight row's dots for the whole chunk are
-        // contiguous, so the parallel worker owns a whole row's output and the
-        // row's bytes are read once for every token in the chunk.
-        let mut tmp = vec![0.0f32; rows * tokens];
+        scratch.clear();
+        scratch.resize(rows * tokens, 0.0);
+        let tmp = &mut scratch[..rows * tokens];
         // Fast path: decode each row's blocks into the exact per-element
         // lattice plus its group scales once, then dot every token of the
         // chunk against that buffer. Reproduces `dot_row`'s per-output
         // summation order exactly (see [`lattice`]).
         if lattice::supported(ty) {
             let mut deq = lattice::Decoded::new(cols);
-            if rows * tokens >= 4096 {
+            // Grouped calls arrive with a handful of tokens per expert (chunk
+            // 64 over 256 experts is ~2), so `rows * tokens` stays far below
+            // 4096 and the grouped path used to run serial while the per-token
+            // matvec_rows path parallelised over rows (`PAR_MIN_ROWS = 256`).
+            // Parallelise on the row count too, matching matvec_rows.
+            if rows >= 256 || rows * tokens >= 4096 {
                 tmp.par_chunks_mut(tokens).enumerate().for_each_init(
                     || lattice::Decoded::new(cols),
                     |deq, (r, slot)| {
@@ -297,7 +325,7 @@ impl Qt {
                     deq.dot_chunk(xs, cols, slot);
                 }
             }
-            transpose_token_major(&tmp, tokens, rows, out);
+            transpose_token_major(tmp, tokens, rows, out);
             return;
         }
         let run = |r: usize, slot: &mut [f32]| {
@@ -316,7 +344,7 @@ impl Qt {
             }
         }
         // Transpose into the token-major layout the callers read.
-        transpose_token_major(&tmp, tokens, rows, out);
+        transpose_token_major(tmp, tokens, rows, out);
     }
 
     /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).

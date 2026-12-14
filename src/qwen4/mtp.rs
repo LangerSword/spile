@@ -99,6 +99,16 @@ impl Draft {
         self.kv.restore(&snap.kv);
     }
 
+    /// Advance the draft history over one committed token without proposing.
+    ///
+    /// The sequential path gets this for free: every prefill step runs inside
+    /// the block flow. A batched verify consumes the accepted tokens in one
+    /// target forward, so the draft's own history has to be walked afterwards
+    /// by exactly the number of positions the target kept.
+    pub fn advance(&mut self, m: &Qwen4Model, token: u32) {
+        self.propose_step(m, token, false);
+    }
+
     /// One NextN step, also returning the draft block's output stream (the
     /// value `commit` would store) so a chained step can feed the next one.
     fn propose_step(
