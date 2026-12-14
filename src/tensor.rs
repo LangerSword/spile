@@ -19,7 +19,10 @@ fn quant_act_on() -> bool {
 
 /// Types [`crate::quant::dot_row_q8_act`] has an integer kernel for.
 fn quant_act_type(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0)
+    matches!(
+        ty,
+        GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
+    )
 }
 
 /// Where a tensor's bytes live.

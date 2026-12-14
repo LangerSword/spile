@@ -101,9 +101,15 @@ pub struct CudaDelta {
     /// records [`q8_repack`] writes, so a lane's four block bytes are one
     /// 32-bit load instead of four byte loads 34 bytes apart.
     matvec_q8rp: Option<CudaFunction>,
+    /// `spile_delta_matvec_q6rp` / `_q5rp`: the same repack idea for the K
+    /// quants, whose superblocks are the other 51 of the 60 delta projections
+    /// in the real checkpoint. Same launch signature; `row_bytes` is the packed
+    /// one (the permute keeps the byte count).
+    matvec_q6rp: Option<CudaFunction>,
+    matvec_q5rp: Option<CudaFunction>,
     /// Which projection buffer is in the repacked layout. A repacked projection
-    /// replaces its packed upload (same byte count), so the footprint is
-    /// unchanged at 34 bytes per block; `false` keeps the packed decode.
+    /// replaces its packed upload (same byte count for every layout), so the
+    /// footprint is unchanged; `false` keeps the packed decode.
     qkv_rp: bool,
     out_rp: bool,
     beta: CudaFunction,
@@ -329,14 +335,16 @@ fn q8_to_f16(w: &crate::tensor::Qt) -> Option<Vec<u16>> {
     Some(out)
 }
 
-/// `SPILE_DELTA_REPACK`: keep the Q8_0 projections in the aligned quad-record
-/// layout of [`q8_repack`] instead of the packed 34-byte blocks. The values are
-/// identical (the repack moves bytes, it does not round), so this only changes
-/// which addresses the decode reads.
+/// `SPILE_DELTA_REPACK`: keep the projections in the aligned record layouts of
+/// [`q8_repack`]/[`q6_repack`]/[`q5_repack`] instead of the packed blocks. The
+/// values are identical (the repack moves bytes, it does not round), so this
+/// only changes which addresses the decode reads. On by default: bit-exact and
+/// measured 8.6-8.8 -> 10.7 tok/s e2e on the 3050 (attn.compute 46 -> 25 ms).
+/// Set `SPILE_DELTA_REPACK=0` to get the packed kernels back.
 fn repack_q8() -> bool {
-    matches!(
+    !matches!(
         std::env::var("SPILE_DELTA_REPACK").as_deref(),
-        Ok("1") | Ok("on")
+        Ok("0") | Ok("off")
     )
 }
 
@@ -386,6 +394,126 @@ fn q8_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Transcode a Q6_K tensor into the layout `spile_delta_matvec_q6rp` walks.
+///
+/// A row becomes `[nsb * 208 body][nsb * 2 f16 d]` with `nsb = cols / 256`: the
+/// same 210 bytes per superblock, moved. Each 208-byte body gives a lane its
+/// whole superblock in three aligned loads:
+/// - `0..128`: uint at `4*L` = `ql[L]`, `ql[32+L]`, `ql[64+L]`, `ql[96+L]`
+///   (both 128-value halves' two quant bytes each);
+/// - `128..192`: ushort at `128 + 2*L` = `qh[L]`, `qh[32+L]` (both halves);
+/// - `192..208`: uint2 at `192 + 8*I`, `I = lane>>4`, = `sc[8h + I + 2k]` as
+///   byte `4h + k` (the four block scales of half 0, then of half 1).
+///
+/// The fp16 `d` of a superblock has to leave the superblock for those loads to
+/// stay aligned: the packed stride 210 is not a multiple of 4, so the d's
+/// collect at the row tail, where `row * row_bytes` keeps every body 16-byte
+/// aligned. `None` for a non-Q6_K tensor, a shape that is not a whole number of
+/// 256-value superblocks, or a row stride the aligned loads could not assume.
+fn q6_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
+    if w.ty() != GgmlType::Q6_K {
+        return None;
+    }
+    let (rows, cols) = (w.rows(), w.cols());
+    if rows == 0 || cols == 0 || cols % 256 != 0 {
+        return None;
+    }
+    let src = w.data();
+    let row_bytes = src.len() / rows;
+    let nsb = cols / 256;
+    if row_bytes != nsb * 210 || !row_bytes.is_multiple_of(16) {
+        return None;
+    }
+    let mut out = vec![0u8; src.len()];
+    for (s, d) in src
+        .chunks_exact(row_bytes)
+        .zip(out.chunks_exact_mut(row_bytes))
+    {
+        for sb in 0..nsb {
+            let b = &s[sb * 210..sb * 210 + 210];
+            let o = sb * 208;
+            for l in 0..32 {
+                d[o + 4 * l] = b[l];
+                d[o + 4 * l + 1] = b[32 + l];
+                d[o + 4 * l + 2] = b[64 + l];
+                d[o + 4 * l + 3] = b[96 + l];
+                d[o + 128 + 2 * l] = b[128 + l];
+                d[o + 129 + 2 * l] = b[160 + l];
+            }
+            for i in 0..2 {
+                for h in 0..2 {
+                    for k in 0..4 {
+                        d[o + 192 + 8 * i + 4 * h + k] = b[192 + 8 * h + i + 2 * k];
+                    }
+                }
+            }
+            let t = nsb * 208 + 2 * sb;
+            d[t] = b[208];
+            d[t + 1] = b[209];
+        }
+    }
+    Some(out)
+}
+
+/// Transcode a Q5_K tensor into the layout `spile_delta_matvec_q5rp` walks:
+/// 176 bytes per superblock, in place.
+/// - `0..4`: `d`, `dmin`, untouched;
+/// - `4..16`: the 12 packed scale/min bytes, untouched;
+/// - `16..48`: `qh`, byte `16+L` = `qh[L]`;
+/// - `48..112`: chunk 0's group pairs, byte `48 + 2*L` = `qs[L]`,
+///   `49 + 2*L` = `qs[32 + L]`;
+/// - `112..176`: chunk 1's, byte `112 + 2*L` = `qs[64 + L]`,
+///   `113 + 2*L` = `qs[96 + L]`.
+///
+/// A lane's two group bytes for a chunk sit 32 apart in the packed layout and
+/// are adjacent here, i.e. one 2-byte load. 176 is a multiple of 16, so every
+/// superblock stays aligned without moving anything else.
+fn q5_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
+    if w.ty() != GgmlType::Q5_K {
+        return None;
+    }
+    let (rows, cols) = (w.rows(), w.cols());
+    if rows == 0 || cols == 0 || cols % 256 != 0 {
+        return None;
+    }
+    let src = w.data();
+    let row_bytes = src.len() / rows;
+    let nsb = cols / 256;
+    if row_bytes != nsb * 176 || !row_bytes.is_multiple_of(16) {
+        return None;
+    }
+    let mut out = vec![0u8; src.len()];
+    for (s, d) in src
+        .chunks_exact(row_bytes)
+        .zip(out.chunks_exact_mut(row_bytes))
+    {
+        for sb in 0..nsb {
+            let b = &s[sb * 176..sb * 176 + 176];
+            let o = sb * 176;
+            d[o..o + 16].copy_from_slice(&b[..16]);
+            for l in 0..32 {
+                d[o + 16 + l] = b[16 + l];
+                d[o + 48 + 2 * l] = b[48 + l];
+                d[o + 49 + 2 * l] = b[80 + l];
+                d[o + 112 + 2 * l] = b[112 + l];
+                d[o + 113 + 2 * l] = b[144 + l];
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The repacked bytes for whichever layout this module has a kernel for, i.e.
+/// the same tensor in a lane-major permute. `None` keeps the packed decode.
+fn repack_for(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
+    match w.ty() {
+        GgmlType::Q8_0 => q8_repack(w),
+        GgmlType::Q6_K => q6_repack(w),
+        GgmlType::Q5_K => q5_repack(w),
+        _ => None,
+    }
 }
 
 // One PTX image per architecture: a 30-layer model builds 30 of these and
@@ -552,9 +680,20 @@ impl CudaDelta {
         // fp16 transcode kernels; absent only on an image older than this one,
         // in which case the transcode arm refuses rather than run the wrong path.
         let matvec_f16 = optional("spile_delta_matvec_f16");
-        // The aligned-layout Q8_0 kernel: same signature, `row_bytes` is the
-        // repacked stride (identical to the packed one, 34 bytes per block).
+        // The aligned-layout kernels: same signature, `row_bytes` is the
+        // repacked stride (identical to the packed one, one byte per packed
+        // byte). One per quant kind the checkpoint stores its projections in.
         let matvec_q8rp = optional("spile_delta_matvec_q8rp");
+        let matvec_q6rp = optional("spile_delta_matvec_q6rp");
+        let matvec_q5rp = optional("spile_delta_matvec_q5rp");
+        let rp_fn = |kind: i32| -> Option<CudaFunction> {
+            match kind {
+                3 => matvec_q8rp.clone(),
+                4 => matvec_q6rp.clone(),
+                5 => matvec_q5rp.clone(),
+                _ => None,
+            }
+        };
         // Off by default, and now measured: the solo A/B on an exclusive
         // RTX 5060 (no compute co-tenant; the 3050 host has neither the repo nor
         // nvcc, so the wave-16/17 numbers above stay UNVERIFIED) ran byte /
@@ -627,10 +766,18 @@ impl CudaDelta {
         // The repacked layout is a placement-time permute of the same bytes, so
         // it takes the place of the packed upload rather than adding to it.
         let repack = repack && !transcode;
-        let qkv_rp_bytes = if repack { q8_repack(&w.qkv_gate) } else { None };
-        let out_rp_bytes = if repack { q8_repack(&w.out) } else { None };
-        if (qkv_rp_bytes.is_some() || out_rp_bytes.is_some()) && matvec_q8rp.is_none() {
-            return Err("CUDA repack kernel spile_delta_matvec_q8rp missing".into());
+        let qkv_rp_bytes = if repack {
+            repack_for(&w.qkv_gate)
+        } else {
+            None
+        };
+        let out_rp_bytes = if repack { repack_for(&w.out) } else { None };
+        // The layout is only a permute if the kernel for that kind exists;
+        // otherwise refuse rather than decode repacked bytes as packed ones.
+        for (b, kind) in [(&qkv_rp_bytes, qkv_kind), (&out_rp_bytes, out_kind)] {
+            if b.is_some() && rp_fn(kind).is_none() {
+                return Err(format!("CUDA repack kernel missing for kind {kind}"));
+            }
         }
         let qkv_rp = qkv_rp_bytes.is_some();
         let out_rp = out_rp_bytes.is_some();
@@ -739,6 +886,8 @@ impl CudaDelta {
             stage_mode,
             transcode,
             matvec_q8rp,
+            matvec_q6rp,
+            matvec_q5rp,
             qkv_rp,
             out_rp,
             beta,
@@ -1188,8 +1337,8 @@ impl CudaDelta {
         }
         // The repacked layout needs its own kernel (different addressing, same
         // sum); the packed/staged paths below never see those buffers.
-        if !generic && kind == 3 && (if out { self.out_rp } else { self.qkv_rp }) {
-            return self.launch_matvec_q8rp(out, block);
+        if !generic && if out { self.out_rp } else { self.qkv_rp } {
+            return self.launch_matvec_rp(out, block);
         }
         // Q8_0 rows that are 16-byte aligned take the staged kernel; every
         // other kind and shape keeps the byte-addressed one.
@@ -1286,16 +1435,20 @@ impl CudaDelta {
         Ok(())
     }
 
-    /// The repacked Q8_0 projection: same launch signature as the byte kernel,
-    /// `row_bytes` is 136 bytes per 128-element group (34 per block), and the
-    /// weight buffer holds the transposed quads [`q8_repack`] builds.
-    fn launch_matvec_q8rp(&mut self, out: bool, block: u32) -> Result<(), String> {
+    /// The repacked projection: same launch signature as the byte kernel,
+    /// `row_bytes` is the packed stride (every repack is the same byte count),
+    /// and the weight buffer holds the transposed records [`q8_repack`],
+    /// [`q6_repack`] or [`q5_repack`] build for the projection's quant kind.
+    fn launch_matvec_rp(&mut self, out: bool, block: u32) -> Result<(), String> {
         let warps = (block / 32) as usize;
-        let (rows_total, cols, row_bytes, _) = self.matvec_shape(out);
-        let f = self
-            .matvec_q8rp
-            .clone()
-            .ok_or("CUDA symbol spile_delta_matvec_q8rp")?;
+        let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
+        let f = match kind {
+            3 => self.matvec_q8rp.clone(),
+            4 => self.matvec_q6rp.clone(),
+            5 => self.matvec_q5rp.clone(),
+            k => return Err(format!("no repack kernel for kind {k}")),
+        }
+        .ok_or_else(|| format!("CUDA symbol spile_delta_matvec_rp for kind {kind}"))?;
         let cfg = LaunchConfig {
             grid_dim: (
                 rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,
@@ -1305,7 +1458,7 @@ impl CudaDelta {
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
-        let kind = 3i32;
+        let kind_i = kind;
         let (cols_i, rows_i) = (cols as i32, rows_total as i32);
         let stream = self.stream.clone();
         let (w, out_buf, x) = if out {
@@ -1320,10 +1473,10 @@ impl CudaDelta {
             .arg(out_buf)
             .arg(&cols_i)
             .arg(&row_bytes)
-            .arg(&kind)
+            .arg(&kind_i)
             .arg(&rows_i);
-        // SAFETY: grid, block and arguments match spile_delta_matvec_q8rp; the
-        // buffer holds rows * row_bytes repacked bytes.
+        // SAFETY: grid, block and arguments match the repacked kernel for this
+        // kind; the buffer holds rows * row_bytes repacked bytes.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -3253,6 +3406,237 @@ mod tests {
                     );
                     assert_eq!(bad, 0, "{label} is not bit-identical ({out})");
                 }
+            }
+        }
+    }
+
+    /// A packed K-quant tensor with the scales pinned to usable values and the
+    /// *whole* scale byte range (unlike [`real_weights`], which masks the scale
+    /// bytes down) plus a non-zero `dmin` for Q5_K -- the repack tests need the
+    /// 6-bit scale assembly's high bits and the minimum term to be live, or a
+    /// wrong byte order would still compare equal.
+    fn kpacked(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Qt {
+        fn lcg(seed: &mut u32) -> u32 {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *seed >> 24
+        }
+        let (_, bb) = ty.block();
+        let mut bytes = vec![0u8; ty.n_bytes_for(cols).unwrap() * rows];
+        let mut s = seed;
+        for b in bytes.iter_mut() {
+            *b = lcg(&mut s) as u8;
+        }
+        for blk in bytes.chunks_exact_mut(bb) {
+            match ty {
+                GgmlType::Q6_K => blk[208..210].copy_from_slice(&0x2400u16.to_le_bytes()),
+                GgmlType::Q5_K => {
+                    blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                    blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        Qt::from_parts(ty, rows, cols, bytes).unwrap()
+    }
+
+    /// The Q6_K/Q5_K repacks must be pure permutes: same byte count, same byte
+    /// multiset per row, and the d/dmin/scale bytes they are documented to keep
+    /// in place must still be in place. Host-side, so it runs everywhere; the
+    /// bit-exact kernel comparison is `repack_qk_bit_exact`.
+    #[test]
+    fn repack_qk_is_a_permute() {
+        let c = real_cfg();
+        let inner = c.ssm_dt_rank * c.ssm_state;
+        for ty in [GgmlType::Q6_K, GgmlType::Q5_K] {
+            for &n in &[c.hidden, inner] {
+                let t = kpacked(ty, 7, n, 5);
+                let src = t.data();
+                let rp = match ty {
+                    GgmlType::Q6_K => q6_repack(&t),
+                    _ => q5_repack(&t),
+                }
+                .expect("repack refused a real shape");
+                assert_eq!(rp.len(), src.len(), "{ty:?} changed the byte count");
+                let row_bytes = src.len() / 7;
+                for (s, d) in src.chunks_exact(row_bytes).zip(rp.chunks_exact(row_bytes)) {
+                    let mut a = s.to_vec();
+                    let mut b = d.to_vec();
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "{ty:?} row is not a permute of the packed bytes");
+                }
+                let nsb = n / 256;
+                for r in 0..7 {
+                    let s = &src[r * row_bytes..(r + 1) * row_bytes];
+                    let d = &rp[r * row_bytes..(r + 1) * row_bytes];
+                    for sb in 0..nsb {
+                        if ty == GgmlType::Q6_K {
+                            // d moved to the row tail, in superblock order.
+                            assert_eq!(
+                                &s[sb * 210 + 208..sb * 210 + 210],
+                                &d[nsb * 208 + 2 * sb..nsb * 208 + 2 * sb + 2]
+                            );
+                        } else {
+                            // d, dmin and the 12 scale bytes stay at the front.
+                            assert_eq!(&s[sb * 176..sb * 176 + 16], &d[sb * 176..sb * 176 + 16]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Q6_K and Q5_K repacked kernels against the packed kernels they
+    /// replace, at the real 12288x2048 / 2048x4096 shapes: every output row must
+    /// agree bit for bit, on the same activation and the same full-range scale
+    /// fixture. A launch failure (`sync` here) would measure as a zero buffer,
+    /// which would "match" a zero base, so the base is asserted non-zero too.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn repack_qk_bit_exact() {
+        let c = real_cfg();
+        let inner = c.ssm_dt_rank * c.ssm_state;
+        for ty in [GgmlType::Q6_K, GgmlType::Q5_K] {
+            let mut w = real_weights(&c, ty);
+            w.qkv_gate = kpacked(ty, w.qkv_gate.rows(), c.hidden, 11);
+            w.out = kpacked(ty, c.hidden, inner, 18);
+            let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+            let mut rp = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+            assert!(rp.qkv_rp && rp.out_rp, "{ty:?}: repack arm did not build");
+            packed.stage_mode = 0;
+            rp.stage_mode = 0;
+            let xv: Vec<f32> = (0..c.hidden)
+                .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            packed.stream.memcpy_htod(&xv, &mut packed.x).unwrap();
+            rp.stream.memcpy_htod(&xv, &mut rp.x).unwrap();
+            let vv: Vec<f32> = (0..inner)
+                .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            packed.stream.memcpy_htod(&vv, &mut packed.value).unwrap();
+            rp.stream.memcpy_htod(&vv, &mut rp.value).unwrap();
+            packed.stream.synchronize().unwrap();
+            rp.stream.synchronize().unwrap();
+            for out in [false, true] {
+                let (rows_total, _, _, _) = packed.matvec_shape(out);
+                packed.launch_matvec_block(out, false, BLOCK).unwrap();
+                rp.launch_matvec_block(out, false, BLOCK).unwrap();
+                packed.stream.synchronize().unwrap();
+                rp.stream.synchronize().unwrap();
+                let mut base = vec![0f32; rows_total];
+                let mut got = vec![0f32; rows_total];
+                packed
+                    .stream
+                    .memcpy_dtoh(if out { &packed.y } else { &packed.proj }, &mut base)
+                    .unwrap();
+                rp.stream
+                    .memcpy_dtoh(if out { &rp.y } else { &rp.proj }, &mut got)
+                    .unwrap();
+                assert!(base.iter().any(|v| *v != 0.0), "packed came back all zero");
+                let bad = got
+                    .iter()
+                    .zip(&base)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                println!(
+                    "qkrp {ty:?} {} bits differing {bad}/{rows_total}",
+                    if out { "out" } else { "proj" }
+                );
+                assert_eq!(bad, 0, "{ty:?} repack is not bit-identical (out={out})");
+            }
+        }
+    }
+
+    /// Solo A/B of the Q6_K and Q5_K repacked layouts against the packed
+    /// kernels at the real shapes: three interleaved rounds with the launch
+    /// order reversed each round, a 20-launch ramp, 30 launches per arm, one
+    /// activation in both arms and the outputs compared bit-for-bit after every
+    /// round (a wrong launch otherwise reads as a suspiciously fast arm).
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware and an exclusive GPU"]
+    fn bench_qk_repack_ab_solo() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let inner = c.ssm_dt_rank * c.ssm_state;
+        let it = 30usize;
+        for ty in [GgmlType::Q6_K, GgmlType::Q5_K] {
+            let mut w = real_weights(&c, ty);
+            w.qkv_gate = kpacked(ty, w.qkv_gate.rows(), c.hidden, 11);
+            w.out = kpacked(ty, c.hidden, inner, 18);
+            let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+            let mut rp = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+            packed.stage_mode = 0;
+            rp.stage_mode = 0;
+            let xv: Vec<f32> = (0..c.hidden)
+                .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+                .collect();
+            packed.stream.memcpy_htod(&xv, &mut packed.x).unwrap();
+            rp.stream.memcpy_htod(&xv, &mut rp.x).unwrap();
+            let vv: Vec<f32> = (0..inner)
+                .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            packed.stream.memcpy_htod(&vv, &mut packed.value).unwrap();
+            rp.stream.memcpy_htod(&vv, &mut rp.value).unwrap();
+            packed.stream.synchronize().unwrap();
+            rp.stream.synchronize().unwrap();
+            for out in [false, true] {
+                let name = if out { "out" } else { "proj" };
+                let (rows, _cols, row_bytes, _) = packed.matvec_shape(out);
+                let mib = (rows * row_bytes as usize) as f64 / 1048576.0;
+                for _ in 0..20 {
+                    packed.launch_matvec_block(out, false, BLOCK).unwrap();
+                    rp.launch_matvec_block(out, false, BLOCK).unwrap();
+                }
+                packed.stream.synchronize().unwrap();
+                rp.stream.synchronize().unwrap();
+                let mut worst = [0f64; 2];
+                for round in 0..3 {
+                    let order: [&str; 2] = if round % 2 == 0 {
+                        ["packed", "repack"]
+                    } else {
+                        ["repack", "packed"]
+                    };
+                    for arm in order {
+                        let (g, idx) = if arm == "packed" {
+                            (&mut packed, 0)
+                        } else {
+                            (&mut rp, 1)
+                        };
+                        g.stream.synchronize().unwrap();
+                        let t = Instant::now();
+                        for _ in 0..it {
+                            g.launch_matvec_block(out, false, BLOCK).unwrap();
+                        }
+                        g.stream.synchronize().unwrap();
+                        let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                        worst[idx] = worst[idx].max(us);
+                        println!(
+                            "QKRP {ty:?} {name} r{round} {arm:<6} {us:8.1} us {:6.1} GB/s ({mib:.1} MiB)",
+                            mib * 1048576.0 / (us * 1e3)
+                        );
+                    }
+                    // Same buffers, same activation: the outputs must agree.
+                    let (rows_total, _, _, _) = packed.matvec_shape(out);
+                    let mut base = vec![0f32; rows_total];
+                    let mut got = vec![0f32; rows_total];
+                    packed
+                        .stream
+                        .memcpy_dtoh(if out { &packed.y } else { &packed.proj }, &mut base)
+                        .unwrap();
+                    rp.stream
+                        .memcpy_dtoh(if out { &rp.y } else { &rp.proj }, &mut got)
+                        .unwrap();
+                    let bad = got
+                        .iter()
+                        .zip(&base)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    assert_eq!(bad, 0, "{ty:?} {name} r{round} arms disagree");
+                }
+                println!(
+                    "QKRP {ty:?} {name} worst-case speedup {:.2}x",
+                    worst[0] / worst[1]
+                );
             }
         }
     }

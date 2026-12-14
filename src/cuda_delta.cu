@@ -289,6 +289,180 @@ extern "C" __global__ void spile_delta_matvec_q6(const unsigned char* __restrict
     matvec_body_q6(w, x, y, cols, row_bytes, rows);
 }
 
+// ---- Q6_K and Q5_K with a placement-time repack -------------------------
+//
+// Both K-quant superblocks are 256 values in a lane-major layout that no lane
+// ever reads contiguously: a lane's four values per 128-element chunk sit in
+// bytes 32 or 64 apart, so `spile_w<4>`/`spile_w<5>` issue 7-9 scalar byte
+// loads per four values and two 64-bit superblock divisions per element. The
+// repack moves those same bytes so a lane's set for a chunk is one aligned
+// load (see `q6_repack`/`q5_repack` in cuda_delta.rs); the arithmetic -- four
+// accumulator slots, the j/j+32/j+64/j+96 element map, the same `(d*sc)*(q)`
+// product, the same `(s0+s1)+(s2+s3)` fold and shuffle tree -- is copied
+// verbatim, so every output stays bit-identical to the packed kernels.
+//
+// Both rows are walked one 256-value superblock per iteration again (two
+// 128-element chunks), which is what lets the superblock's d be decoded once
+// and the eight per-sub-block scale factors be straight-line code instead of a
+// dynamically indexed table.
+//
+// Q6_K repacked row: [nsb * 208 body][nsb * 2 f16 d], nsb = cols/256.
+//   A lane's whole superblock is three loads:
+//     0..128    uint at 4*L: byte 0 ql[L], 1 ql[32+L], 2 ql[64+L], 3 ql[96+L]
+//               (both halves' two quant bytes, so one 4-byte load)
+//     128..192  ushort at 128 + 2*L: byte 0 qh[L], 1 qh[32+L] (both halves)
+//     192..208  uint2 at 192 + 8*I, I = lane>>4: the four scales of half 0 then
+//               half 1, i.e. sc[8h + I + 2k] as byte 4h + k
+//   208 = 16*13 and the scales sit at 192, so with row_bytes a multiple of 16
+//   every one of those three loads is naturally aligned. The packed 210-byte
+//   superblock stride is not (210 = 4*52 + 2), which is why the d's live at the
+//   row tail instead of inside each superblock.
+__device__ __forceinline__ void matvec_body_q6rp(const unsigned char* __restrict__ w,
+                                                 const float* __restrict__ x,
+                                                 float* __restrict__ y, int cols,
+                                                 long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int nsb = cols >> 8;
+    const int hi_i = lane >> 4;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        const unsigned char* dtab = rowp + 208 * nsb;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            const unsigned char* bp = rowp + sb * 208;
+            const float d = spile_h2f_hw((unsigned int)__ldg((const unsigned short*)dtab +
+                                                             sb));
+            const unsigned int qw = __ldg((const unsigned int*)(bp + 4 * lane));
+            const unsigned int hw = __ldg((const unsigned short*)(bp + 128) + lane);
+            const uint2 sw = __ldg((const uint2*)(bp + 192) + hi_i);
+            // Half 0 = elements j..j+127, half 1 = j+128..j+255.
+            const int a0 = (int)(qw & 0xffu), a1 = (int)((qw >> 8) & 0xffu);
+            const int a2 = (int)((qw >> 16) & 0xffu), a3 = (int)(qw >> 24);
+            const int hi0 = (int)(hw & 0xffu), hi1 = (int)(hw >> 8);
+            const float ca = d * (float)(int)(signed char)(sw.x & 0xffu);
+            const float cb = d * (float)(int)(signed char)((sw.x >> 8) & 0xffu);
+            const float cc = d * (float)(int)(signed char)((sw.x >> 16) & 0xffu);
+            const float cd = d * (float)(int)(signed char)((sw.x >> 24) & 0xffu);
+            const float ce = d * (float)(int)(signed char)(sw.y & 0xffu);
+            const float cf = d * (float)(int)(signed char)((sw.y >> 8) & 0xffu);
+            const float cg = d * (float)(int)(signed char)((sw.y >> 16) & 0xffu);
+            const float ch = d * (float)(int)(signed char)((sw.y >> 24) & 0xffu);
+            s0 += (ca * (float)(((a0 & 15) | ((hi0 & 3) << 4)) - 32)) * __ldg(x + j);
+            s1 += (cb * (float)(((a1 & 15) | (((hi0 >> 2) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 32);
+            s2 += (cc * (float)(((a0 >> 4) | (((hi0 >> 4) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 64);
+            s3 += (cd * (float)(((a1 >> 4) | (((hi0 >> 6) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 96);
+            s0 += (ce * (float)(((a2 & 15) | ((hi1 & 3) << 4)) - 32)) *
+                  __ldg(x + j + 128);
+            s1 += (cf * (float)(((a3 & 15) | (((hi1 >> 2) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 160);
+            s2 += (cg * (float)(((a2 >> 4) | (((hi1 >> 4) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 192);
+            s3 += (ch * (float)(((a3 >> 4) | (((hi1 >> 6) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 224);
+        }
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q6rp(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int kind, int rows) {
+    matvec_body_q6rp(w, x, y, cols, row_bytes, rows);
+}
+
+// Q5_K repacked row: 176 bytes per superblock, in place.
+//   0..4    d, dmin (the packed fp16 pair)
+//   4..16   the 12 packed scale/min bytes, unchanged
+//   16..48  qh, byte 16+L = qh[L]
+//   48..112 chunk 0 pairs: byte 48 + 2*L = qs[L], 49 + 2*L = qs[32 + L]
+//   112..176 chunk 1 pairs: byte 112 + 2*L = qs[64 + L], 113 + 2*L = qs[96 + L]
+// Sub-block j's low nibble lives in group j/2's byte at lane L and its high bit
+// in bit j of qh[L], so a chunk's two group bytes are one 2-byte load here.
+// `sc`/`m` depend only on j (never on the lane), so both halves' eight pairs are
+// derived per superblock as straight-line ints from three uniform 4-byte loads.
+__device__ __forceinline__ void matvec_body_q5rp(const unsigned char* __restrict__ w,
+                                                 const float* __restrict__ x,
+                                                 float* __restrict__ y, int cols,
+                                                 long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            const unsigned char* bp = rowp + sb * 176;
+            const unsigned char* sc = bp + 4;
+            // d and dmin are the packed fp16 pair, so one 4-byte load.
+            const unsigned int dd = __ldg((const unsigned int*)bp);
+            const float d = spile_h2f_hw(dd & 0xffffu);
+            const float dmin = spile_h2f_hw(dd >> 16);
+            // The 12 scale/min bytes, as three uniform 4-byte loads.
+            const unsigned int w0 = __ldg((const unsigned int*)(sc));
+            const unsigned int w1 = __ldg((const unsigned int*)(sc + 4));
+            const unsigned int w2 = __ldg((const unsigned int*)(sc + 8));
+            const int a0 = (int)(w0 & 0xffu), a1 = (int)((w0 >> 8) & 0xffu);
+            const int a2 = (int)((w0 >> 16) & 0xffu), a3 = (int)(w0 >> 24);
+            const int b0 = (int)(w1 & 0xffu), b1 = (int)((w1 >> 8) & 0xffu);
+            const int b2 = (int)((w1 >> 16) & 0xffu), b3 = (int)(w1 >> 24);
+            const int c0 = (int)(w2 & 0xffu), c1 = (int)((w2 >> 8) & 0xffu);
+            const int c2 = (int)((w2 >> 16) & 0xffu), c3 = (int)(w2 >> 24);
+            const int sc00 = a0 & 63, sc01 = a1 & 63, sc02 = a2 & 63, sc03 = a3 & 63;
+            const int mn00 = b0 & 63, mn01 = b1 & 63, mn02 = b2 & 63, mn03 = b3 & 63;
+            // j = 4..7: the 6-bit scale spans sc[j-4]'s top two bits and the low
+            // nibble of sc[8 + (j-4)]; the minimum mirrors that in sc[j] and the
+            // high nibble.
+            const int sc10 = (c0 & 15) | ((a0 >> 6) << 4), mn10 = (c0 >> 4) | ((b0 >> 6) << 4);
+            const int sc11 = (c1 & 15) | ((a1 >> 6) << 4), mn11 = (c1 >> 4) | ((b1 >> 6) << 4);
+            const int sc12 = (c2 & 15) | ((a2 >> 6) << 4), mn12 = (c2 >> 4) | ((b2 >> 6) << 4);
+            const int sc13 = (c3 & 15) | ((a3 >> 6) << 4), mn13 = (c3 >> 4) | ((b3 >> 6) << 4);
+            const int qhb = (int)__ldg(bp + 16 + lane);
+            const int scv[8] = {sc00, sc01, sc02, sc03, sc10, sc11, sc12, sc13};
+            const int mnv[8] = {mn00, mn01, mn02, mn03, mn10, mn11, mn12, mn13};
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned int pr =
+                    __ldg((const unsigned short*)(bp + 48 + 64 * h) + lane);
+                const int qb0 = (int)(pr & 0xffu), qb1 = (int)(pr >> 8);
+                const int j0 = 4 * h;
+                const int q0 = (qb0 & 15) + 16 * ((qhb >> j0) & 1);
+                const int q1 = (qb0 >> 4) + 16 * ((qhb >> (j0 + 1)) & 1);
+                const int q2 = (qb1 & 15) + 16 * ((qhb >> (j0 + 2)) & 1);
+                const int q3 = (qb1 >> 4) + 16 * ((qhb >> (j0 + 3)) & 1);
+                const int e0 = h * 128;
+                s0 += (d * (float)scv[4 * h] * (float)q0 - dmin * (float)mnv[4 * h]) *
+                      __ldg(x + j + e0);
+                s1 += (d * (float)scv[4 * h + 1] * (float)q1 - dmin * (float)mnv[4 * h + 1]) *
+                      __ldg(x + j + e0 + 32);
+                s2 += (d * (float)scv[4 * h + 2] * (float)q2 - dmin * (float)mnv[4 * h + 2]) *
+                      __ldg(x + j + e0 + 64);
+                s3 += (d * (float)scv[4 * h + 3] * (float)q3 - dmin * (float)mnv[4 * h + 3]) *
+                      __ldg(x + j + e0 + 96);
+            }
+        }
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q5rp(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int kind, int rows) {
+    matvec_body_q5rp(w, x, y, cols, row_bytes, rows);
+}
+
 // Q8_0 row-staged projection. Same element->thread map, same four accumulator
 // slots, same `(d*q)*x` product and the same shuffle tree as
 // `matvec_body_q8`, so the float sum is bit-identical; only where the bytes

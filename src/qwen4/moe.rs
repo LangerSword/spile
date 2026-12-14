@@ -391,7 +391,7 @@ fn forward_rows(
     let qact_ty = |t: &Qt| {
         matches!(
             t.ty(),
-            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0
+            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
         )
     };
     let ax = (qact && qact_ty(&w.gate_exps)).then(|| Q8Act::quantize(x));
@@ -983,7 +983,7 @@ fn routed_uncached(
     let qact_ty = |t: &Qt| {
         matches!(
             t.ty(),
-            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0
+            GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
         )
     };
     let ax = (qact && qact_ty(&w.gate_exps)).then(|| Q8Act::quantize(x));

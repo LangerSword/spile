@@ -848,6 +848,8 @@ pub fn dot_row_q8_act(ty: GgmlType, row: &[u8], act: &Q8Act) -> Option<f32> {
                 GgmlType::IQ3_XXS => q8_act_dot_iq3_xxs(row, act),
                 GgmlType::IQ4_XS => q8_act_dot_iq4_xs(row, act),
                 GgmlType::Q8_0 => q8_act_dot_q8_0(row, act),
+                GgmlType::Q6_K => q8_act_dot_q6_k(row, act),
+                GgmlType::Q5_K => q8_act_dot_q5_k(row, act),
                 _ => return None,
             }
         });
@@ -1110,6 +1112,150 @@ pub unsafe fn q8_act_dot_q8_0(row: &[u8], act: &Q8Act) -> f32 {
         let s = _mm256_madd_epi16(p, ones);
         let k = _mm256_set1_ps(d * *ad.add(b));
         acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
+}
+
+/// Q6_K against a Q8_0 activation: 210 bytes per block, 256 values in 16
+/// signed subblocks of 16 (`q` in `[-32, 31]`, scale `d*sc_i`).
+///
+/// Every 32-value group is exactly one Q8_0 activation block and splits into
+/// two subblocks: `maddubs` lanes 0..4 cover the first and lanes 4..8 the
+/// second, so a two-broadcast scale vector applies both subblock scales in one
+/// multiply and no subblock needs a horizontal reduction.
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_q6_k(row: &[u8], act: &Q8Act) -> f32 {
+    use std::arch::x86_64::*;
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let ones = _mm256_set1_epi16(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let high2 = _mm256_set1_epi8(0x30);
+    let c32 = _mm256_set1_epi8(32);
+    let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (blocks, _) = row.as_chunks::<210>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[208], block[209]])).to_f32();
+        let ql = block.as_ptr();
+        let qh = block.as_ptr().add(128);
+        let sc = block.as_ptr().add(192);
+        for n in 0..2usize {
+            let hw = _mm256_loadu_si256(qh.add(n * 32).cast::<__m256i>());
+            // The two high quants bits of quarter q are bits 2q..2q+1 of
+            // `qh[l]` and belong at bits 4..5 of the six-bit code, so a 16-bit
+            // shift by `4-2q` parks them there (q=3 needs the mirror, `>>2`).
+            // `high2` selects bits 4..5 only, which no shifted neighbouring
+            // byte can reach.
+            let h = [
+                _mm256_and_si256(_mm256_slli_epi16(hw, 4), high2),
+                _mm256_and_si256(_mm256_slli_epi16(hw, 2), high2),
+                _mm256_and_si256(hw, high2),
+                _mm256_and_si256(_mm256_srli_epi16(hw, 2), high2),
+            ];
+            for (q, hv) in h.iter().enumerate() {
+                let lw = _mm256_loadu_si256(ql.add(n * 64 + (q & 1) * 32).cast::<__m256i>());
+                let nib = if q < 2 {
+                    _mm256_and_si256(lw, low4)
+                } else {
+                    _mm256_and_si256(_mm256_srli_epi16(lw, 4), low4)
+                };
+                // 0..63 then centred: Q6_K stores q-32 in six bits.
+                let qu = _mm256_or_si256(nib, *hv);
+                let qs = _mm256_sub_epi8(qu, c32);
+                let g = b * 8 + n * 4 + q;
+                let x = _mm256_loadu_si256(aq.add(g * 32).cast::<__m256i>());
+                // |q| <= 32 and |x| <= 127, so a pair sums to <= 8128: no i16
+                // saturation. The sign rides on `x` so `maddubs` stays exact.
+                let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(qs), _mm256_sign_epi8(x, qs));
+                let s = _mm256_madd_epi16(pairs, ones);
+                let base = n * 8 + 2 * q;
+                let k0 = d * (*sc.add(base) as i8) as f32 * *ad.add(g);
+                let k1 = d * (*sc.add(base + 1) as i8) as f32 * *ad.add(g);
+                let lo = _mm_set1_ps(k0);
+                let k = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), _mm_set1_ps(k1), 1);
+                let term = _mm256_mul_ps(_mm256_cvtepi32_ps(s), k);
+                if q & 1 == 0 {
+                    acc0 = _mm256_add_ps(acc0, term);
+                } else {
+                    acc1 = _mm256_add_ps(acc1, term);
+                }
+            }
+        }
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
+}
+
+/// Q5_K against a Q8_0 activation: 176 bytes per block, 256 values in 8
+/// unsigned subblocks of 32 (`q` in `[0, 31]`), each with a 6-bit scale and a
+/// 6-bit min: `value = d*sc*q - dmin*m`.
+///
+/// The min term is `-dmin*m*Σx` over the subblock, so the kernel carries a
+/// second integer dot of the activation against all-ones. Because `dmin*m` is
+/// constant per 32-value subblock that correction stays vectorised - one
+/// multiply per lane group, folded by the same final horizontal sum - so no
+/// subblock needs its own reduction.
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_q5_k(row: &[u8], act: &Q8Act) -> f32 {
+    use std::arch::x86_64::*;
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let c16 = _mm256_set1_epi8(16);
+    let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (blocks, _) = row.as_chunks::<176>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+        let scales = &block[4..16];
+        let qh = block.as_ptr().add(16);
+        let qs = block.as_ptr().add(48);
+        let hw = _mm256_loadu_si256(qh.cast::<__m256i>());
+        for g in 0..4usize {
+            let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+            let ql = _mm256_loadu_si256(qs.add(g * 32).cast::<__m256i>());
+            // The fifth bit of each value sits at bit 2g (low nibbles) or
+            // 2g+1 (high nibbles) of `qh[l]`, worth 16 in the 5-bit code.
+            let bit0 = _mm256_set1_epi8((1u8 << (2 * g)) as i8);
+            let bit1 = _mm256_set1_epi8((2u8 << (2 * g)) as i8);
+            let hi0 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit0), bit0), c16);
+            let hi1 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit1), bit1), c16);
+            let q0 = _mm256_or_si256(_mm256_and_si256(ql, low4), hi0);
+            let q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql, 4), low4), hi1);
+            for (qi, q) in [q0, q1].into_iter().enumerate() {
+                let gi = b * 8 + 2 * g + qi;
+                let adg = *ad.add(gi);
+                let (sc, m) = if qi == 0 { (sc0, m0) } else { (sc1, m1) };
+                let x = _mm256_loadu_si256(aq.add(gi * 32).cast::<__m256i>());
+                // q is 0..31 unsigned and x is signed: `maddubs` takes it
+                // directly, and a pair sums to <= 2*31*127 = 7874.
+                let sq = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                // Lane sums of 4 activation values; `dmin*m` is uniform per
+                // subblock, so the min term folds into the same 8 lanes.
+                let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones);
+                let kq = _mm256_set1_ps(d * sc as f32 * adg);
+                let km = _mm256_set1_ps(dmin * m as f32 * adg);
+                let term = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(sq), kq),
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(sx), km),
+                );
+                if qi == 0 {
+                    acc0 = _mm256_add_ps(acc0, term);
+                } else {
+                    acc1 = _mm256_add_ps(acc1, term);
+                }
+            }
+        }
     }
     hsum_ps(_mm256_add_ps(acc0, acc1))
 }
@@ -1889,6 +2035,54 @@ mod tests {
         (src, x)
     }
 
+    /// A [`fixture`] whose scale fields are where this type actually keeps
+    /// them, so every scale is a finite f16 and the type's own scale layout is
+    /// exercised. `fixture` writes the f16 block scale at byte 0, which is only
+    /// right for Q5_K; Q6_K carries it at the tail and needs its 16 signed
+    /// subblock scales bounded, and Q5_K needs a sane `dmin` for its min term.
+    fn q8_fixture(ty: GgmlType, blocks: usize, seed: u32) -> (Vec<u8>, Vec<f32>) {
+        let bb = ty.block().1;
+        let (mut src, x) = fixture(ty, blocks, seed);
+        let scales = [
+            0x0001u16, 0x0200, 0x3C00, 0x3800, 0x13FF, 0xB800, 0x0401, 0x3C00,
+        ];
+        for b in 0..blocks {
+            let dpos = match ty {
+                GgmlType::Q6_K => 208,
+                _ => 0,
+            };
+            let s = scales[(b + seed as usize) % scales.len()].to_le_bytes();
+            src[b * bb + dpos] = s[0];
+            src[b * bb + dpos + 1] = s[1];
+            match ty {
+                GgmlType::Q5_K => {
+                    // A min of the same order as the scaled quants, so dropping
+                    // the `-dmin*m*Σx` term cannot pass unnoticed.
+                    let m = scales[(b + seed as usize + 3) % scales.len()].to_le_bytes();
+                    src[b * bb + 2] = m[0];
+                    src[b * bb + 3] = m[1];
+                }
+                GgmlType::Q6_K => {
+                    for i in 0..16 {
+                        // 0..=120: a positive 6-bit-ish scale, well inside i8.
+                        src[b * bb + 192 + i] = (i as u32 * 17 + seed) as u8 % 121;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (src, x)
+    }
+
+    /// The per-type fixture for the quantized-activation tests: the types with
+    /// a non-zero-first scale field get the layout-aware one.
+    fn act_fixture(ty: GgmlType, blocks: usize, seed: u32) -> (Vec<u8>, Vec<f32>) {
+        match ty {
+            GgmlType::Q6_K | GgmlType::Q5_K => q8_fixture(ty, blocks, seed),
+            _ => fixture(ty, blocks, seed),
+        }
+    }
+
     /// Shipped AVX2 kernels must reproduce the pre-optimization kernels bit
     /// for bit, subnormal scales included.
     #[cfg(target_arch = "x86_64")]
@@ -2463,9 +2657,15 @@ mod tests {
         if !avx2_available() {
             return;
         }
-        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+        for ty in [
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q8_0,
+            GgmlType::Q6_K,
+            GgmlType::Q5_K,
+        ] {
             for (blocks, seed) in [(1usize, 0u32), (3, 5), (8, 11)] {
-                let (src, x) = fixture(ty, blocks, seed);
+                let (src, x) = act_fixture(ty, blocks, seed);
                 let mut w = vec![0.0f32; x.len()];
                 let act = Q8Act::quantize(&x);
                 let xq = act.dequantize();
@@ -2497,16 +2697,22 @@ mod tests {
         }
         const ROWS: usize = 64;
         const COLS: usize = 2048;
-        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+        for ty in [
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q8_0,
+            GgmlType::Q6_K,
+            GgmlType::Q5_K,
+        ] {
             let (be, bb) = ty.block();
             let nb = COLS / be;
-            let (buf, _) = fixture(ty, nb * ROWS, 1);
+            let (buf, _) = act_fixture(ty, nb * ROWS, 1);
             let rows: Vec<&[u8]> = (0..ROWS)
                 .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
                 .collect();
             for (name, x) in [
                 ("sine+spikes", activation(COLS, 7)),
-                ("fixture-ramp", fixture(ty, nb, 1).1),
+                ("fixture-ramp", act_fixture(ty, nb, 1).1),
             ] {
                 let d = q8_act_drift(ty, &rows, &x);
                 let (n_mean, n_max) = stat(&d.norm_rel);
@@ -2561,10 +2767,16 @@ mod tests {
             "{:>8} {:>10} {:>10} {:>9} {:>9} {:>8} {:>8}",
             "type", "old GMAC/s", "q8a GMAC/s", "speedup", "quant ms", "rel mean", "rel max"
         );
-        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+        for ty in [
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q8_0,
+            GgmlType::Q6_K,
+            GgmlType::Q5_K,
+        ] {
             let (be, bb) = ty.block();
             let nb = COLS / be;
-            let (buf, _) = fixture(ty, nb * ROWS, 1);
+            let (buf, _) = act_fixture(ty, nb * ROWS, 1);
             let rows: Vec<&[u8]> = (0..ROWS)
                 .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
                 .collect();
