@@ -33,6 +33,7 @@ use super::{FullAttn, Qwen4Config};
 use crate::ops::softmax;
 use crate::qwen4::hc::glue;
 use half::{f16, slice::HalfFloatSliceExt};
+use rayon::prelude::*;
 use std::cell::RefCell;
 
 /// Per-thread reused buffers for one attention step. `forward` takes the whole
@@ -678,10 +679,10 @@ pub fn forward_chunk(
     //    forward, so doing this for the whole chunk up front leaves exactly the
     //    state the per-token loop would have written before each token's core.
     let Scratch {
-        k: mut krow,
-        v: mut vrow,
+        k: krow,
+        v: vrow,
         mut q_idx,
-        scores: mut score_buf,
+        scores: score_buf,
         ..
     } = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let mut selected: Vec<Vec<usize>> = Vec::with_capacity(tokens);
@@ -733,37 +734,50 @@ pub fn forward_chunk(
     //    selection only holds keys at or before the token's position.
     let group = cfg.n_heads / cfg.n_kv_heads;
     let scale = 1.0 / (hd as f32).sqrt();
-    // One head of a K or V row, the scratch `read` converts into.
-    krow.clear();
-    krow.resize(hd, 0.0);
-    vrow.clear();
-    vrow.resize(hd, 0.0);
+    // Each token of the chunk is an independent job: it owns its output row and
+    // reads only cache rows at or before its own position. Inside a token every
+    // head still runs the same statements on the same values in the same order
+    // as [`forward`], so the arithmetic is unchanged bit for bit - the only
+    // difference is that different rows now run on different threads.
+    let cache_ro: &AttnCache = &*cache;
     let mut out_all = vec![0.0f32; tokens * q_row];
-    for (t, sel) in selected.iter().enumerate() {
-        let q = &q_all[t * q_row..(t + 1) * q_row];
-        let gates = &gate_all[t * q_row..(t + 1) * q_row];
-        let out = &mut out_all[t * q_row..(t + 1) * q_row];
-        score_buf.clear();
-        score_buf.resize(sel.len(), 0.0);
-        for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
-            let kbase = (h / group) * hd;
-            for (s, &key_pos) in score_buf.iter_mut().zip(sel) {
-                *s = dot(qh, cache.k.read(key_pos * kv_row + kbase, &mut krow[..hd])) * scale;
-            }
-            softmax(&mut score_buf);
-            for (&p, &key_pos) in score_buf.iter().zip(sel) {
-                let vb = cache.v.read(key_pos * kv_row + kbase, &mut vrow[..hd]);
-                for (o, val) in oh.iter_mut().zip(vb) {
-                    *o += p * val;
+    out_all
+        .par_chunks_mut(q_row)
+        .zip(selected.par_iter())
+        .enumerate()
+        .for_each(|(t, (out, sel))| {
+            let q = &q_all[t * q_row..(t + 1) * q_row];
+            let gates = if has_gate {
+                &gate_all[t * q_row..(t + 1) * q_row]
+            } else {
+                &[][..]
+            };
+            // One head of a K or V row, the scratch `read` converts into.
+            let mut krow = vec![0.0f32; hd];
+            let mut vrow = vec![0.0f32; hd];
+            let mut scores = vec![0.0f32; sel.len()];
+            for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
+                let kbase = (h / group) * hd;
+                for (s, &key_pos) in scores.iter_mut().zip(sel) {
+                    *s = dot(
+                        qh,
+                        cache_ro.k.read(key_pos * kv_row + kbase, &mut krow[..hd]),
+                    ) * scale;
+                }
+                softmax(&mut scores);
+                for (&p, &key_pos) in scores.iter().zip(sel) {
+                    let vb = cache_ro.v.read(key_pos * kv_row + kbase, &mut vrow[..hd]);
+                    for (o, val) in oh.iter_mut().zip(vb) {
+                        *o += p * val;
+                    }
+                }
+                if has_gate {
+                    for (o, g) in oh.iter_mut().zip(&gates[h * hd..(h + 1) * hd]) {
+                        *o *= sigmoid(*g);
+                    }
                 }
             }
-            if has_gate {
-                for (o, g) in oh.iter_mut().zip(&gates[h * hd..(h + 1) * hd]) {
-                    *o *= sigmoid(*g);
-                }
-            }
-        }
-    }
+        });
     SCRATCH.with(|c| {
         let mut s = c.borrow_mut();
         s.k = krow;

@@ -238,6 +238,32 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 31: prefill CPU attention row-parallel (attn.full 23.9→13.3 ms, prefill 10.7→11.8 tok/s, bit-exact); MoE grouped-order hoist + hc scratch reuse (both below bar); grouped MoE still a tie at chunk 64
+
+- **wave 31 — `attention::forward_chunk` core now one chunk row per rayon job**
+  (`par_chunks_mut(q_row)` + per-row K/V/score scratch; same per-head statements in
+  the same order → bit-identical ids `bbe42afc2aff`). Verified on 3050 (512 tok,
+  chunk 64, 6T, interleaved): old 47.84 / 48.22 s (attn.full 23.59 / 24.17 ms/tok)
+  → new 43.35 / 43.25 s (13.32 / 13.37) = **10.7 → 11.8 tok/s (+11%), attn.full 1.8×**.
+  Profile before: attn_core 54%, attn_proj 37% (already chunk-batched), o 7.5%,
+  indexer/KV append 0.4% — the indexer was not the cost; dense GQA core was.
+  Remaining levers: kv-head-outer iteration (each K/V row currently f16-decoded 8×
+  for group=8, bit-exact, expected ~8× fewer core reads) and multi-accumulator dot
+  (breaks dot-level bit equality — needs numerics call).
+- **grouped MoE**: `matmul_rows_scratch_acts_ord` (pass `order` indices into the
+  chunk's `xs_acts` instead of cloning one `Q8Act` per (token, expert): removes 512
+  heap allocs + ~10 MB memcpy per MoE layer at chunk 64) — bit-exact, no default
+  flip: chunk64 per-token vs grouped medians 8.49 vs 8.44 tok/s (box noise
+  6.9–12.9 spans both); chunk256 grouped 7.06–10.86 vs per-token 9.14. With
+  quant-act the routed stage is int8-kernel-bound (row bytes re-decoded per token),
+  so grouping only buys L2 reuse at ~2 tok/expert; a real grouped win needs a
+  decode-once → dot-N-acts IQ3_XXS×Q8_0 kernel in quant.rs.
+- **hc**: breakdown 17.5 ms/token = mix_down 8.72 + mix_up 6.09 + tail 1.25 + norm
+  0.86 (82 calls/token); the kernel is ~26–30 GB/s, not DRAM-bound (AVX2 headroom is
+  in quant.rs `dot_row`). `scratch_len()` skips 65 KiB memset/mix (bit-exact,
+  ids identical, e2e inside spread — sub-threshold, kept as strictly less work).
+  `SPILE_QUANT_ACT=1` on hc: down unchanged, up 76.9→65.2 (drift → stays opt-in).
+
 ### 2026-12-16 — waves 29-30: decode attn split, templated CUDA attention (attn.full 18.6→13.2 ms), AVX-512 q8-act kernels (parity, opt-in), chunk-batched CPU attention prefill (+5%)
 
 - **wave 29 — decode `attn.compute` now split** (`36f9602`): `step()` fills `attn.delta` /

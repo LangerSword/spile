@@ -200,6 +200,22 @@ pub fn mix_with_norm(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> (Vec<f32>, V
     (out, xn)
 }
 
+/// Size a thread-local scratch buffer for `len` elements **without** zeroing it
+/// when it is already the right size.
+///
+/// Every caller fills the whole slice before reading it (the norm writes all
+/// `dim` values, a matvec writes all of its rows), so the zero fill `resize`
+/// performs is pure overhead -- 65 KiB of memset per mix at these shapes. The
+/// buffer is only grown once, on the first mix, and the fill is skipped for
+/// every later call. Nothing reads a value the fill would have produced, so
+/// this cannot change a result.
+fn scratch_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() != len {
+        buf.clear();
+        buf.resize(len, 0.0);
+    }
+}
+
 /// The body of [`mix`], with the normalized-stream buffer supplied by the
 /// caller so it survives the call for [`apply_with_norm`].
 fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Vec<f32> {
@@ -214,8 +230,7 @@ fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Ve
 
     let lowrank = lowrank(cfg, hc);
     let mut out = vec![0.0; hidden];
-    xn.clear();
-    xn.resize(dim, 0.0);
+    scratch_len(xn, dim);
     let t = prof.then(std::time::Instant::now);
     norm_streams_into(cfg, hc, stream, xn);
     if let Some(t) = t {
@@ -225,9 +240,8 @@ fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Ve
     let t = prof.then(std::time::Instant::now);
     LO.with(|lo_cell| {
         let mut lo = lo_cell.borrow_mut();
-        lo.clear();
-        lo.resize(lowrank, 0.0);
-        hc.down_inject.matvec_rows(0, xn, &mut lo);
+        scratch_len(&mut lo, lowrank);
+        hc.down_inject.matvec_rows(0, xn, &mut lo[..lowrank]);
         for v in lo.iter_mut() {
             *v = silu(*v * inv);
         }
@@ -238,9 +252,8 @@ fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Ve
         let t = prof.then(std::time::Instant::now);
         GATE.with(|gate_cell| {
             let mut gate = gate_cell.borrow_mut();
-            gate.clear();
-            gate.resize(dim, 0.0);
-            hc.up.matvec(&lo, &mut gate);
+            scratch_len(&mut gate, dim);
+            hc.up.matvec(&lo, &mut gate[..dim]);
             if let Some(t) = t {
                 glue::add(glue::MIX_UP, t);
             }
@@ -909,6 +922,125 @@ mod tests {
         let c = cfg(2, 3);
         let h = hc(&c, 1);
         apply(&c, &h, &[0.0; 6], &[0.0; 2]);
+    }
+
+    // ---- timing probe (ignored by the gates) ------------------------------
+    //
+    // `cargo test -q --release --lib bench_hc_mix -- --ignored --nocapture`
+    // reproduces the decode mix at the real shapes (hidden 2048, hc 4,
+    // lowrank 256, Q8_0 weights) and reports where the microseconds go. The
+    // cold arm uses one weight set per mix, so every mix's 4.4 MiB comes from
+    // memory the L3 has never held, like a 41-layer token does; the hot arm
+    // re-times one set to separate bandwidth from kernel cost. Deliberately
+    // outside the gate set: it measures, it asserts nothing.
+
+    /// A deterministic Q8_0 tensor of `rows x cols` from `seed`.
+    fn q8(rows: usize, cols: usize, seed: u64) -> Qt {
+        let blocks = rows * cols / 32;
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        let mut state = seed | 1;
+        for _ in 0..blocks {
+            // f16 scale ~1/64, then 32 int8 values, spread over the full range.
+            let scale = half::f16::from_f32(0.015_625);
+            bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+            for _ in 0..32 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                bytes.push((state >> 56) as i8 as u8);
+            }
+        }
+        Qt::from_parts(GgmlType::Q8_0, rows, cols, bytes).expect("q8 tensor of the right shape")
+    }
+
+    fn bench_set(c: &Qwen4Config, lowrank: usize, seed: u64) -> Hc {
+        let dim = hc_dim(c);
+        Hc {
+            norm: vec![1.0; dim],
+            up: q8(dim, lowrank, seed),
+            down_inject: q8(lowrank + c.hc_count, dim, seed ^ 0x5a5a),
+        }
+    }
+
+    fn per_call(total: std::time::Duration, n: usize, label: &str, bytes: usize) {
+        let us = total.as_secs_f64() * 1e6 / n as f64;
+        let gbs = if bytes == 0 {
+            0.0
+        } else {
+            bytes as f64 / (us * 1e3)
+        };
+        println!("  {label:<18} {us:8.2} us/call  {gbs:6.1} GB/s");
+    }
+
+    #[test]
+    #[ignore = "timing probe, run explicitly with --ignored"]
+    fn bench_hc_mix() {
+        use std::time::Instant;
+        let c = cfg(4, 2048);
+        let lowrank = 256usize;
+        let dim = hc_dim(&c);
+        let hc_count = c.hc_count;
+        let n = 24usize;
+        let stream: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.017).sin() * 0.3).collect();
+        let down_bytes = lowrank * dim * 34 / 32;
+        let up_bytes = dim * lowrank * 34 / 32;
+        println!(
+            "shapes: down {lowrank}x{dim} = {down_bytes} B, up {dim}x{lowrank} = {up_bytes} B"
+        );
+
+        // Separate weight sets: every mix reads memory the L3 has not held.
+        let cold: Vec<Hc> = (0..n)
+            .map(|i| bench_set(&c, lowrank, 7 + i as u64))
+            .collect();
+        let mut xn = vec![0.0; dim];
+        let mut lo = vec![0.0; lowrank];
+        let mut gate = vec![0.0; dim];
+        let mut out = vec![0.0; c.hidden];
+
+        let t = Instant::now();
+        for h in &cold {
+            mix(&c, h, &stream);
+        }
+        per_call(t.elapsed(), n, "mix (cold)", down_bytes + up_bytes);
+
+        let t = Instant::now();
+        for h in &cold {
+            norm_streams_into(&c, h, &stream, &mut xn);
+        }
+        per_call(t.elapsed(), n, "norm", 0);
+        let t = Instant::now();
+        for h in &cold {
+            h.down_inject.matvec_rows(0, &xn, &mut lo);
+        }
+        per_call(t.elapsed(), n, "down 256x8192", down_bytes);
+        let t = Instant::now();
+        for h in &cold {
+            h.up.matvec(&lo, &mut gate);
+        }
+        per_call(t.elapsed(), n, "up 8192x256", up_bytes);
+        let t = Instant::now();
+        for _ in 0..n {
+            mix_tail(c.hidden, hc_count, 0.25, &xn, &gate, &mut out);
+        }
+        per_call(t.elapsed(), n, "tail", 0);
+
+        // Hot: one weight set, so the L3 answers after the first mix.
+        let hot = bench_set(&c, lowrank, 11);
+        let t = Instant::now();
+        for _ in 0..n {
+            mix(&c, &hot, &stream);
+        }
+        per_call(t.elapsed(), n, "mix (hot)", down_bytes + up_bytes);
+        let t = Instant::now();
+        for _ in 0..n {
+            hot.down_inject.matvec_rows(0, &xn, &mut lo);
+        }
+        per_call(t.elapsed(), n, "down (hot)", down_bytes);
+        let t = Instant::now();
+        for _ in 0..n {
+            hot.up.matvec(&lo, &mut gate);
+        }
+        per_call(t.elapsed(), n, "up (hot)", up_bytes);
     }
 
     #[test]

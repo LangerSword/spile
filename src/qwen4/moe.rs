@@ -1274,7 +1274,10 @@ fn grouped_routed(
     } else {
         Vec::new()
     };
-    let mut group_acts: Vec<Q8Act> = Vec::new();
+    // Candidate indices into `xs_acts` for the current group, in gather order:
+    // the window kernels normalize by index, so no `Q8Act` is cloned (a clone
+    // is a `Vec` per `(token, expert)` pair, which dominated chunk-64 headers).
+    let mut order: Vec<usize> = Vec::new();
 
     for (e, group) in groups.iter().enumerate() {
         if group.is_empty() {
@@ -1300,28 +1303,29 @@ fn grouped_routed(
         // every token of the group, straight out of the mapping, which is
         // llama.cpp's `mul_mat_id` shape. No expert bytes are copied anywhere.
         if hoisted {
-            // Same two windows with the chunk's activation quantization
-            // handed in: `group_acts` is the group's rows of `xs_acts`, in the
-            // order the gather above visited them.
-            group_acts.clear();
-            group_acts.extend(group.iter().map(|&(t, _, _)| xs_acts[t].clone()));
-            w.gate_exps.matmul_rows_scratch_acts(
+            // Same two windows with the chunk's activation quantization handed
+            // in by index: `order` is the group's rows of `xs_acts`, in the
+            // order the gather above visited them, and `xs_e` stays the
+            // gathered floats the fallback path dots.
+            order.clear();
+            order.extend(group.iter().map(|&(t, _, _)| t));
+            w.gate_exps.matmul_rows_scratch_acts_ord(
                 e * f,
                 f,
                 &xs_e,
-                n,
+                &order,
                 &mut gate,
                 &mut scratch,
-                &group_acts,
+                &xs_acts,
             );
-            w.up_exps.matmul_rows_scratch_acts(
+            w.up_exps.matmul_rows_scratch_acts_ord(
                 e * f,
                 f,
                 &xs_e,
-                n,
+                &order,
                 &mut up,
                 &mut scratch,
-                &group_acts,
+                &xs_acts,
             );
         } else {
             w.gate_exps

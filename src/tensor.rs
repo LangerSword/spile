@@ -514,6 +514,73 @@ impl Qt {
         transpose_token_major(tmp, tokens, rows, out);
     }
 
+    /// [`Qt::matmul_rows_scratch_acts`] with a per-row activation *order*.
+    ///
+    /// `order[t]` names the `acts` entry (and so the chunk row) that output row
+    /// `t` is dotted against, while `xs` stays the caller's gathered block in
+    /// the order the rows are visited. A grouped prefill that gathers an
+    /// expert's tokens into `xs_e` therefore hands in each token's
+    /// already-quantized activation by index instead of cloning a `Q8Act`
+    /// (a `Vec` of the whole hidden width) once per `(token, expert)` pair.
+    /// The dots and their order are unchanged, so the values are identical to
+    /// [`Qt::matmul_rows_scratch_acts`] called with cloned acts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_rows_scratch_acts_ord(
+        &self,
+        start: usize,
+        rows: usize,
+        xs: &[f32],
+        order: &[usize],
+        out: &mut [f32],
+        scratch: &mut Vec<f32>,
+        acts: &[Q8Act],
+    ) {
+        if !self.wants_quant_act() {
+            self.matmul_rows_scratch(start, rows, xs, order.len(), out, scratch);
+            return;
+        }
+        let tokens = order.len();
+        assert!(!order.is_empty(), "matmul needs at least one row");
+        assert_eq!(
+            xs.len(),
+            tokens * self.cols,
+            "matmul input has the wrong length"
+        );
+        assert_eq!(
+            out.len(),
+            tokens * rows,
+            "matmul output has the wrong length"
+        );
+        assert!(start + rows <= self.rows, "matmul row window out of range");
+        let (block_elems, block_bytes) = self.ty.block();
+        let blocks_per_row = self.cols / block_elems;
+        let row_bytes = blocks_per_row * block_bytes;
+        let data = self.data.as_slice();
+        let ty = self.ty;
+        let cols = self.cols;
+        let window = &data[start * row_bytes..(start + rows) * row_bytes];
+        scratch.clear();
+        scratch.resize(rows * tokens, 0.0);
+        let tmp = &mut scratch[..rows * tokens];
+        let run = |r: usize, slot: &mut [f32]| {
+            let row = &window[r * row_bytes..(r + 1) * row_bytes];
+            for (t, o) in slot.iter_mut().enumerate() {
+                *o = dot_row_q8_act(ty, row, &acts[order[t]])
+                    .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
+            }
+        };
+        if rows >= 256 || rows * tokens >= 4096 {
+            tmp.par_chunks_mut(tokens)
+                .enumerate()
+                .for_each(|(r, slot)| run(r, slot));
+        } else {
+            for (r, slot) in tmp.chunks_exact_mut(tokens).enumerate() {
+                run(r, slot);
+            }
+        }
+        transpose_token_major(tmp, tokens, rows, out);
+    }
+
     /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).
     pub fn matmul(&self, xs: &[f32], tokens: usize, out: &mut [f32]) {
         self.matmul_rows(0, self.rows, xs, tokens, out);
