@@ -1161,6 +1161,7 @@ pub fn forward_chunk_mode(
         tokens * cfg.hidden,
         "moe chunk has the wrong length"
     );
+    let t_route = crate::qwen4::block::prof_now();
     let logits = route_logits(cfg, w, xs, tokens);
     let picks: Vec<Vec<(usize, f32)>> = (0..tokens)
         .map(|t| picked(cfg, &logits[t * cfg.n_experts..(t + 1) * cfg.n_experts]))
@@ -1171,6 +1172,13 @@ pub fn forward_chunk_mode(
         }
     }
     let mut out = shared_batch(cfg, w, xs, tokens);
+    if let Some(t0) = t_route {
+        crate::qwen4::block::prof_add(
+            crate::qwen4::block::SUB_MOE_ROUTE,
+            t0.elapsed().as_secs_f64(),
+        );
+    }
+    let t_routed = crate::qwen4::block::prof_now();
     match mode {
         Routed::PerToken => {
             for (t, row) in out.chunks_exact_mut(cfg.hidden).enumerate() {
@@ -1182,6 +1190,12 @@ pub fn forward_chunk_mode(
             }
         }
         Routed::Grouped => grouped_routed(cfg, w, xs, tokens, &picks, cache, block, &mut out),
+    }
+    if let Some(t0) = t_routed {
+        crate::qwen4::block::prof_add(
+            crate::qwen4::block::SUB_MOE_ROUTED,
+            t0.elapsed().as_secs_f64(),
+        );
     }
     out
 }

@@ -44,7 +44,7 @@ fn times() -> &'static Mutex<[f64; 3]> {
 /// Sub-phase timers inside the attention half (and its MoE mirror), in seconds.
 /// Only touched when `SPILE_PROFILE` is set; each call site is one
 /// `Instant::now()` pair around work that already exists.
-pub(crate) const SUB_SLOTS: usize = 8;
+pub(crate) const SUB_SLOTS: usize = 12;
 pub(crate) const SUB_PLE: usize = 0;
 pub(crate) const SUB_ATTN_MIX: usize = 1;
 pub(crate) const SUB_ATTN_COMPUTE: usize = 2;
@@ -53,6 +53,16 @@ pub(crate) const SUB_EMBED: usize = 4;
 pub(crate) const SUB_MOE_MIX: usize = 5;
 pub(crate) const SUB_MOE_COMPUTE: usize = 6;
 pub(crate) const SUB_MOE_APPLY: usize = 7;
+/// The half of `attn.compute` spent in recurrent (DeltaNet) blocks, and the
+/// half spent in full-attention blocks. A chunked prefill runs both per token,
+/// so this is what says whether the delta scan or the attention cache walk
+/// owns the layer cost.
+pub(crate) const SUB_DELTA: usize = 8;
+pub(crate) const SUB_ATTN_FULL: usize = 9;
+/// Inside `moe.compute`: the chunk's router logits plus the shared expert, and
+/// the routed (per-expert or grouped) half.
+pub(crate) const SUB_MOE_ROUTE: usize = 10;
+pub(crate) const SUB_MOE_ROUTED: usize = 11;
 
 /// The names, in slot order, as the profile printout labels them.
 const SUB_NAMES: [&str; SUB_SLOTS] = [
@@ -64,6 +74,10 @@ const SUB_NAMES: [&str; SUB_SLOTS] = [
     "moe.mix",
     "moe.compute",
     "moe.apply",
+    "attn.delta",
+    "attn.full",
+    "moe.route",
+    "moe.routed",
 ];
 
 static SUBTIMES: OnceLock<Mutex<[f64; SUB_SLOTS]>> = OnceLock::new();
@@ -81,6 +95,21 @@ fn add_sub(local: &[f64; SUB_SLOTS]) {
         *dst += v;
     }
     FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `Some(Instant)` when `SPILE_PROFILE` is on, cached so the check is one
+/// atomic load. `moe` has no `ModelState` to read the switch from, so the
+/// chunk-level sub-phase timers it fills read the same variable here.
+pub(crate) fn prof_now() -> Option<Instant> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("SPILE_PROFILE").is_some())
+        .then(Instant::now)
+}
+
+/// Accumulate `secs` into sub-phase `slot` (the caller already gated on
+/// [`prof_now`], so this only runs under `SPILE_PROFILE`).
+pub(crate) fn prof_add(slot: usize, secs: f64) {
+    subtimes().lock().unwrap()[slot] += secs;
 }
 
 /// Read and reset the phase timers: `[attn, moe, head]` seconds.
@@ -1064,11 +1093,12 @@ fn prefill_core(
                 sub[SUB_ATTN_MIX] += t0.elapsed().as_secs_f64();
             }
             let t_cmp = prof.then(Instant::now);
+            let kind = cfg.layer_kind(i);
             let mut y = vec![0.0f32; n * hidden];
             for j in 0..n {
                 let xj = &x[j * hidden..(j + 1) * hidden];
                 let pos = base + j;
-                let out = match (&mut st.layers[i], cfg.layer_kind(i)) {
+                let out = match (&mut st.layers[i], kind) {
                     #[cfg(feature = "gpu")]
                     (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
                         plan.run(layer.linear.as_ref().unwrap(), xj)
@@ -1102,7 +1132,12 @@ fn prefill_core(
                 y[j * hidden..(j + 1) * hidden].copy_from_slice(&out);
             }
             if let Some(t0) = t_cmp {
-                sub[SUB_ATTN_COMPUTE] += t0.elapsed().as_secs_f64();
+                let secs = t0.elapsed().as_secs_f64();
+                sub[SUB_ATTN_COMPUTE] += secs;
+                match kind {
+                    LayerKind::Recurrent => sub[SUB_DELTA] += secs,
+                    LayerKind::Attention => sub[SUB_ATTN_FULL] += secs,
+                }
             }
             let t_apply = prof.then(Instant::now);
             streams = hc::apply_batch(cfg, &layer.hc_attn, &streams, &y, n);

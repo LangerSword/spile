@@ -141,6 +141,13 @@ fn norm_streams(cfg: &Qwen4Config, hc: &Hc, stream: &[f32]) -> Vec<f32> {
 }
 
 /// [`norm_streams`] into a caller-owned buffer (no allocation per mix).
+///
+/// Measured, not guessed: a per-stream rayon fork loses here (28.3 us/call
+/// against 10.6 us serial for four 2048-wide norms — the fork costs more than
+/// the 2-3 us of arithmetic it hides), so this stays serial. The `streams` are
+/// independent; if the per-stream width ever grows to the point where one norm
+/// is tens of microseconds, `out.par_chunks_exact_mut(hidden)` is the split to
+/// use — it is bit-exact, since each stream's `rmsnorm` is untouched.
 fn norm_streams_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]) {
     let hidden = cfg.hidden;
     let dim = hc_dim(cfg);
@@ -154,12 +161,13 @@ fn norm_streams_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]
         "hc norm gamma must be {hidden} or {dim} long, got {}",
         hc.norm.len()
     );
+    let shared = hc.norm.len() == hidden;
     for (s, (o, x)) in out
         .chunks_exact_mut(hidden)
         .zip(stream.chunks_exact(hidden))
         .enumerate()
     {
-        let gamma = if hc.norm.len() == hidden {
+        let gamma = if shared {
             &hc.norm[..]
         } else {
             &hc.norm[s * hidden..(s + 1) * hidden]
@@ -238,20 +246,42 @@ fn mix_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], xn: &mut Vec<f32>) -> Ve
             }
 
             let t = prof.then(std::time::Instant::now);
-            for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
-                for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
-                    *o += sigmoid(*g) * x;
-                }
-            }
-            for v in out.iter_mut() {
-                *v *= inv;
-            }
+            mix_tail(hidden, hc_count, inv, xn, &gate, &mut out);
             if let Some(t) = t {
                 glue::add(glue::MIX_TAIL, t);
             }
         });
     });
     out
+}
+
+/// The gated reduction of the normalized streams into one hidden vector, with
+/// each output element's stream accumulation order left exactly as the serial
+/// loop had it.
+///
+/// Element `i` only ever reads `xn[s * hidden + i]` and `gate[s * hidden + i]`,
+/// so splitting on `i` cannot reorder a sum: the result is bit-identical to
+/// `for s { out[i] += sigmoid(gate) * xn }` followed by the `inv` scale.
+fn mix_tail(hidden: usize, hc_count: usize, inv: f32, xn: &[f32], gate: &[f32], out: &mut [f32]) {
+    let acc = |i: usize| {
+        let mut a = 0.0f32;
+        for s in 0..hc_count {
+            let j = s * hidden + i;
+            a += sigmoid(gate[j]) * xn[j];
+        }
+        a * inv
+    };
+    const PAR_MIN_ELEMS: usize = 2048;
+    if out.len() >= PAR_MIN_ELEMS {
+        use rayon::prelude::*;
+        out.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, o)| *o = acc(i));
+        return;
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = acc(i);
+    }
 }
 
 /// [`mix`] with the two projections on CUDA: the same norm, silu and tail
@@ -329,14 +359,7 @@ pub fn mix_cuda(
 
     let mut out = vec![0.0; hidden];
     let t = prof.then(std::time::Instant::now);
-    for (x, g) in xn.chunks_exact(hidden).zip(gate.chunks_exact(hidden)) {
-        for (o, (x, g)) in out.iter_mut().zip(x.iter().zip(g)) {
-            *o += sigmoid(*g) * x;
-        }
-    }
-    for v in out.iter_mut() {
-        *v *= inv;
-    }
+    mix_tail(hidden, hc_count, inv, &xn, &gate, &mut out);
     if let Some(t) = t {
         glue::add(glue::MIX_TAIL, t);
     }

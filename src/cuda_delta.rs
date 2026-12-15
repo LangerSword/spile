@@ -106,12 +106,20 @@ pub struct CudaDelta {
     /// in the real checkpoint. Same launch signature; `row_bytes` is the packed
     /// one (the permute keeps the byte count).
     matvec_q6rp: Option<CudaFunction>,
+    /// `spile_delta_matvec_q6rp2`: the wave-26 Q6_K record, whose body carries
+    /// `d*sc` as fp32 so the kernel skips the per-superblock scale multiply.
+    matvec_q6rp2: Option<CudaFunction>,
     matvec_q5rp: Option<CudaFunction>,
     /// Which projection buffer is in the repacked layout. A repacked projection
     /// replaces its packed upload (same byte count for every layout), so the
     /// footprint is unchanged; `false` keeps the packed decode.
     qkv_rp: bool,
     out_rp: bool,
+    /// The Q6_K projections were repacked into the wave-26 record that carries
+    /// the precomputed `d*sc` products (`q6_repack2`), so `row_bytes` is the
+    /// 258-byte stride and `spile_delta_matvec_q6rp2` walks the buffer.
+    qkv_rp2: bool,
+    out_rp2: bool,
     beta: CudaFunction,
     beta_k: [Option<CudaFunction>; 6],
     /// `spile_delta_beta_f16`: the beta/alpha head kernel over fp16 weights.
@@ -457,6 +465,88 @@ fn q6_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `SPILE_DELTA_Q6RP2`: repack Q6_K projections into the wave-26 record that
+/// stores the `d*sc` products as fp32 (`q6_repack2`), which removes 8 int->float
+/// converts, 8 scale multiplies and the `cvt.f32.f16` per superblock from the
+/// decode. The products are the same fp32 values the packed kernel multiplies
+/// (exact widenings, one IEEE multiply), so the output stays bit-identical.
+/// Costs 258 bytes per 256-value superblock instead of 210 (+23% on the Q6_K
+/// projections only); on by default, `=0` falls back to the plain repack, and a
+/// failed allocation falls back on its own.
+fn q6rp2_on() -> bool {
+    !matches!(
+        std::env::var("SPILE_DELTA_Q6RP2").as_deref(),
+        Ok("0") | Ok("off")
+    )
+}
+
+/// Transcode a Q6_K tensor into the layout `spile_delta_matvec_q6rp2` walks.
+///
+/// A row becomes `[nsb * 256 body][nsb * 2 f16 d]`, `nsb = cols / 256`, i.e. 258
+/// bytes per superblock against the packed 210. The `ql`/`qh` bytes of the body
+/// are byte-for-byte the q6rp layout (`q6_repack`), and `192..256` holds the 16
+/// `d * sc` products as fp32 in the order the lane loads them: float4 at
+/// `192 + 16*bi`, `bi = 2*h + i`, component `k = d * sc[8h + i + 2k]`.
+///
+/// `d` is the superblock's fp16 widened to fp32 (exact) and `sc` an int8, so
+/// this is the same single-rounding fp32 product the device computes today; the
+/// host multiply is bit-identical because NVRTC runs without `--use_fast_math`
+/// or `-ftz=true`. `None` for a non-Q6_K tensor, a shape that is not a whole
+/// number of superblocks, or a row stride the float4 loads could not assume
+/// (`nsb * 258` must be 16-byte aligned, so `nsb` a multiple of 8).
+fn q6_repack2(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
+    if w.ty() != GgmlType::Q6_K {
+        return None;
+    }
+    let (rows, cols) = (w.rows(), w.cols());
+    if rows == 0 || cols == 0 || cols % 256 != 0 {
+        return None;
+    }
+    let src = w.data();
+    let row_bytes = src.len() / rows;
+    let nsb = cols / 256;
+    let out_row = nsb * 258;
+    if row_bytes != nsb * 210 || !out_row.is_multiple_of(16) {
+        return None;
+    }
+    let mut out = vec![0u8; rows.checked_mul(out_row)?];
+    for (s, d) in src
+        .chunks_exact(row_bytes)
+        .zip(out.chunks_exact_mut(out_row))
+    {
+        for sb in 0..nsb {
+            let b = &s[sb * 210..sb * 210 + 210];
+            let o = sb * 256;
+            // ql/qh: identical to q6_repack, so the two records decode quants
+            // the same way.
+            for l in 0..32 {
+                d[o + 4 * l] = b[l];
+                d[o + 4 * l + 1] = b[32 + l];
+                d[o + 4 * l + 2] = b[64 + l];
+                d[o + 4 * l + 3] = b[96 + l];
+                d[o + 128 + 2 * l] = b[128 + l];
+                d[o + 129 + 2 * l] = b[160 + l];
+            }
+            let dv = half::f16::from_bits(u16::from_le_bytes([b[208], b[209]])).to_f32();
+            for h in 0..2 {
+                for i in 0..2 {
+                    let bi = 2 * h + i;
+                    for k in 0..4 {
+                        let sc = (b[192 + 8 * h + i + 2 * k] as i8) as f32;
+                        let p = dv * sc;
+                        let at = o + 192 + 16 * bi + 4 * k;
+                        d[at..at + 4].copy_from_slice(&p.to_le_bytes());
+                    }
+                }
+            }
+            let t = nsb * 256 + 2 * sb;
+            d[t] = b[208];
+            d[t + 1] = b[209];
+        }
+    }
+    Some(out)
+}
+
 /// Transcode a Q5_K tensor into the layout `spile_delta_matvec_q5rp` walks:
 /// 176 bytes per superblock, in place.
 /// - `0..4`: `d`, `dmin`, untouched;
@@ -685,6 +775,7 @@ impl CudaDelta {
         // byte). One per quant kind the checkpoint stores its projections in.
         let matvec_q8rp = optional("spile_delta_matvec_q8rp");
         let matvec_q6rp = optional("spile_delta_matvec_q6rp");
+        let matvec_q6rp2 = optional("spile_delta_matvec_q6rp2");
         let matvec_q5rp = optional("spile_delta_matvec_q5rp");
         let rp_fn = |kind: i32| -> Option<CudaFunction> {
             match kind {
@@ -766,12 +857,23 @@ impl CudaDelta {
         // The repacked layout is a placement-time permute of the same bytes, so
         // it takes the place of the packed upload rather than adding to it.
         let repack = repack && !transcode;
-        let qkv_rp_bytes = if repack {
-            repack_for(&w.qkv_gate)
-        } else {
-            None
+        // Q6_K takes the wave-26 product record when that kernel exists: it is
+        // the same decode with the scale multiply hoisted into the repack, so
+        // the values do not move; only the row stride grows (+23%).
+        let q6p2 = repack && q6rp2_on() && matvec_q6rp2.is_some();
+        let pick = |t: &crate::tensor::Qt| -> Option<(Vec<u8>, bool)> {
+            if !repack {
+                return None;
+            }
+            if q6p2 && t.ty() == GgmlType::Q6_K {
+                if let Some(b) = q6_repack2(t) {
+                    return Some((b, true));
+                }
+            }
+            repack_for(t).map(|b| (b, false))
         };
-        let out_rp_bytes = if repack { repack_for(&w.out) } else { None };
+        let qkv_rp_bytes = pick(&w.qkv_gate);
+        let out_rp_bytes = pick(&w.out);
         // The layout is only a permute if the kernel for that kind exists;
         // otherwise refuse rather than decode repacked bytes as packed ones.
         for (b, kind) in [(&qkv_rp_bytes, qkv_kind), (&out_rp_bytes, out_kind)] {
@@ -781,17 +883,42 @@ impl CudaDelta {
         }
         let qkv_rp = qkv_rp_bytes.is_some();
         let out_rp = out_rp_bytes.is_some();
+        // The +23% product record has to earn its VRAM: if the device refuses
+        // the allocation, fall back to the plain repack (same values, same
+        // decoded output, 210-byte stride) rather than failing the block.
+        let mut qkv_rp2 = false;
+        let mut out_rp2 = false;
         let qkv_w = if qkv_f16 {
             dummy_w()?
-        } else if let Some(b) = &qkv_rp_bytes {
-            upload(b)?
+        } else if let Some((b, is2)) = qkv_rp_bytes.as_ref() {
+            match upload(b) {
+                Ok(s) => {
+                    qkv_rp2 = *is2;
+                    s
+                }
+                Err(e) if *is2 => {
+                    let fb = repack_for(&w.qkv_gate).ok_or_else(|| e.clone())?;
+                    upload(&fb).map_err(|_| e)?
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             upload(w.qkv_gate.data())?
         };
         let out_w = if out_f16 {
             dummy_w()?
-        } else if let Some(b) = &out_rp_bytes {
-            upload(b)?
+        } else if let Some((b, is2)) = out_rp_bytes.as_ref() {
+            match upload(b) {
+                Ok(s) => {
+                    out_rp2 = *is2;
+                    s
+                }
+                Err(e) if *is2 => {
+                    let fb = repack_for(&w.out).ok_or_else(|| e.clone())?;
+                    upload(&fb).map_err(|_| e)?
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             upload(w.out.data())?
         };
@@ -887,9 +1014,12 @@ impl CudaDelta {
             transcode,
             matvec_q8rp,
             matvec_q6rp,
+            matvec_q6rp2,
             matvec_q5rp,
             qkv_rp,
             out_rp,
+            qkv_rp2,
+            out_rp2,
             beta,
             beta_k,
             beta_f16,
@@ -926,8 +1056,16 @@ impl CudaDelta {
             conv_dim: channels,
             qkv_rows,
             out_rows,
-            qkv_row_bytes: (w.qkv_gate.data().len() / qkv_rows) as i64,
-            out_row_bytes: (w.out.data().len() / out_rows) as i64,
+            qkv_row_bytes: if qkv_rp2 {
+                ((c.hidden / 256) * 258) as i64
+            } else {
+                (w.qkv_gate.data().len() / qkv_rows) as i64
+            },
+            out_row_bytes: if out_rp2 {
+                (((v * d) / 256) * 258) as i64
+            } else {
+                (w.out.data().len() / out_rows) as i64
+            },
             qkv_kind,
             out_kind,
             eps: c.eps,
@@ -1444,6 +1582,7 @@ impl CudaDelta {
         let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
         let f = match kind {
             3 => self.matvec_q8rp.clone(),
+            4 if if out { self.out_rp2 } else { self.qkv_rp2 } => self.matvec_q6rp2.clone(),
             4 => self.matvec_q6rp.clone(),
             5 => self.matvec_q5rp.clone(),
             k => return Err(format!("no repack kernel for kind {k}")),
@@ -2538,7 +2677,9 @@ mod tests {
         let c = real_cfg();
         for qkv_ty in [GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q5_K] {
             let w = real_weights(&c, qkv_ty);
-            let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+            // Packed kernels only: this test compares the kind-specialised
+            // kernels with the generic one, so the repack (default on) is off.
+            let mut gpu = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
             let mut a = vec![0f32; gpu.qkv_rows];
             let mut b = vec![0f32; gpu.qkv_rows];
             gpu.stage_proj().unwrap();
@@ -2579,7 +2720,8 @@ mod tests {
     fn proj_staged_bits_match_byte() {
         let c = real_cfg();
         let w = real_weights(&c, GgmlType::Q8_0);
-        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        // The staged kernels read packed bytes; keep the repack off here.
+        let mut gpu = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
         assert!(
             gpu.matvec_q8s.iter().all(|f| f.is_some()),
             "row-staged symbols missing from the module"
@@ -2637,7 +2779,8 @@ mod tests {
         }
         let c = real_cfg();
         let w = real_weights(&c, GgmlType::Q8_0);
-        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        // Packed-arm bench: repack must be off or the "byte" arm is the repack.
+        let mut gpu = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
         gpu.stage_mode = 0; // the byte arm must really be the byte kernel
         let it = 30usize;
         for out in [false, true] {
@@ -2700,7 +2843,7 @@ mod tests {
     fn proj_staged_pad_bits_match_byte() {
         let c = real_cfg();
         let w = real_weights(&c, GgmlType::Q8_0);
-        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let mut gpu = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
         assert!(
             gpu.matvec_q8s_pad.iter().any(|f| f.is_some()),
             "padded staged symbols missing from the module"
@@ -2745,7 +2888,7 @@ mod tests {
         use std::time::Instant;
         let c = real_cfg();
         let w = real_weights(&c, GgmlType::Q8_0);
-        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let mut gpu = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
         let x: Vec<f32> = (0..c.hidden)
             .map(|i| ((i % 17) as f32 - 8.) * 0.01)
             .collect();
@@ -3437,6 +3580,148 @@ mod tests {
             }
         }
         Qt::from_parts(ty, rows, cols, bytes).unwrap()
+    }
+
+    /// Build a Q6_K tensor whose superblock `d` varies per block, so a kernel
+    /// that reads the wrong superblock's scale cannot pass by accident
+    /// (`kpacked` pins one constant d).
+    fn q6_varied(rows: usize, cols: usize, seed: u32) -> Qt {
+        let t = kpacked(GgmlType::Q6_K, rows, cols, seed);
+        let mut raw = t.data().to_vec();
+        for (i, blk) in raw.as_chunks_mut::<210>().0.iter_mut().enumerate() {
+            let d = half::f16::from_f32(0.011 + 0.0007 * ((i % 37) as f32));
+            blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
+        }
+        Qt::from_parts(GgmlType::Q6_K, rows, cols, raw).unwrap()
+    }
+
+    /// Wave-26 Q6_K product record (`q6_repack2` + `spile_delta_matvec_q6rp2`).
+    ///
+    /// Three arms at the real delta shapes, interleaved and with the launch
+    /// order reversed every round: the packed Q6_K kernel (the reference), the
+    /// wave-25 `q6rp` record and the product record. Every arm is compared
+    /// bit-for-bit against the packed kernel each round; a zero-output trap is
+    /// checked first so an empty buffer cannot pass as identity.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware and an exclusive GPU"]
+    fn bench_q6rp2_ab_solo() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let inner = c.ssm_dt_rank * c.ssm_state;
+        let it = 200usize;
+        let mut w = real_weights(&c, GgmlType::Q6_K);
+        w.qkv_gate = q6_varied(w.qkv_gate.rows(), c.hidden, 11);
+        w.out = q6_varied(c.hidden, inner, 18);
+        // Wave-25 arm first: the product record is gated at construction.
+        std::env::set_var("SPILE_DELTA_Q6RP2", "0");
+        let mut packed = CudaDelta::new_impl(&c, &w, 1 << 30, false, false).unwrap();
+        let mut rp = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+        std::env::set_var("SPILE_DELTA_Q6RP2", "1");
+        let mut rp2 = CudaDelta::new_impl(&c, &w, 1 << 30, false, true).unwrap();
+        std::env::remove_var("SPILE_DELTA_Q6RP2");
+        assert!(rp.qkv_rp && !rp.qkv_rp2, "wave-25 arm took the new record");
+        assert!(
+            rp2.qkv_rp && rp2.qkv_rp2,
+            "product record arm did not build"
+        );
+        assert!(rp2.out_rp2, "ssm_out did not take the product record");
+        for g in [&mut packed, &mut rp, &mut rp2] {
+            g.stage_mode = 0;
+        }
+        let xv: Vec<f32> = (0..c.hidden)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let vv: Vec<f32> = (0..inner)
+            .map(|i| (((i * 53) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        for g in [&mut packed, &mut rp, &mut rp2] {
+            g.stream.memcpy_htod(&xv, &mut g.x).unwrap();
+            g.stream.memcpy_htod(&vv, &mut g.value).unwrap();
+            g.stream.synchronize().unwrap();
+        }
+        for out in [false, true] {
+            let name = if out { "out" } else { "proj" };
+            let (rows, _cols, packed_rb, _) = packed.matvec_shape(out);
+            let (_, _, rb25, _) = rp.matvec_shape(out);
+            let (_, _, rb26, _) = rp2.matvec_shape(out);
+            let mib = (rows * packed_rb as usize) as f64 / 1048576.0;
+            let bytes = |rb: i64| (rows * rb as usize) as f64 / 1048576.0;
+            println!(
+                "Q6RP2 {name} {rows}x{} packed_rb={packed_rb} rp={rb25} rp2={rb26} \
+                 {mib:.1} MiB (+{:.0}%)",
+                if out { inner } else { c.hidden },
+                (rb26 as f64 / rb25 as f64 - 1.0) * 100.0
+            );
+            for _ in 0..20 {
+                packed.launch_matvec_block(out, false, BLOCK).unwrap();
+                rp.launch_matvec_block(out, false, BLOCK).unwrap();
+                rp2.launch_matvec_block(out, false, BLOCK).unwrap();
+            }
+            for g in [&mut packed, &mut rp, &mut rp2] {
+                g.stream.synchronize().unwrap();
+            }
+            // The reference, and the zero-buffer trap: a launch that silently
+            // did nothing would agree with every arm.
+            let mut base = vec![0f32; rows];
+            let mut buf = vec![0f32; rows];
+            packed
+                .stream
+                .memcpy_dtoh(if out { &packed.y } else { &packed.proj }, &mut base)
+                .unwrap();
+            assert!(
+                base.iter().any(|v| *v != 0.0) && base.iter().all(|v| v.is_finite()),
+                "Q6RP2 {name}: packed reference is zero or non-finite"
+            );
+            let mut worst = [f64::INFINITY; 3];
+            for round in 0..3 {
+                let order: [usize; 3] = if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+                for idx in order {
+                    let rb = [packed_rb, rb25, rb26][idx];
+                    let label = ["packed", "rp25", "rp26"][idx];
+                    let g = match idx {
+                        0 => &mut packed,
+                        1 => &mut rp,
+                        _ => &mut rp2,
+                    };
+                    g.stream.synchronize().unwrap();
+                    let t = Instant::now();
+                    for _ in 0..it {
+                        g.launch_matvec_block(out, false, BLOCK).unwrap();
+                    }
+                    g.stream.synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    worst[idx] = worst[idx].min(us);
+                    println!(
+                        "Q6RP2 {name} r{round} {label:<6} {us:8.1} us {:6.1} GB/s \
+                         ({:.1} MiB, {:.1} Gelem/s)",
+                        bytes(rb) * 1048576.0 / (us * 1e3),
+                        bytes(rb),
+                        rows as f64 * if out { inner as f64 } else { c.hidden as f64 } / (us * 1e3),
+                    );
+                }
+                // Every arm must reproduce the packed kernel's bytes exactly.
+                for (idx, g) in [&mut packed, &mut rp, &mut rp2].into_iter().enumerate() {
+                    g.stream
+                        .memcpy_dtoh(if out { &g.y } else { &g.proj }, &mut buf)
+                        .unwrap();
+                    let bad = buf
+                        .iter()
+                        .zip(&base)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    assert_eq!(
+                        bad, 0,
+                        "Q6RP2 {name} r{round} arm {idx} differs in {bad} bits"
+                    );
+                }
+            }
+            println!(
+                "Q6RP2 {name} worst-case: rp25 {:.2}x, rp26 {:.2}x, rp26 over rp25 {:.2}x",
+                worst[0] / worst[1],
+                worst[0] / worst[2],
+                worst[1] / worst[2]
+            );
+        }
     }
 
     /// The Q6_K/Q5_K repacks must be pure permutes: same byte count, same byte

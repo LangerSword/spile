@@ -379,6 +379,79 @@ extern "C" __global__ void spile_delta_matvec_q6rp(const unsigned char* __restri
     matvec_body_q6rp(w, x, y, cols, row_bytes, rows);
 }
 
+// ---- Q6_K repack with the `d*sc` product precomputed (wave 26) ------------
+//
+// `matvec_body_q6rp` spends 8 int->float converts, 8 `d * (float)sc` multiplies
+// and one `cvt.f32.f16` per superblock on a product that depends only on the
+// tensor, not on the activation: `sc` is a per-sub-block int8 and `d` is the
+// superblock's fp16. Both operands are exact in fp32, so `d * (float)sc` is a
+// single IEEE fp32 multiply with one rounding -- computing it at repack time on
+// the host (`f16::from_bits(..).to_f32() * (sc as f32)`, both exact widenings,
+// and NVRTC is invoked without `--use_fast_math`/`-ftz=true`, so no denormal
+// flushing differs) stores the *same* fp32 bits the device would compute. The
+// kernel then loads them as two float4s and the per-element arithmetic is
+// unchanged: `(p * (float)q) * x` with p == the old `ca`.
+//
+// Q6_K product row: [nsb * 256 body][nsb * 2 f16 d], nsb = cols/256 (+23% over
+// the 210-byte packed stride; the fp16 d is kept so the record self-describes).
+//   body 0..128    ql, byte 4*L + k = ql[32k + L]  (unchanged from q6rp)
+//   body 128..192  qh, ushort at 128 + 2*L        (unchanged from q6rp)
+//   body 192..256  16 fp32 products, float4 at 192 + 16*bi, bi = 2*h + i,
+//                  component k = d * sc[8h + i + 2k] -- i.e. exactly the four
+//                  sub-block scales a lane with hi_i == i multiplies in half h.
+// 256 is a multiple of 16, so every body load stays naturally aligned.
+__device__ __forceinline__ void matvec_body_q6rp2(const unsigned char* __restrict__ w,
+                                                  const float* __restrict__ x,
+                                                  float* __restrict__ y, int cols,
+                                                  long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int nsb = cols >> 8;
+    const int hi_i = lane >> 4;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            const unsigned char* bp = rowp + sb * 256;
+            const unsigned int qw = __ldg((const unsigned int*)(bp + 4 * lane));
+            const unsigned int hw = __ldg((const unsigned short*)(bp + 128) + lane);
+            // Half 0's four products, then half 1's: two 16-byte loads.
+            const float4 p0 = __ldg((const float4*)(bp + 192) + hi_i);
+            const float4 p1 = __ldg((const float4*)(bp + 192) + 2 + hi_i);
+            const int a0 = (int)(qw & 0xffu), a1 = (int)((qw >> 8) & 0xffu);
+            const int a2 = (int)((qw >> 16) & 0xffu), a3 = (int)(qw >> 24);
+            const int hi0 = (int)(hw & 0xffu), hi1 = (int)(hw >> 8);
+            s0 += (p0.x * (float)(((a0 & 15) | ((hi0 & 3) << 4)) - 32)) * __ldg(x + j);
+            s1 += (p0.y * (float)(((a1 & 15) | (((hi0 >> 2) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 32);
+            s2 += (p0.z * (float)(((a0 >> 4) | (((hi0 >> 4) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 64);
+            s3 += (p0.w * (float)(((a1 >> 4) | (((hi0 >> 6) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 96);
+            s0 += (p1.x * (float)(((a2 & 15) | ((hi1 & 3) << 4)) - 32)) *
+                  __ldg(x + j + 128);
+            s1 += (p1.y * (float)(((a3 & 15) | (((hi1 >> 2) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 160);
+            s2 += (p1.z * (float)(((a2 >> 4) | (((hi1 >> 4) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 192);
+            s3 += (p1.w * (float)(((a3 >> 4) | (((hi1 >> 6) & 3) << 4)) - 32)) *
+                  __ldg(x + j + 224);
+        }
+        float sum = (s0 + s1) + (s2 + s3);
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) y[row] = sum;
+    }
+}
+
+extern "C" __global__ void spile_delta_matvec_q6rp2(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int kind, int rows) {
+    matvec_body_q6rp2(w, x, y, cols, row_bytes, rows);
+}
+
 // Q5_K repacked row: 176 bytes per superblock, in place.
 //   0..4    d, dmin (the packed fp16 pair)
 //   4..16   the 12 packed scale/min bytes, unchanged

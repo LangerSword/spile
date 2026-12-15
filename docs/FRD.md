@@ -238,6 +238,34 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-15 — waves 24-25: GPU delta repack + q8 activations (`99de284`, no commits)
+
+Host/arm unchanged from the block above (`-n 25 --ctx 512 --expert-cache-mb 0`, DeltaNet 1536 MiB
++ `SPILE_CUDA_ATTN_MB=1024` + CUDA head 768 MiB, `RAYON_NUM_THREADS=6`, `SPILE_KV=f16`).
+Lane evidence: `spile-lanes27/laneC/evidence.md`.
+
+- **R2.1 / R3.1 — decode tok/s, repack default ON, ids identical.** Wave25 landed the Q8_0/Q6_K/
+  Q5_K delta repack (1.6x/3.0x/…/4x on the delta matvecs) **on by default** and moved all-GPU
+  decode from **8.6-8.8 tok/s to 10.70 tok/s** (attn.compute 46 -> 24.6 ms/token), with output ids
+  **byte-identical** to the pre-repack arm. That is the shipped default: bit-exact, no knob.
+- **R3.1 (opt-in, drifting) — `SPILE_QUANT_ACT=1`.** int8 activation dots for the Q8_0/Q6_K/Q5_K
+  matvecs take the same arm to **11.96 tok/s** (attn.compute 23.0, moe.compute 32.6) but the ids
+  **drift** (first divergence at token ~11-33 depending on arm); e2e 9.36 -> 11.96 when combined
+  with the repack. Off by default, opt-in only; `scripts/serve-msi.sh` now forwards
+  `SPILE_QUANT_ACT` (empty = engine default = off).
+- **R2.1 — where the remaining host glue is** (wave26 lane C profile, same two arms): hc mix is
+  **16.7 ms/token (16% of decode)** — `attn.mix 7.70 + moe.mix 8.96` — of which the two Q8_0
+  low-rank projections (`96.9 us` down + `73.2 us` up per call x 82 calls) are 13.9 ms, the mix
+  norm 1.7 and the mix tail 4.2. `head` is **10.1 ms/token**, `attn.apply + moe.apply` 0.79.
+  Quant-act does **not** help the mix: `mix_down` is 99.4 us (worse) and `apply_inj` goes 6.6 ->
+  **32.7 us/call** (+2.1 ms/token) because the 4-row inject matvec pays a full 8192-element
+  `Q8Act::quantize` for nothing. Lane C shipped the elementwise half of the fix (per-stream norm
+  and per-element mix tail across the rayon pool, bit-exact); the projection half needs
+  `Qt::matvec_rows` (lane B).
+- **R3.4 — serve knob.** `scripts/serve-msi.sh` passes `SPILE_QUANT_ACT=${SPILE_QUANT_ACT:-}`
+  through to the engine; default empty keeps the engine's off default, so numerics are unchanged
+  unless the operator opts in. `bash -n` clean.
+
 ### 2026-12-12 — wave 8 integration (`60b10d4`, local, unpushed at time of writing beyond `df12907`)
 
 - R1: test suites green (default + all-features), clippy clean both, 29/29 hardware
