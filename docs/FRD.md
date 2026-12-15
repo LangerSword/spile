@@ -247,8 +247,18 @@ numbers are the 5060 boxes in `spile-lanes27/laneA/evidence.md`. Lane evidence:
 
 - **R2.1 / R3.1 — decode, two arms, unchanged by this wave.** Default (repack on): **10.70 tok/s
   bit-exact**. `SPILE_QUANT_ACT=1`: **11.96 tok/s**, ids **drift** (first divergence token ~11-33).
-  llama.cpp reference on the same host: 12.62 tok/s. Both numbers are wave25 measurements that
-  wave26's two changes (repack2, mix tail) leave intact on their own arms.
+  Both numbers are wave25 measurements that wave26's two changes (repack2, mix tail) leave
+  intact on their own arms (re-measured 2026-12-15 later in the day: repack-on 8.6-10.7,
+  qact 10.9-11.7 — same ±20% band on the shared box).
+  **llama.cpp reference, corrected 2026-12-15:** earlier single figure "12.62 tok/s" was one
+  sample. Re-measured on the same host (llama-b13077 `llama-completion`, tf-llama.sh flags:
+  `-ngl 99 --n-cpu-moe 40 --fit off -c 4096 -ctk q8_0 -ctv q8_0 -fa on -ub 512 -b 512 -t 6`,
+  prompt "Once upon a time", -n 25): **12.18 and 17.42 tok/s** decode (prompt 14.5 / 23.6 tok/s).
+  Its own server logs on the box: `llama-fast.log` median **12.56** tok/s decode (n=181, max
+  25.25), prompt-eval median 69.3; `llama.log` median **19.9** tok/s decode (n=29, max 24.2),
+  prompt-eval median 131. So the honest llama band on this box is **~12-20 tok/s decode,
+  ~70-130 tok/s prompt** — spile is ~55-60% of llama's best median, near parity with its
+  slower runs.
 - **R2.2 / R3.3 — Q6_K `repack2` shipped ON by default, bit-exact, 1.76x on the projection.**
   The pack stores `d*q` as one product record (258 B per 256-value superblock vs 210 for the
   wave-25 repack), which removes the per-superblock scale multiply. Interleaved 3-round kernel
@@ -256,7 +266,10 @@ numbers are the 5060 boxes in `spile-lanes27/laneA/evidence.md`. Lane evidence:
   1.14x vs wave-25), `ssm_out` 2048x4096 **59.6 -> 29.4 us (2.02x)**, ids and
   `state_roundtrip_bits` identical on every arm. Costs +23% bytes on Q6_K delta tensors only.
   The >=2.5x proj target is **NOT met**; what is left is the 6-bit unpack plus the `(p*q)*x` pair
-  that bit-identity pins in place.
+  that bit-identity pins in place. **E2E caveat (2026-12-15):** a 3-round interleaved 3050 A/B
+  (`SPILE_DELTA_Q6RP2=1` vs `0`, n=60) came out **9.47 vs 9.61 tok/s** — a wash; the kernel win is
+  measured only on the 5060 (L2-resident) and has not translated to 3050 end-to-end. Verdict on
+  the default (keep ON vs flip OFF) is queued as wave-28 lane A.
 - **R2.1 — hc `mix_tail` parallelised over the output index (bit-exact, -0.83 ms/token).** One
   shared helper replaces the two hand-written serial tails; each element still accumulates over
   `s` in `0..hc_count` order then scales by `inv`, so every value is identical. `mix_tail`
