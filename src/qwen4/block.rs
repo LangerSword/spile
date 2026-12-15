@@ -1325,7 +1325,12 @@ fn step(
             sink(Stage::AttnMix, i, &x);
         }
         let t = prof.then(Instant::now);
-        let y = match (&mut st.layers[i], cfg.layer_kind(i)) {
+        // The kind is read up front so the same `attn.compute` measurement can
+        // be split into the recurrent half and the full-attention half, exactly
+        // as the chunked path does (the decode readout used to leave both at the
+        // single bogus value they kept from earlier steps).
+        let kind = cfg.layer_kind(i);
+        let y = match (&mut st.layers[i], kind) {
             #[cfg(feature = "gpu")]
             (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
                 let Some(y) = plan.run(layer.linear.as_ref().unwrap(), &x) else {
@@ -1371,7 +1376,12 @@ fn step(
             _ => unreachable!("the layer state and the layer kind disagree"),
         };
         if let Some(t) = t {
-            sub[SUB_ATTN_COMPUTE] += t.elapsed().as_secs_f64();
+            let secs = t.elapsed().as_secs_f64();
+            sub[SUB_ATTN_COMPUTE] += secs;
+            match kind {
+                LayerKind::Recurrent => sub[SUB_DELTA] += secs,
+                LayerKind::Attention => sub[SUB_ATTN_FULL] += secs,
+            }
         }
         if let Some(sink) = sink.as_mut() {
             sink(Stage::AttnOut, i, &y);
