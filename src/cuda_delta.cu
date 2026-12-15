@@ -1042,3 +1042,94 @@ extern "C" __global__ void spile_delta_update_gate(const float* __restrict__ qkv
         out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
     }
 }
+
+// ---- the same rule split over state-row tiles (occupancy) ----------------
+//
+// `spile_delta_update_gate` above runs one block per value head, so the grid is
+// `V` blocks wide and every block walks all `D` state rows with `nwarp` warps:
+// at the real shape that is 32 blocks over a 2 MiB state, i.e. ~one block per
+// SM with a serial row loop inside it, and it measured 72 us where the state's
+// traffic is ~22 us.
+//
+// The split is legal because a state row's arithmetic depends only on that row:
+// `p` and the readout both reduce over the (key) columns of row `r`, never over
+// rows. So `grid.y = V` (head) x `grid.x = G` (row tile) hands each block
+// `ceil(D/G)` rows and leaves every per-row expression untouched -- same
+// `(row[i]*decay)*key[i]` accumulation with `i = lane, lane+32, ...`, same
+// five-step shuffle tree, same `(v - p) * beta` and `next = old + e*key[i]`
+// with `acc += next * qv[i]`. The row's readout lands in `out[h*D + r]` instead
+// of a shared `row[]`.
+//
+// What could NOT move is the gated RMS: it reduces over ALL D rows of the head,
+// i.e. across the tiles, so it is the second kernel below. Its body is copied
+// from the fused tail verbatim (including `spile_sum` over `blockDim.x` with
+// the `i >= D` lanes contributing 0), which is what keeps the whole step
+// bit-identical to the fused launch -- the tolerance tests are not asked to
+// absorb a different summation order.
+//
+// The key and q rows are the same D floats for every row of the head, so they
+// are staged in shared once per block: same values, one load per element
+// instead of one per row.
+extern "C" __global__ void spile_delta_update_split(const float* __restrict__ qkv,
+                                                    float* __restrict__ state,
+                                                    const float* __restrict__ factors,
+                                                    float* __restrict__ out,
+                                                    int D, int K, int V, int G) {
+    __shared__ float skey[256];
+    __shared__ float sqv[256];
+    const int h = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const float decay = factors[V + h];
+    const float beta = factors[h];
+    const float* key = qkv + K * D + (h % K) * D;
+    const float* qv = qkv + (h % K) * D;
+    const float* vv = qkv + 2 * K * D + h * D;
+    float* st = state + (long long)h * D * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        skey[i] = key[i];
+        sqv[i] = qv[i];
+    }
+    __syncthreads();
+    const int tile = (D + G - 1) / G;
+    const int r0 = blockIdx.x * tile;
+    const int r1 = min(D, r0 + tile);
+    for (int r = r0 + warp; r < r1; r += nwarp) {
+        float* rowp = st + (long long)r * D;
+        const float v = vv[r];
+        float p = 0.0f;
+        for (int i = lane; i < D; i += 32) p += (rowp[i] * decay) * skey[i];
+        for (int off = 16; off > 0; off >>= 1) p += __shfl_down_sync(0xffffffffu, p, off);
+        p = __shfl_sync(0xffffffffu, p, 0);
+        const float e = (v - p) * beta;
+        float acc = 0.0f;
+        for (int i = lane; i < D; i += 32) {
+            const float old = rowp[i] * decay;
+            const float next = old + e * skey[i];
+            rowp[i] = next;
+            acc += next * sqv[i];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        const float total = __shfl_sync(0xffffffffu, acc, 0);
+        if (lane == 0) out[h * D + r] = total;
+    }
+}
+
+// The tail of `spile_delta_update_gate`, unchanged and over the same
+// `blockDim.x` lanes (the launches use FUSED_BLOCK threads, so the ones past
+// `D` still add a 0 to the reduction exactly as they did when the rows were in
+// shared memory). One block per value head; the reads are 8 KiB, so this is a
+// launch-sized kernel, not a bandwidth one.
+extern "C" __global__ void spile_delta_gate2(float* __restrict__ out,
+                                             const float* __restrict__ proj,
+                                             const float* __restrict__ params,
+                                             int D, int C, int T, float eps) {
+    __shared__ float tmp[256];
+    const int i = threadIdx.x;
+    const int h = blockIdx.x;
+    const int j = h * D + i;
+    const float a = (i < D) ? out[j] : 0.0f;
+    const float inv = rsqrtf(spile_sum(tmp, i, a * a, (int)blockDim.x) / (float)D + eps);
+    if (i < D) out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
+}

@@ -238,6 +238,27 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 34: delta-rule split kernel (bit-exact, opt-in; net loss → default stays fused); base-path grouped MoE 6.3→8.5 tok/s but still loses to per-token; default base prefill unchanged 11.8 tok/s
+
+- **CUDA DeltaNet split kernel** (`src/cuda_delta.{rs,cu}`, +327, opt-in `SPILE_DELTA_TILES=n`, default 0 =
+  fused): delta rule re-mapped from one block per value head (D rows) to grid.y = V × grid.x = tiles over
+  state rows (128 threads/4 warps), key/q staged in shared once; gate tail split out as `spile_delta_gate2`.
+  Bit-identical value/state at tiles 1/3/8/16/32 (`split_rule_bits_match_fused`). Kernel 12.2–12.6 µs →
+  7.8–8.2 µs (tiles 8–16, −35%) — but a second graph node costs ~16 µs host dispatch → net ~12 µs/block
+  **loss**; default stays fused. Wave-33's "upd+gate 72 µs, occupancy-bound" did not reproduce (whole
+  upd+gate ≈ 12 µs, at its ~22 µs bandwidth floor; the 72 µs sample was a contended box) and the Q5_K upload
+  bug did not reproduce either (13.1 vs 13.9 µs in the same run; 155 µs was one contended arm). Largest
+  remaining delta lever: fold the 5 graph nodes → 3 (≈107 µs/block dispatch at wave-33's split; untouched).
+- **Base-path grouped MoE** (`src/qwen4/moe.rs`, `src/tensor.rs`): `matmul_rows_scratch` tested
+  `lattice::supported` before the register-tile branch, so `dot_row_multi` was dead on the base path;
+  narrow windows (2..=8 tokens) now skip lattice and fall through to the bit-exact `multi_f32` kernels,
+  plain path parallelises at rows >= 256, and `routed_mode` default follows the arm (Grouped only under
+  quant-act). Grouped base arm 6.36 → 8.45 tok/s (routed 111.7 → 73.0 ms) — still slower than per-token
+  (12.0 tok/s, routed 37.5), so the default stays PerToken. **Correction**: block.rs `prefill_core` already
+  defaulted to PerToken (its own mode chooser), so the default base prefill was never the 6.3 tok/s grouped
+  path — no default flip happened; verified w33 → w34 default base 11.67/11.82 → 11.84/11.86 tok/s
+  (ids `bbe42afc2a`), i.e. unchanged.
+
 ### 2026-12-16 — wave 33: AVX-512/VNNI multi-act kernels (opt-in, e2e flat — default stays AVX2); CUDA DeltaNet profile: graph already on, upd+gate occupancy-bound, Q5_K upload fallback is 4.3 ms/token
 
 - **AVX-512/VNNI multi-act kernels** in `quant.rs` (+663, opt-in `SPILE_MULTI_AVX512=1` / `=all`; default

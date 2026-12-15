@@ -1120,11 +1120,22 @@ pub enum Routed {
     Grouped,
 }
 
-/// [`Routed`] from `SPILE_PREFILL_GROUPED` (unset or anything but `0` groups).
-fn routed_mode() -> Routed {
-    match std::env::var("SPILE_PREFILL_GROUPED") {
-        Ok(v) if v == "0" => Routed::PerToken,
-        _ => Routed::Grouped,
+/// [`Routed`] from `SPILE_PREFILL_GROUPED` (unset picks the arm's default).
+///
+/// Grouped only pays when the int8 activation kernels are on: at prefill chunk
+/// 64 an expert group holds ~2 tokens, and the f32 path then decodes each
+/// expert window's rows once per chunk for two dots -- measured 6.3 tok/s
+/// grouped vs 12.0 per-token base prefill, while `SPILE_QUANT_ACT=1` makes the
+/// same regroup 15.0 vs 11.8. So the unset default follows the arm, and an
+/// explicit `SPILE_PREFILL_GROUPED` still overrides it either way.
+fn routed_mode(w: &Moe) -> Routed {
+    match std::env::var("SPILE_PREFILL_GROUPED").as_deref() {
+        Ok("0") => Routed::PerToken,
+        Ok(_) => Routed::Grouped,
+        Err(_) => match w.gate_exps.wants_quant_act() {
+            true => Routed::Grouped,
+            false => Routed::PerToken,
+        },
     }
 }
 
@@ -1142,7 +1153,7 @@ pub fn forward_chunk(
     cache: &mut ExpertCache,
     block: u16,
 ) -> Vec<f32> {
-    forward_chunk_mode(cfg, w, xs, tokens, cache, block, routed_mode())
+    forward_chunk_mode(cfg, w, xs, tokens, cache, block, routed_mode(w))
 }
 
 /// [`forward_chunk`] with the routed-expert strategy chosen by the caller

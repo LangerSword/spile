@@ -31,6 +31,19 @@ const MAX_GRID: u32 = 65535;
 /// so a head's D rows are a few strides apart instead of D blocks.
 const FUSED_BLOCK: u32 = 256;
 
+/// Threads for one split-rule block: four warps, one state row each, and one
+/// block per `split_tiles`-th of a head's rows.
+const SPLIT_BLOCK: u32 = 128;
+/// Row tiles per value head for the split rule. Measured on a *contended*
+/// RTX 5060 (see `bench_split_tiles`): the fused launch runs 12.2 us/block and
+/// the split 7.8-8.2 at 8 tiles, but the split is a second graph node and a
+/// node costs ~16 us of host dispatch here, so 6 nodes would give back more
+/// than the 4.3 us the kernel wins. 0 ships the fused chain (bit-identical to
+/// the baseline); `SPILE_DELTA_TILES=n` is the A/B arm, and the follow-up that
+/// would make the win real is folding the gate into the rule's last block per
+/// head (an arrive-counter tail) so it stays one node.
+const SPLIT_TILES_DEFAULT: u32 = 0;
+
 /// The specialization for `kind`, or the runtime-kind kernel when this module
 /// has no variant for it.
 fn pick<'a>(
@@ -131,6 +144,15 @@ pub struct CudaDelta {
     gate: CudaFunction,
     /// Delta rule + gated norm in one launch, one block per value head.
     update_gate: Option<CudaFunction>,
+    /// The same pair as two launches, with the rule split over `split_tiles`
+    /// row tiles per head (`grid.x`) on top of the head (`grid.y`), so the
+    /// state's rows fill the SMs instead of one block per head walking them.
+    /// Bit-identical to `update_gate` (see the kernel's comment): only the
+    /// row->block map and the place the readout lands change.
+    update_split: Option<CudaFunction>,
+    gate2: Option<CudaFunction>,
+    /// Row tiles per value head for the split rule; 0 keeps the fused kernel.
+    split_tiles: u32,
     /// Packed `qkv_gate` (rows x hidden) and `ssm_out` (hidden x value_dim).
     qkv_w: CudaSlice<u8>,
     out_w: CudaSlice<u8>,
@@ -822,6 +844,16 @@ impl CudaDelta {
             *slot = optional(&format!("spile_delta_beta_k{k}"));
         }
         let update_gate = optional("spile_delta_update_gate");
+        let update_split = optional("spile_delta_update_split");
+        let gate2 = optional("spile_delta_gate2");
+        // Row tiles per value head. The tiles are exact state-row ranges, so any
+        // count is correct; 0 pins the fused kernel, unset takes the measured
+        // default. `SPILE_DELTA_TILES` is the A/B knob.
+        let split_tiles = match std::env::var("SPILE_DELTA_TILES") {
+            Ok(s) if s.trim() == "0" => 0u32,
+            Ok(s) => s.trim().parse::<u32>().ok().unwrap_or(SPLIT_TILES_DEFAULT),
+            Err(_) => SPLIT_TILES_DEFAULT,
+        };
         let beta_f16 = optional("spile_delta_beta_f16");
 
         let upload = |bytes: &[u8]| {
@@ -1037,6 +1069,9 @@ impl CudaDelta {
             update,
             gate,
             update_gate,
+            update_split,
+            gate2,
+            split_tiles,
             qkv_w,
             out_w,
             qkv_wf16,
@@ -1175,6 +1210,9 @@ impl CudaDelta {
     /// 3+4. The delta rule and the gated norm: one fused launch (one block per
     /// value head) when the module carries it, else the two split kernels.
     fn stage_delta(&mut self) -> Result<(), String> {
+        if self.split_tiles > 0 && self.update_split.is_some() && self.gate2.is_some() {
+            return self.stage_delta_split();
+        }
         if self.update_gate.is_some() {
             self.stage_update_gate()
         } else {
@@ -1794,6 +1832,71 @@ impl CudaDelta {
         // SAFETY: one block per value head, `d` threads' worth of rows handled by
         // `FUSED_BLOCK / 32` warps, and `d <= 256` so the shared row buffer holds
         // the whole head; the buffers were sized from the same shapes.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// The split rule + the gate as two launches. Numerically identical to
+    /// `stage_update_gate`: each block owns whole state rows and keeps the
+    /// fused kernel's per-row expression and shuffle tree, and `spile_delta_
+    /// gate2` is the fused kernel's tail over the same `FUSED_BLOCK` lanes.
+    fn stage_delta_split(&mut self) -> Result<(), String> {
+        self.stage_update_split()?;
+        self.stage_gate2()
+    }
+
+    /// One block per (head, row tile): `grid.y = V`, `grid.x = tiles`.
+    fn stage_update_split(&mut self) -> Result<(), String> {
+        let (d, k, v) = (self.d, self.k, self.v);
+        let stream = self.stream.clone();
+        let f = self.update_split.as_ref().ok_or("no split update kernel")?;
+        let tiles = self.split_tiles.min(d as u32).max(1);
+        let cfg = LaunchConfig {
+            grid_dim: (tiles, v as u32, 1),
+            block_dim: (SPLIT_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (dd, kk, vv, gg) = (d as i32, k as i32, v as i32, tiles as i32);
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(&self.qkv)
+            .arg(&mut self.state)
+            .arg(&self.factors)
+            .arg(&mut self.value)
+            .arg(&dd)
+            .arg(&kk)
+            .arg(&vv)
+            .arg(&gg);
+        // SAFETY: `tiles` x `V` blocks, each covering `ceil(D/tiles)` whole rows
+        // of its own head's `D x D` state slab; every readout is one element of
+        // `value` (`V * D` floats), and key/q/v are the conv outputs.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// The gated norm over the rule's readout, in place in `value`.
+    fn stage_gate2(&mut self) -> Result<(), String> {
+        let (d, v, t, eps) = (self.d, self.v, self.t, self.eps);
+        let stream = self.stream.clone();
+        let f = self.gate2.as_ref().ok_or("no gate kernel")?;
+        let cfg = LaunchConfig {
+            grid_dim: (v as u32, 1, 1),
+            block_dim: (FUSED_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (dd, cc, tt) = (d as i32, self.conv_dim as i32, t as i32);
+        let mut launch = stream.launch_builder(f);
+        launch
+            .arg(&mut self.value)
+            .arg(&self.proj)
+            .arg(&self.params)
+            .arg(&dd)
+            .arg(&cc)
+            .arg(&tt)
+            .arg(&eps);
+        // SAFETY: one block per value head, `FUSED_BLOCK` threads, and `d <= 256`
+        // so a head's readout slice is inside `value`; `proj` carries the gate
+        // input in its `conv_dim ..` tail, as the fused kernel reads it.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -2502,6 +2605,139 @@ mod tests {
                 .count();
             println!("{qkv_ty:?}: graph vs direct bits differing {bad}");
             assert_eq!(bad, 0, "{qkv_ty:?} graph replay is not bit-identical");
+        }
+    }
+
+    /// The row-tiled split rule must reproduce the fused launch **bit for bit**.
+    /// It is a re-mapping of the grid, not a new sum order: a state row's `p`
+    /// and readout reduce over that row's own columns, and the gate kernel is
+    /// the fused kernel's tail over the same thread count. Any drift here means
+    /// the tile boundary moved an accumulator, which the delta tolerance tests
+    /// would hide.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn split_rule_bits_match_fused() {
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let _ = gpu.graph.take();
+        let (d, k, v, chans) = (gpu.d, gpu.k, gpu.v, gpu.conv_dim);
+        let nq = gpu.proj.len() - chans;
+        assert_eq!(nq, v * d);
+        // Deterministic, non-degenerate inputs: the recurrent state, the conv
+        // output the rule reads, and the per-head factors.
+        let pat =
+            |n: usize, m: f32| -> Vec<f32> { (0..n).map(|i| ((i % 19) as f32 - 9.) * m).collect() };
+        let state0 = pat(v * d * d, 0.011);
+        let qkv0 = pat(chans, 0.07);
+        let fac0: Vec<f32> = (0..2 * v)
+            .map(|i| {
+                if i < v {
+                    0.4 + i as f32 * 0.01
+                } else {
+                    0.9 - i as f32 * 0.001
+                }
+            })
+            .collect();
+        let gate0 = pat(v * d, 0.05);
+        let set = |gpu: &mut CudaDelta, state: &[f32]| {
+            gpu.stream.memcpy_htod(state, &mut gpu.state).unwrap();
+            gpu.stream.memcpy_htod(&qkv0, &mut gpu.qkv).unwrap();
+            gpu.stream.memcpy_htod(&fac0, &mut gpu.factors).unwrap();
+        };
+        // `proj`'s tail is the gate input (`proj[conv_dim + j]`, the fused
+        // kernel's `proj[C + j]`); the head of it is the conv output and is not
+        // read here. Written once: the gate only reads it.
+        let mut proj0 = vec![0f32; gpu.proj.len()];
+        proj0[chans..].copy_from_slice(&gate0);
+        gpu.stream.memcpy_htod(&proj0, &mut gpu.proj).unwrap();
+        let grab = |gpu: &mut CudaDelta| -> (Vec<f32>, Vec<f32>) {
+            gpu.stream.synchronize().unwrap();
+            let mut val = vec![0f32; v * d];
+            let mut st = vec![0f32; v * d * d];
+            gpu.stream.memcpy_dtoh(&gpu.value, &mut val).unwrap();
+            gpu.stream.memcpy_dtoh(&gpu.state, &mut st).unwrap();
+            gpu.stream.synchronize().unwrap();
+            (val, st)
+        };
+        set(&mut gpu, &state0);
+        gpu.stage_update_gate().unwrap();
+        let (fused_val, fused_state) = grab(&mut gpu);
+        assert!(
+            fused_val.iter().all(|x| x.is_finite()) && fused_val.iter().any(|x| *x != 0.0),
+            "fused launch produced no output; the comparison would be vacuous"
+        );
+        for tiles in [1u32, 3, 8, 16, 32] {
+            set(&mut gpu, &state0);
+            gpu.split_tiles = tiles;
+            gpu.stage_delta_split().unwrap();
+            let (val, st) = grab(&mut gpu);
+            let bad_val = val
+                .iter()
+                .zip(&fused_val)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let bad_st = st
+                .iter()
+                .zip(&fused_state)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!("tiles {tiles:2}: value bits differing {bad_val}, state {bad_st}");
+            assert_eq!(
+                bad_val, 0,
+                "tiles {tiles}: split readout is not bit-identical"
+            );
+            assert_eq!(bad_st, 0, "tiles {tiles}: split state is not bit-identical");
+        }
+        let _ = (d, k);
+    }
+
+    /// upd+gate occupancy A/B at the real shape: the fused launch (one block per
+    /// value head, ~1 block per SM walking D rows) against the row-tiled split.
+    /// Both are bit-identical, so this is a pure time measurement.
+    #[test]
+    #[ignore = "requires CUDA hardware"]
+    fn bench_split_tiles() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let x: Vec<f32> = (0..c.hidden)
+            .map(|i| ((i % 17) as f32 - 8.) * 0.01)
+            .collect();
+        let mut gpu = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let _ = gpu.graph.take();
+        for _ in 0..5 {
+            let _ = gpu.run(&w, &x).unwrap();
+        }
+        gpu.stream.synchronize().unwrap();
+        let m = 30usize;
+        macro_rules! arm {
+            ($name:expr, $body:stmt) => {{
+                gpu.stream.synchronize().unwrap();
+                let t = Instant::now();
+                for _ in 0..m {
+                    $body
+                }
+                gpu.stream.synchronize().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / m as f64;
+                println!("   {:<14} {us:7.1} us/block", $name);
+            }};
+        }
+        println!(
+            "upd+gate at real shape (d {}, k {}, v {}), {} launches per arm:",
+            gpu.d, gpu.k, gpu.v, m
+        );
+        arm!("fused", {
+            let _ = gpu.stage_update_gate();
+        });
+        arm!("split gate only", {
+            let _ = gpu.stage_gate2();
+        });
+        for tiles in [2u32, 4, 8, 16] {
+            gpu.split_tiles = tiles;
+            arm!(format!("split tiles={tiles}"), {
+                let _ = gpu.stage_delta_split();
+            });
         }
     }
 

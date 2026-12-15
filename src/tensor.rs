@@ -32,6 +32,27 @@ fn quant_act_on() -> bool {
 /// the flag-off build instead of drifting.
 const MIN_QUANT_ACT_ROWS: usize = 128;
 
+/// Fewest tokens a window needs before the register-tile (`dot_row_multi`)
+/// kernels beat a per-token `dot_row` loop.
+///
+/// The tiles hold four tokens and the kernels clamp the last tile, so a
+/// two-token window already decodes the row once instead of twice; one token
+/// is left to `dot_row`, whose unrolled single-row kernel is faster than
+/// tile setup.
+const MULTI_MIN_TOKENS: usize = 2;
+
+/// Most tokens a window can hold and still prefer the register-tile kernels
+/// over the f32 [`lattice`] path on a type both support.
+///
+/// `lattice` decodes a row once for the whole window but writes the expanded
+/// values back to memory (~10x the block bytes, plus group scales); that only
+/// wins once enough tokens reuse the buffer. Grouped MoE windows hold
+/// `chunk / experts` tokens -- 2 at chunk 64, 8 at chunk 256 -- and the
+/// expansion there cost more than the decode it saved (chunk-64 base prefill:
+/// 114 ms/token routed vs 37 per-token). Above this count `lattice`'s single
+/// decode per row starts paying for the writes.
+const MULTI_WINDOW_MAX_TOKENS: usize = 8;
+
 /// Types [`crate::quant::dot_row_q8_act`] has an integer kernel for.
 fn quant_act_type(ty: GgmlType) -> bool {
     matches!(
@@ -404,11 +425,20 @@ impl Qt {
             transpose_token_major(tmp, tokens, rows, out);
             return;
         }
+        // Register-tile fast path for narrow windows: these types all have a
+        // `lattice` plan too, and the lattice branch below used to shadow this
+        // one for every window size, so the tile kernels were unreachable for
+        // exactly the types they support. A narrow window (grouped MoE at
+        // prefill chunk <= 256) decodes a row once into registers and dots the
+        // window's tokens from there, which is the same single decode without
+        // the f32 expansion and its write traffic.
+        let multi_narrow = (MULTI_MIN_TOKENS..=MULTI_WINDOW_MAX_TOKENS).contains(&tokens)
+            && multi_f32_supported(ty);
         // Fast path: decode each row's blocks into the exact per-element
         // lattice plus its group scales once, then dot every token of the
         // chunk against that buffer. Reproduces `dot_row`'s per-output
         // summation order exactly (see [`lattice`]).
-        if lattice::supported(ty) {
+        if lattice::supported(ty) && !multi_narrow {
             let mut deq = lattice::Decoded::new(cols);
             // Grouped calls arrive with a handful of tokens per expert (chunk
             // 64 over 256 experts is ~2), so `rows * tokens` stays far below
@@ -432,7 +462,7 @@ impl Qt {
             transpose_token_major(tmp, tokens, rows, out);
             return;
         }
-        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_f32_supported(ty);
+        let multi = tokens >= MULTI_MIN_TOKENS && multi_f32_supported(ty);
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
             if multi && dot_row_multi(ty, row, xs, cols, slot) {
@@ -442,7 +472,9 @@ impl Qt {
                 *o = dot_row(ty, row, &xs[t * cols..(t + 1) * cols]);
             }
         };
-        if rows * tokens >= 4096 {
+        // Same parallel floor as the lattice branch above: a grouped window is
+        // a whole expert (hundreds of rows) even when it drew two tokens.
+        if rows >= 256 || rows * tokens >= 4096 {
             tmp.par_chunks_mut(tokens)
                 .enumerate()
                 .for_each(|(r, slot)| run(r, slot));
