@@ -83,7 +83,7 @@ wedging the host machine or silently answering wrong.
 | ID | Number needed | State |
 |---|---|---|
 | ON1 | Decode tok/s target on the MSI 3050 host | User has stated 20 tok/s (earlier 25, then 50). **Measured 6.96 tok/s CPU / 8.10 tok/s all-GPU (waves 15-18 + wave 20 re-measure) — not met.** Recorded as target, not a gate. |
-| ON2 | First-token budget for a ~28k-token prompt | Undecided. Prefix cache + batched prefill are the mechanisms; a number must be picked before R4.1 can gate. Prefill measures 4.4-10 tok/s sequential, and chunked prefill is a pessimization, so the mechanism is currently missing. |
+| ON2 | First-token budget for a ~28k-token prompt | Undecided. Prefix cache + batched prefill are the mechanisms; a number must be picked before R4.1 can gate. Prefill measures 4.4-10 tok/s sequential. Chunked prefill **is** a win at 12 threads (chunk 256 is 1.28x chunk 64, bit-exact) but a **loss at the serve's 6 threads** (chunk 256 is 0.74-0.93x chunk 64), so the serve keeps chunk 64 and the mechanism is real but small. |
 | ON3 | Sustained-soak duration for R7.2 | **Still undecided.** 30 min chosen by the owner. Wave 21 got **14.3 min of continuous exclusive-serve sampling** (two segments: 5.7 min, then 8.6 min after an external kill), 27 samples, `Anonymous` flat at 2.44-2.79 GiB — **no leak, but no 30-min run either**. Wave 20 reached 3.7 min. See R7 evidence. |
 
 ## Evidence (recorded outcomes, newest first)
@@ -237,6 +237,77 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   across idle/busy transitions, and `grep -c 'request failed'` stayed **0**. Bounded-RSS over a
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
+
+### 2026-12-15 — wave 26: Q6_K repack2 default ON, hc mix tail parallel, prefill chunk verdict at the serve thread count (`26e20b7`, no commits)
+
+Host/arm for every 3050 number below is unchanged (`qwen4 … --expert-cache-mb 0`, DeltaNet 1536 MiB
++ `SPILE_CUDA_ATTN_MB=1024` + CUDA head 768 MiB, `RAYON_NUM_THREADS=6`, `SPILE_KV=f16`); kernel
+numbers are the 5060 boxes in `spile-lanes27/laneA/evidence.md`. Lane evidence:
+`spile-lanes27/laneC/evidence.md` (decode/glue), `spile-lanes28/laneC/evidence.md` (this window).
+
+- **R2.1 / R3.1 — decode, two arms, unchanged by this wave.** Default (repack on): **10.70 tok/s
+  bit-exact**. `SPILE_QUANT_ACT=1`: **11.96 tok/s**, ids **drift** (first divergence token ~11-33).
+  llama.cpp reference on the same host: 12.62 tok/s. Both numbers are wave25 measurements that
+  wave26's two changes (repack2, mix tail) leave intact on their own arms.
+- **R2.2 / R3.3 — Q6_K `repack2` shipped ON by default, bit-exact, 1.76x on the projection.**
+  The pack stores `d*q` as one product record (258 B per 256-value superblock vs 210 for the
+  wave-25 repack), which removes the per-superblock scale multiply. Interleaved 3-round kernel
+  bench, min of the reversed rounds: proj 12288x2048 **162.1 -> 92.1 us (1.76x** vs packed,
+  1.14x vs wave-25), `ssm_out` 2048x4096 **59.6 -> 29.4 us (2.02x)**, ids and
+  `state_roundtrip_bits` identical on every arm. Costs +23% bytes on Q6_K delta tensors only.
+  The >=2.5x proj target is **NOT met**; what is left is the 6-bit unpack plus the `(p*q)*x` pair
+  that bit-identity pins in place.
+- **R2.1 — hc `mix_tail` parallelised over the output index (bit-exact, -0.83 ms/token).** One
+  shared helper replaces the two hand-written serial tails; each element still accumulates over
+  `s` in `0..hc_count` order then scales by `inv`, so every value is identical. `mix_tail`
+  **25.3 -> 15.3 us/call** x 82 calls = **-0.82 ms/token** (attn.mix 7.70 -> 7.31), ids identical,
+  29 ids printed before and after. A parallel *per-stream norm* was measured and **rejected**:
+  28.3 us/call against 10.6 us serial.
+- **R4.1 / ON2 — chunked prefill, chunk 256 vs 64, at 12 threads (wave-26 measurement).**
+  512-token prefill, `SPILE_PREFILL_CHUNK` set, ids compared exactly:
+
+  | chunk | prefill tok/s | ids |
+  |---|---|---|
+  | 64 | 8.83 | baseline |
+  | 256 | **11.28 (1.28x)** | identical |
+  | 256 + `SPILE_QUANT_ACT=1` | 12.80 | **drift** |
+
+  GPU (CUDA delta) prefill arm: **1.25x** the CPU arm. Grouped prefill
+  (`SPILE_PREFILL_GROUPED=1`) was **slower** and stays off.
+- **R4.1 / ON2 — the same comparison at the thread count serve actually runs (RAYON 6), measured
+  this window: 64 wins, so the default is unchanged.** 512 tokens (`~/spile-laneB/ids512.txt`),
+  `spile-w26e`, two interleaved rounds with the order reversed (64,256,512 then 512,256,64),
+  metric = the binary's own `512 positions in S s (X tok/s)` line:
+
+  | chunk | round A | round B | ids vs 64 |
+  |---|---|---|---|
+  | 64 | **38.63 s / 13.26 tok/s** | **48.58 s / 10.54 tok/s** | baseline |
+  | 256 | 52.29 s / 9.79 tok/s | 52.23 s / 9.80 tok/s | **identical** (513 ids) |
+  | 512 | 55.41 s / 9.24 tok/s | 55.39 s / 9.24 tok/s | **identical** (513 ids) |
+
+  Chunk 256 is **0.74x** of 64 in round A and **0.93x** in round B (means 9.80 vs 11.90), i.e.
+  the 1.28x win at 12 threads **does not transfer** to 6 threads — 64 is the serve default for a
+  reason. All three chunk sizes produce the same 512 prompt ids *and* the same generated token,
+  so chunk size changes speed only, never outputs. `scripts/serve-msi.sh` keeps
+  `SPILE_PREFILL_CHUNK=${SPILE_PREFILL_CHUNK:-64}`; the absolute 64-arm numbers are ~4 tok/s
+  apart across rounds (box load), which is why the verdict is taken from the within-round pairs.
+- **R3.4 — serve knob.** `scripts/serve-msi.sh` forwards `SPILE_QUANT_ACT=${SPILE_QUANT_ACT:-}`
+  to the engine (empty = engine default = off), so the drifting arm is reachable but never
+  implicit. `bash -n` clean.
+- **Remaining decode levers, ranked by the same profile** (not attempted this wave): (1)
+  `tensor.rs` / `Qt::matvec_rows` skipping `Q8Act::quantize` when `out.len() < 128` — `apply_inj`
+  goes 6.6 -> **32.7 us/call** under quant-act purely to feed 4 rows, worth **+2.1 ms/token** on
+  the opt-in arm; (2) the `head` phase, **10.1 ms/token (10% of decode)** — `hc::mix` + the
+  output matvec + a 600 KB `vec![0.0; vocab]` zeroed every token; (3) the two Q8_0 hc
+  projections, 13.9 ms/token, which need `matvec_rows` to stop paying a full 8192-element
+  activation quantize.
+- **UNVERIFIED, stated as such.** (a) The serve-thread chunk verdict above is a 2-round,
+  one-binary measurement on a shared box: absolute tok/s moved 13.26 -> 10.54 for the *same*
+  chunk 64, so treat "64 > 256 at 6 threads" as settled in direction but not in magnitude.
+  (b) End-to-end decode with repack2 alone (no separate arm vs wave 25) was **not** re-measured;
+  the 1.76x/2.02x are kernel numbers plus a bit-exactness check. (c) Prefill ids were compared
+  chunk-vs-chunk, not against the unchunked sequential arm (a 512-token sequential run is
+  ~2 min at 4.4 tok/s and did not fit the window).
 
 ### 2026-12-15 — waves 24-25: GPU delta repack + q8 activations (`99de284`, no commits)
 

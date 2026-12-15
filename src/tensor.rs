@@ -17,6 +17,18 @@ fn quant_act_on() -> bool {
     *ON.get_or_init(|| std::env::var("SPILE_QUANT_ACT").as_deref() == Ok("1"))
 }
 
+/// Fewest output rows a window needs before the once-per-window activation
+/// quantization is worth paying.
+///
+/// `Q8Act::quantize` is scalar and allocates two vectors: ~26 us for an
+/// 8192-wide activation, versus ~1.6 us for one f32 row dot. The int8 kernels
+/// only save a fraction of a row dot per row, so a handful of rows is a large
+/// net loss -- the 4-row hyper-connection inject was 5x slower with
+/// `SPILE_QUANT_ACT=1` (6.6 -> 32.7 us/call). Windows below this floor take the
+/// plain f32 `dot_row` path, which also keeps their results bit-identical to
+/// the flag-off build instead of drifting.
+const MIN_QUANT_ACT_ROWS: usize = 128;
+
 /// Types [`crate::quant::dot_row_q8_act`] has an integer kernel for.
 fn quant_act_type(ty: GgmlType) -> bool {
     matches!(
@@ -240,8 +252,10 @@ impl Qt {
         // Env-gated fast path: quantize the activation once for the whole
         // matvec and run the int8 kernels. The quantization cost is amortized
         // over every row, and the numbers drift by the 8-bit rounding of `x`
-        // (see `quant::Q8Act`), which is why it is off by default.
-        if quant_act_on() && quant_act_type(ty) {
+        // (see `quant::Q8Act`), which is why it is off by default. Narrow
+        // windows (the hyper-connection inject is 4 rows over 8192 columns)
+        // cannot amortize it, so they stay on the f32 path below.
+        if quant_act_on() && quant_act_type(ty) && out.len() >= MIN_QUANT_ACT_ROWS {
             let act = Q8Act::quantize(x);
             let dot = |r: usize| {
                 let row = &data[(start + r) * row_bytes..(start + r + 1) * row_bytes];
@@ -343,8 +357,12 @@ impl Qt {
         // once, then every row dots all of them with the int8 kernels. Unlike
         // the `lattice` path below this re-reads each row's grid/packed bytes
         // per token, so it only pays off when the integer dot's extra
-        // throughput beats the once-per-row decode.
-        if quant_act_on() && quant_act_type(ty) {
+        // throughput beats the once-per-row decode, and when there are enough
+        // rows to amortize the per-token quantization (see
+        // [`MIN_QUANT_ACT_ROWS`]). Grouped MoE windows hand this a whole
+        // expert (hundreds of rows) per expert, however few tokens that expert
+        // drew, so they clear the floor.
+        if quant_act_on() && quant_act_type(ty) && rows >= MIN_QUANT_ACT_ROWS {
             let acts: Vec<Q8Act> = (0..tokens)
                 .map(|t| Q8Act::quantize(&xs[t * cols..(t + 1) * cols]))
                 .collect();
@@ -1012,6 +1030,33 @@ mod tests {
         let mut out = [0.0; 3];
         w.row(1, &mut out);
         assert_eq!(out, [4.0, 5.0, 6.0]);
+    }
+
+    /// A narrow window must not pay for a quantized activation: with fewer
+    /// rows than [`MIN_QUANT_ACT_ROWS`] `matvec_rows` has to produce exactly
+    /// what the f32 `dot_row` loop produces, so `SPILE_QUANT_ACT=1` cannot
+    /// regress (or drift) the hyper-connection inject again. The gate holds
+    /// whether or not the flag is set in this process' environment.
+    #[test]
+    fn narrow_matvec_matches_the_f32_dot_row_loop() {
+        // Two Q8_0 rows (d = 1.0, q = 1..=32) and an activation whose values
+        // are not multiples of the block scale, so an int8 activation would
+        // visibly drift if the quantized path ran.
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            data.extend_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+            for i in 1..=32i8 {
+                data.push(i as u8);
+            }
+        }
+        let w = Qt::from_parts(GgmlType::Q8_0, 2, 32, data.clone()).unwrap();
+        let x: Vec<f32> = (0..32).map(|i| 0.1 + i as f32 * 0.037).collect();
+        let mut out = [0.0f32; 2];
+        w.matvec_rows(0, &x, &mut out);
+        let want: Vec<f32> = (0..2)
+            .map(|r| dot_row(GgmlType::Q8_0, &data[r * 34..(r + 1) * 34], &x))
+            .collect();
+        assert_eq!(out, want[..], "narrow matvec left the f32 dot_row path");
     }
 
     #[test]

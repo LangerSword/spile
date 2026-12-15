@@ -10,6 +10,12 @@
 # SPILE_QUANT_ACT (empty/off by default): pass-through to the engine's
 # int8-quantized-activation dots for the Q8_0/Q6_K/Q5_K matvecs. Numerics drift
 # (token-level ids can diverge); set =1 to opt in. Default leaves it unset.
+# SPILE_PREFILL_CHUNK (64): batched-prefill step. Measured at this script's own
+# serve thread count (6) on a 512-token prefill, spile-w26e, two interleaved
+# rounds with the order reversed: chunk 64 = 13.26 / 10.54 tok/s, 256 =
+# 9.79 / 9.80, 512 = 9.24 / 9.24 — 64 wins and all three are bit-exact (same
+# 513 ids). The 1.28x chunk-256 win measured at 12 threads does not transfer,
+# so 64 stays the default; override only with your own measurement.
 set -eu
 
 cd "$(dirname "$0")/.."
