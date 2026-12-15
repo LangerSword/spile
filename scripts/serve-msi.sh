@@ -10,6 +10,10 @@
 # SPILE_QUANT_ACT (empty/off by default): pass-through to the engine's
 # int8-quantized-activation dots for the Q8_0/Q6_K/Q5_K matvecs. Numerics drift
 # (token-level ids can diverge); set =1 to opt in. Default leaves it unset.
+# SPILE_SERVE_CACHE_MB (0): expert cache for serve. Measured on the 3050
+# (2026-12-16, same box/binary, interleaved): serve decode with the engine's
+# 1024 MiB default was 7.1-7.8 tok/s vs 9.1-9.3 tok/s at 0 — the cache costs
+# ~20% decode on this box (same direction as the wave-13 sweep). Default 0.
 # SPILE_PREFILL_CHUNK (64): batched-prefill step. Measured at this script's own
 # serve thread count (6) on a 512-token prefill, spile-w26e, two interleaved
 # rounds with the order reversed: chunk 64 = 13.26 / 10.54 tok/s, 256 =
@@ -43,7 +47,7 @@ echo "starting spile serve on $REMOTE_HOST..."
 ssh -F "$SSH_CFG" "$REMOTE_HOST" "
 set -eu
 mkdir -p ~/.cache/spile-bench
-setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-6} SPILE_QUANT_ACT=${SPILE_QUANT_ACT:-} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_SERVE_MAX_SECS=${SPILE_SERVE_MAX_SECS:-3600} SPILE_PREFILL_CHUNK=${SPILE_PREFILL_CHUNK:-64} SPILE_CUDA_DELTA_MB=$CUD SPILE_CUDA_MB=${SPIKE_CUDA_HEAD_MB:-768} ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX > '$LOG' 2>&1 < /dev/null &
+setsid nohup nice -n 10 env LD_LIBRARY_PATH=/opt/cuda/lib64 SPILE_KV=f16 RAYON_NUM_THREADS=${SPILE_THREADS:-6} SPILE_QUANT_ACT=${SPILE_QUANT_ACT:-} SPILE_PREFIX_MIN=${SPILE_PREFIX_MIN:-1024} SPILE_SERVE_MAX_SECS=${SPILE_SERVE_MAX_SECS:-3600} SPILE_PREFILL_CHUNK=${SPILE_PREFILL_CHUNK:-64} SPILE_CUDA_DELTA_MB=$CUD SPILE_CUDA_MB=${SPIKE_CUDA_HEAD_MB:-768} ~/.cache/spile-bench/spile-serve serve '$MODEL' --host 0.0.0.0 --port $PORT --ctx $CTX --expert-cache-mb ${SPILE_SERVE_CACHE_MB:-0} > '$LOG' 2>&1 < /dev/null &
 echo \$! > ~/.cache/spile-bench/spile-serve.pid
 for i in \$(seq 1 60); do
   curl -fsS http://127.0.0.1:$PORT/health >/dev/null 2>&1 && break

@@ -299,6 +299,28 @@ bullet. Lane evidence: `spile-lanes29/laneC/evidence.md` (serve path, this lane)
   9-13 ms head split are the sibling lanes' measurements, quoted with their numbers, not re-run
   here.
 
+### 2026-12-16 — wave 28: Q6RP2 default OFF (e2e wash), prefill quant-act 1.23x at 6T, serve expert cache 1024→0 (+22% serve decode) (`e00bba4` + serve script edit)
+
+- **R2.1 — Q6_K repack2 default flipped OFF.** Interleaved 3050 A/B (run B, n=40, load logged):
+  ON 6.67 vs OFF 6.62 tok/s (+0.8%), attn.compute 32.31 vs 33.12 ms (−2.4%) — both inside spread;
+  wave 26's own A/B was 9.47 vs 9.61 the other way. Two vehicles, two binaries: no e2e gain,
+  only the +23% Q6_K weight traffic is reproducible. `q6rp2_on()` now requires
+  `SPILE_DELTA_Q6RP2=1|on`. 23/23 cuda_delta HW tests pass with the flip.
+- **R2.1 — serve expert cache: 1024 MiB default → 0 (+22% serve decode).** Same box/binary
+  interleaved, `/completion` n=48 predicted_per_second: with `--expert-cache-mb 1024`
+  **7.08/7.65/7.82** then 7.53/7.55/7.49; with `--expert-cache-mb 0` **9.32/9.34/9.26** then
+  9.12/9.07/9.14. `scripts/serve-msi.sh` now passes `--expert-cache-mb ${SPILE_SERVE_CACHE_MB:-0}`;
+  after redeploy the script's own live completion read **9.35 tok/s**. This closes the wave-27
+  serve-vs-CLI gap (CLI band repack-on 8.6-10.7): the 13-30% gap was the expert cache.
+- **R4.1 — prefill quant-act at 6 threads: 1.23x** (base 10.24/10.43/10.51 → qact 12.72/12.74/12.81
+  tok/s, 512 ids, chunk 64, ids byte-identical on this prompt). Below the 12T 1.45x — does not
+  fully transfer. `matmul_rows_scratch_acts` added (tensor.rs) + grouped_routed quantizes chunk
+  activations once (moe.rs) — bit-exact, no measurable extra gain (~0.03 ms/token).
+  Profile at 6T: attn.compute 24.2 (delta 9.47 + full 14.68), moe.compute 51.4 (route 5.5 +
+  routed 45.7); with qact moe 45.0 (gate_up 30.8→21.7, down 16.1→13.4).
+- **Instrumentation gap:** `attn.delta`/`attn.full` are only filled by the chunk path
+  (block.rs ~1136); decode's attn.compute has no kind split yet.
+
 ### 2026-12-15 — wave 26: Q6_K repack2 default ON, hc mix tail parallel, prefill chunk verdict at the serve thread count (`26e20b7`, no commits)
 
 Host/arm for every 3050 number below is unchanged (`qwen4 … --expert-cache-mb 0`, DeltaNet 1536 MiB
