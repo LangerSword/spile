@@ -5,7 +5,10 @@ use std::sync::Arc;
 use memmap2::Mmap;
 use rayon::prelude::*;
 
-use crate::quant::{dequantize, dot_row, dot_row_q8_act, GgmlType, Q8Act};
+use crate::quant::{
+    dequantize, dot_row, dot_row_multi, dot_row_q8_act, dot_row_q8_act_multi, multi_f32_supported,
+    multi_q8_act_supported, ActSel, GgmlType, Q8Act, MULTI_ACT_MIN_TOKENS,
+};
 
 /// `SPILE_QUANT_ACT=1` swaps the f32 activation dots for the int8
 /// (`Q8_0` activation x quantized weights) kernels where a type has one.
@@ -366,8 +369,24 @@ impl Qt {
             let acts: Vec<Q8Act> = (0..tokens)
                 .map(|t| Q8Act::quantize(&xs[t * cols..(t + 1) * cols]))
                 .collect();
+            // Decode-once/dot-N: one row's blocks are decoded once and dotted
+            // against the whole chunk (bit-exact with the per-token loop).
+            let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
             let run = |r: usize, slot: &mut [f32]| {
                 let row = &window[r * row_bytes..(r + 1) * row_bytes];
+                if multi
+                    && dot_row_q8_act_multi(
+                        ty,
+                        row,
+                        ActSel {
+                            acts: &acts,
+                            order: None,
+                        },
+                        slot,
+                    )
+                {
+                    return;
+                }
                 for (t, o) in slot.iter_mut().enumerate() {
                     *o = dot_row_q8_act(ty, row, &acts[t])
                         .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
@@ -413,8 +432,12 @@ impl Qt {
             transpose_token_major(tmp, tokens, rows, out);
             return;
         }
+        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_f32_supported(ty);
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
+            if multi && dot_row_multi(ty, row, xs, cols, slot) {
+                return;
+            }
             for (t, o) in slot.iter_mut().enumerate() {
                 *o = dot_row(ty, row, &xs[t * cols..(t + 1) * cols]);
             }
@@ -495,8 +518,14 @@ impl Qt {
         scratch.clear();
         scratch.resize(rows * tokens, 0.0);
         let tmp = &mut scratch[..rows * tokens];
+        // Decode-once/dot-N over the window's tokens: the row is decoded once
+        // and dotted against every activation, bit-exact with the loop below.
+        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
+            if multi && dot_row_q8_act_multi(ty, row, ActSel { acts, order: None }, slot) {
+                return;
+            }
             for (t, o) in slot.iter_mut().enumerate() {
                 *o = dot_row_q8_act(ty, row, &acts[t])
                     .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
@@ -562,8 +591,24 @@ impl Qt {
         scratch.clear();
         scratch.resize(rows * tokens, 0.0);
         let tmp = &mut scratch[..rows * tokens];
+        // Decode-once/dot-N, activation looked up through `order` so a grouped
+        // expert window dots its gathered rows in one pass over the weights.
+        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
+            if multi
+                && dot_row_q8_act_multi(
+                    ty,
+                    row,
+                    ActSel {
+                        acts,
+                        order: Some(order),
+                    },
+                    slot,
+                )
+            {
+                return;
+            }
             for (t, o) in slot.iter_mut().enumerate() {
                 *o = dot_row_q8_act(ty, row, &acts[order[t]])
                     .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));

@@ -269,6 +269,102 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// The GQA sharing pattern of one layer: `group = n_heads / n_kv_heads` query
+/// heads read the same `hd`-wide slice of a KV row, `kv_row = n_kv_heads * hd`
+/// apart.
+#[derive(Clone, Copy)]
+struct Gqa {
+    kv_row: usize,
+    hd: usize,
+    group: usize,
+    scale: f32,
+}
+
+/// Scratch for [`Gqa::core`]: `group * keys` scores laid out head-major, and one
+/// decoded cache row (`hd` wide) that every K and every V read converts into.
+struct GqaBufs<'a> {
+    scores: &'a mut [f32],
+    row: &'a mut [f32],
+}
+
+impl Gqa {
+    /// Scores, softmax and value aggregation for one token, kv-head-outer:
+    /// each selected K and V cache row is decoded **once per KV head** and the
+    /// decoded slice is then reused by the `group` query heads that share it.
+    ///
+    /// A per-query-head loop would decode every cache row `group` times (the
+    /// f16 cache is the whole reason a decode exists), so the outer loop here
+    /// is the KV head and the group's heads run inside it. What does *not*
+    /// move is per head the arithmetic: each score is still `dot(qh, krow)` on
+    /// the same decoded bytes, each softmax still runs over that head's score
+    /// sequence in key order, and each output element still sees its `p * v`
+    /// additions in key order (the V pass walks keys outermost and touches one
+    /// output element per key per head, exactly like the per-head loop did).
+    /// Only the *interleaving* between heads changes, and heads share no
+    /// arithmetic - disjoint outputs, disjoint score rows - so the result is
+    /// bit-identical to the per-head loop.
+    ///
+    /// `scores` must be `group * keys.len()` long, `row` `hd` long, and `out`
+    /// (`n_heads * hd` long) zeroed. `gates` is empty when the projection has
+    /// no gate rows.
+    fn core(
+        &self,
+        cache: &AttnCache,
+        q: &[f32],
+        keys: &[usize],
+        gates: &[f32],
+        out: &mut [f32],
+        bufs: &mut GqaBufs<'_>,
+    ) {
+        let (hd, group, kv_row, scale) = (self.hd, self.group, self.kv_row, self.scale);
+        let n = keys.len();
+        if n == 0 {
+            // No visible keys: every output stays zero and the gate is a no-op
+            // on zero, so there is nothing to do.
+            return;
+        }
+        let GqaBufs { scores, row } = bufs;
+        for g in 0..kv_row / hd {
+            let kbase = g * hd;
+            let h0 = g * group;
+            let qg = &q[h0 * hd..(h0 + group) * hd];
+            // K: decode each selected row once, then the group's dots on it.
+            // Across heads the dots are independent, so this also keeps
+            // several accumulate chains in flight instead of one.
+            for (i, &t) in keys.iter().enumerate() {
+                let krow = cache.k.read(t * kv_row + kbase, &mut row[..hd]);
+                for (j, qh) in qg.chunks_exact(hd).enumerate() {
+                    scores[j * n + i] = dot(qh, krow) * scale;
+                }
+            }
+            for head_scores in scores.chunks_exact_mut(n) {
+                softmax(head_scores);
+            }
+            // V: decode each selected row once and fold it into the group's
+            // outputs, key by key, so each output element's additions land in
+            // the same order as before.
+            let og = &mut out[h0 * hd..(h0 + group) * hd];
+            for (i, &t) in keys.iter().enumerate() {
+                let vrow = cache.v.read(t * kv_row + kbase, &mut row[..hd]);
+                for (j, oh) in og.chunks_exact_mut(hd).enumerate() {
+                    let p = scores[j * n + i];
+                    for (o, val) in oh.iter_mut().zip(vrow) {
+                        *o += p * val;
+                    }
+                }
+            }
+            if !gates.is_empty() {
+                let gg = &gates[h0 * hd..(h0 + group) * hd];
+                for (oh, gh) in og.chunks_exact_mut(hd).zip(gg.chunks_exact(hd)) {
+                    for (o, gv) in oh.iter_mut().zip(gh) {
+                        *o *= sigmoid(*gv);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `1 / (1 + e^-x)`, the gate applied to each head's output.
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -503,30 +599,28 @@ pub fn forward(
     // GQA attention over the selected keys (all of them at or before `pos`, so
     // the causal mask is already enforced by the selection range), f32 softmax,
     // value aggregation, then the gate.
-    let group = cfg.n_heads / cfg.n_kv_heads;
-    let scale = 1.0 / (hd as f32).sqrt();
+    let gqa = Gqa {
+        kv_row,
+        hd,
+        group: cfg.n_heads / cfg.n_kv_heads,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
     out.clear();
     out.resize(q_row, 0.0);
     scores.clear();
-    scores.resize(selected.len(), 0.0);
-    for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
-        let kbase = (h / group) * hd;
-        for (s, &t) in scores.iter_mut().zip(&selected) {
-            *s = dot(qh, cache.k.read(t * kv_row + kbase, &mut k[..hd])) * scale;
-        }
-        softmax(&mut scores);
-        for (&p, &t) in scores.iter().zip(&selected) {
-            let vb = cache.v.read(t * kv_row + kbase, &mut v[..hd]);
-            for (o, val) in oh.iter_mut().zip(vb) {
-                *o += p * val;
-            }
-        }
-        if has_gate {
-            for (o, g) in oh.iter_mut().zip(&gate_buf[h * hd..(h + 1) * hd]) {
-                *o *= sigmoid(*g);
-            }
-        }
-    }
+    scores.resize(gqa.group * selected.len(), 0.0);
+    let gates = if has_gate { &gate_buf[..] } else { &[][..] };
+    gqa.core(
+        cache,
+        &q,
+        &selected,
+        gates,
+        &mut out,
+        &mut GqaBufs {
+            scores: &mut scores,
+            row: &mut k[..hd],
+        },
+    );
 
     let mut y = vec![0.0f32; cfg.hidden];
     if let Some(t) = stage.take() {
@@ -732,13 +826,18 @@ pub fn forward_chunk(
 
     // 4. GQA attention over each token's selected keys, then the gate. The
     //    selection only holds keys at or before the token's position.
-    let group = cfg.n_heads / cfg.n_kv_heads;
-    let scale = 1.0 / (hd as f32).sqrt();
+    let gqa = Gqa {
+        kv_row,
+        hd,
+        group: cfg.n_heads / cfg.n_kv_heads,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
     // Each token of the chunk is an independent job: it owns its output row and
-    // reads only cache rows at or before its own position. Inside a token every
-    // head still runs the same statements on the same values in the same order
-    // as [`forward`], so the arithmetic is unchanged bit for bit - the only
-    // difference is that different rows now run on different threads.
+    // reads only cache rows at or before its own position. Inside a token the
+    // core is `forward`'s own [`Gqa::core`] (kv-head-outer, one decode per KV
+    // head instead of one per query head), so the arithmetic is unchanged bit
+    // for bit - the only difference is that different rows now run on different
+    // threads.
     let cache_ro: &AttnCache = &*cache;
     let mut out_all = vec![0.0f32; tokens * q_row];
     out_all
@@ -752,31 +851,20 @@ pub fn forward_chunk(
             } else {
                 &[][..]
             };
-            // One head of a K or V row, the scratch `read` converts into.
-            let mut krow = vec![0.0f32; hd];
-            let mut vrow = vec![0.0f32; hd];
-            let mut scores = vec![0.0f32; sel.len()];
-            for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
-                let kbase = (h / group) * hd;
-                for (s, &key_pos) in scores.iter_mut().zip(sel) {
-                    *s = dot(
-                        qh,
-                        cache_ro.k.read(key_pos * kv_row + kbase, &mut krow[..hd]),
-                    ) * scale;
-                }
-                softmax(&mut scores);
-                for (&p, &key_pos) in scores.iter().zip(sel) {
-                    let vb = cache_ro.v.read(key_pos * kv_row + kbase, &mut vrow[..hd]);
-                    for (o, val) in oh.iter_mut().zip(vb) {
-                        *o += p * val;
-                    }
-                }
-                if has_gate {
-                    for (o, g) in oh.iter_mut().zip(&gates[h * hd..(h + 1) * hd]) {
-                        *o *= sigmoid(*g);
-                    }
-                }
-            }
+            // Per-job scratch: the group's score rows and one decoded cache row.
+            let mut scores = vec![0.0f32; gqa.group * sel.len()];
+            let mut row = vec![0.0f32; hd];
+            gqa.core(
+                cache_ro,
+                q,
+                sel,
+                gates,
+                out,
+                &mut GqaBufs {
+                    scores: &mut scores,
+                    row: &mut row,
+                },
+            );
         });
     SCRATCH.with(|c| {
         let mut s = c.borrow_mut();
@@ -1170,5 +1258,109 @@ mod tests {
         assert_eq!(cache.k.len(), 4 * cfg.n_kv_heads * cfg.head_dim);
         assert_eq!(cache.v.len(), 4 * cfg.n_kv_heads * cfg.head_dim);
         assert_eq!(cache.idx_k.len(), 4 * cfg.indexer_key_dim);
+    }
+
+    /// The GQA core as it was before the kv-head-outer rewrite: one query head
+    /// at a time, decoding every selected K and V row again for each head.
+    /// [`Gqa::core`] has to reproduce this bit for bit for any `group`.
+    #[allow(clippy::too_many_arguments)]
+    fn per_head_reference(
+        cache: &AttnCache,
+        q: &[f32],
+        keys: &[usize],
+        gates: &[f32],
+        group: usize,
+        hd: usize,
+        kv_row: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; q.len()];
+        let mut scores = vec![0.0f32; keys.len()];
+        let mut krow = vec![0.0f32; hd];
+        let mut vrow = vec![0.0f32; hd];
+        for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
+            let kbase = (h / group) * hd;
+            for (s, &t) in scores.iter_mut().zip(keys) {
+                *s = dot(qh, cache.k.read(t * kv_row + kbase, &mut krow[..hd])) * scale;
+            }
+            softmax(&mut scores);
+            for (&p, &t) in scores.iter().zip(keys) {
+                let vb = cache.v.read(t * kv_row + kbase, &mut vrow[..hd]);
+                for (o, val) in oh.iter_mut().zip(vb) {
+                    *o += p * val;
+                }
+            }
+            if !gates.is_empty() {
+                for (o, g) in oh.iter_mut().zip(&gates[h * hd..(h + 1) * hd]) {
+                    *o *= sigmoid(*g);
+                }
+            }
+        }
+        out
+    }
+
+    /// Two KV heads, `group` heads each, several keys, both cache types: the
+    /// kv-head-outer core must equal the per-head loop exactly, and swapping
+    /// which KV head a group reads must show up (a single KV head would hide
+    /// a mis-mapped `kbase`).
+    #[test]
+    fn kv_head_outer_core_is_bit_identical_to_the_per_head_loop() {
+        let mut cfg = cfg();
+        cfg.n_kv_heads = 2;
+        cfg.compress_ratios = vec![0];
+        let hd = cfg.head_dim;
+        let kv_row = cfg.n_kv_heads * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        for group in 1..=3 {
+            cfg.n_heads = cfg.n_kv_heads * group;
+            let q_row = cfg.n_heads * hd;
+            for half in [false, true] {
+                let mut cache = AttnCache::for_layer(&cfg, 6, 0, half);
+                // Deterministic pseudo-random K/V rows, distinct per position and
+                // per KV head, so a swapped or reused row cannot pass unnoticed.
+                for pos in 0..5 {
+                    let row: Vec<f32> = (0..kv_row)
+                        .map(|j| (((pos * 5 + j * 7) % 13) as f32 - 6.0) / 3.0)
+                        .collect();
+                    cache.k.put(pos * kv_row, &row);
+                    let row: Vec<f32> = (0..kv_row)
+                        .map(|j| (((pos * 3 + j * 11) % 17) as f32 - 8.0) / 4.0)
+                        .collect();
+                    cache.v.put(pos * kv_row, &row);
+                }
+                let q: Vec<f32> = (0..q_row)
+                    .map(|i| (((i * 5 + 3) % 19) as f32 - 9.0) / 5.0)
+                    .collect();
+                let gates: Vec<f32> = (0..q_row).map(|i| (i as f32 - 3.0) / 7.0).collect();
+                for keys in [vec![0usize], vec![0, 1, 2, 3, 4], vec![4, 2, 0]] {
+                    for use_gates in [false, true] {
+                        let gates = if use_gates { &gates[..] } else { &[][..] };
+                        let want =
+                            per_head_reference(&cache, &q, &keys, gates, group, hd, kv_row, scale);
+                        let mut got = vec![0.0f32; q_row];
+                        let mut scores = vec![0.0f32; group * keys.len()];
+                        let mut row = vec![0.0f32; hd];
+                        Gqa {
+                            kv_row,
+                            hd,
+                            group,
+                            scale,
+                        }
+                        .core(
+                            &cache,
+                            &q,
+                            &keys,
+                            gates,
+                            &mut got,
+                            &mut GqaBufs {
+                                scores: &mut scores,
+                                row: &mut row,
+                            },
+                        );
+                        assert_eq!(got, want, "group {group} half {half} keys {keys:?}");
+                    }
+                }
+            }
+        }
     }
 }

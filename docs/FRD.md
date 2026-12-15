@@ -238,6 +238,28 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 32: decode-once→dot-N multi-activation kernels (quant.rs, bit-exact) wired into `Qt::matmul_rows`; kv-head-outer GQA core; qact prefill 14.8→15.8 tok/s (+7%), base unchanged
+
+- **Multi-activation row dots** (`src/quant.rs` +795): six AVX2 kernels `multi_{q8_act,f32}_{q8_0,iq3_xxs,iq4_xs}` behind
+  `dot_row_q8_act_multi(ty, row, ActSel, out)` / `dot_row_multi(...)`: one weight group operand (widened quants,
+  grid words + psignb masks, codebook slices, pre-scaled vectors) decoded **once** and dotted against
+  `MULTI_TILE=4` activations; per-token accumulator/combine order equals the single-token kernel → `to_bits()`
+  equality (test `multi_act_row_kernels_match_single_token_bits`, 3 types × 1/3/7 blocks × tokens 1..9, Q8Act +
+  f32 + order). Declines when SPILE_AVX512=1 (different lane width). Wired transparently at the 4 `tensor.rs`
+  matmul sites when `tokens >= 4` (per-token loop stays fallback). Kernel bench (2048×64, 64 acts):
+  Q8_0 1.4–2.1×, IQ3_XXS 1.8–2.0×, IQ4_XS 1.2–1.7×; 38–48 GMAC/s int8. Q5_K/Q6_K multi kernels + AVX-512
+  variants not done. Note `matmul_rows` is only on the quant-act path for these types — the base f32 path
+  still uses lattice/dot_row loops, hence base unchanged.
+- **kv-head-outer GQA core** (`src/qwen4/attention.rs`): new `Gqa::core` used by both `forward` and
+  `forward_chunk`; each K/V cache row f16-decoded once per kv group (was once per query head, 8× at group 8);
+  same dot/softmax/p·v order → bit-identical (`kv_head_outer_core_is_bit_identical_to_the_per_head_loop`
+  covers group 1–3, f16+f32 caches, reordered keys). attn.core 895.9 → 642.0 µs/call (−28%), attn.full
+  12.9 → 12.4 ms/tok in isolation — prefill e2e inside noise (decode was not the binding constraint).
+- **E2E 512-token prefill, 3050, chunk 64, 6T, interleaved ×2** (w31 → w32): base 12.29/11.67 → 11.84/11.76
+  (noise); `SPILE_QUANT_ACT=1` 14.86/14.71 → **15.85/15.73 tok/s (+7%)**; qact per-stage moe.compute
+  30.1–30.5 → 29.4–29.5, attn.full 8.6 → 7.25, attn.mix 6.6 → 5.5. Ids md5 identical old vs new in both
+  arms (`bbe42afc2a` base, `18cddd26e7` qact).
+
 ### 2026-12-16 — wave 31: prefill CPU attention row-parallel (attn.full 23.9→13.3 ms, prefill 10.7→11.8 tok/s, bit-exact); MoE grouped-order hoist + hc scratch reuse (both below bar); grouped MoE still a tie at chunk 64
 
 - **wave 31 — `attention::forward_chunk` core now one chunk row per rayon job**
