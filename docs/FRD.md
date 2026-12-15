@@ -238,6 +238,24 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 33: AVX-512/VNNI multi-act kernels (opt-in, e2e flat — default stays AVX2); CUDA DeltaNet profile: graph already on, upd+gate occupancy-bound, Q5_K upload fallback is 4.3 ms/token
+
+- **AVX-512/VNNI multi-act kernels** in `quant.rs` (+663, opt-in `SPILE_MULTI_AVX512=1` / `=all`; default
+  stays AVX2): `multi_q8_act_{q8_0,iq3_xxs,iq4_xs}_avx512` (512-bit `vpdpbusd`, 2 groups/iter, halves split
+  before float math) and `multi_f32_{q8_0,iq4_xs}_avx512`; bit-exact test
+  `multi_act_avx512_matches_single_token_bits`. Kernel bench (64 acts, 1T, GMAC/s): Q8_0 q8act 44.8→52.3
+  (+17%), IQ4_XS 46.7→51.6 (+9%), IQ3_XXS 36.6→27.9 (**−24%**, no 512-bit vpsignb); f32 Q8_0 −2%, IQ4_XS
+  −12%. E2E 3050 prefill chunk64 6T: qact moe.compute 29.2→29.0 ms/tok, prefill 15.96→15.76 / 15.81→15.59
+  (flat; base arm round-1 +9% was cold-start bias). Target experts are IQ3_XXS (stays AVX2) and prefill is
+  bandwidth-bound after the decode-once hoist. Also closed two dispatch traps (`SPILE_AVX512=1` no longer
+  drops multi-token windows to the per-token loop; multi selection only reads `SPILE_MULTI_AVX512`).
+- **CUDA DeltaNet step profile** (5060, real shape, no code change): wall 356.6 µs/block-token, device
+  165.0 µs → kernels 46%; proj 43.0, conv 42.5, **upd+gate 72.1**, out 35.1, graph replay overhead ~107
+  (~16 µs/node × 5), copies ~30. Graph capture is already ON (356 vs 526 µs with it off). Copies pinned,
+  one sync/step, no per-step allocs. Levers left: upd+gate occupancy-bound (16 blocks, one per value head →
+  block-split along state key rows); fold 5 graph nodes → 3 (~1 ms/token dispatch gap); fix the Q5_K
+  generic-kind beta fallback upload (155.3 µs vs 10.7 µs → 4.3 ms/token if a real layer hits it).
+
 ### 2026-12-16 — wave 32: decode-once→dot-N multi-activation kernels (quant.rs, bit-exact) wired into `Qt::matmul_rows`; kv-head-outer GQA core; qact prefill 14.8→15.8 tok/s (+7%), base unchanged
 
 - **Multi-activation row dots** (`src/quant.rs` +795): six AVX2 kernels `multi_{q8_act,f32}_{q8_0,iq3_xxs,iq4_xs}` behind

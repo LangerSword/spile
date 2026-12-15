@@ -1649,12 +1649,15 @@ impl<'a> ActSel<'a> {
 }
 
 /// Whether [`dot_row_q8_act_multi`] has a kernel for `ty` on this host.
+///
+/// Independent of `SPILE_AVX512`: that env var only selects the *single-act*
+/// lane width, and a multi-token window must stay on the multi-act kernels
+/// either way (they are bit-exact to both single-act paths, and the per-token
+/// loop would re-decode the row once per token).
 pub fn multi_q8_act_supported(ty: GgmlType) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS)
-            && avx2_available()
-            && !avx512_q8_act_available()
+        matches!(ty, GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS) && avx2_available()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1698,7 +1701,12 @@ pub fn dot_row_q8_act_multi(ty: GgmlType, row: &[u8], sel: ActSel<'_>, out: &mut
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
+        let wide = multi_avx512_q8_act(ty);
+        let forced = multi_avx512_forced();
         match ty {
+            GgmlType::Q8_0 if wide => multi_q8_act_q8_0_avx512(row, sel, out),
+            GgmlType::IQ4_XS if wide => multi_q8_act_iq4_xs_avx512(row, sel, out),
+            GgmlType::IQ3_XXS if forced => multi_q8_act_iq3_xxs_avx512(row, sel, out),
             GgmlType::Q8_0 => multi_q8_act_q8_0(row, sel, out),
             GgmlType::IQ3_XXS => multi_q8_act_iq3_xxs(row, sel, out),
             GgmlType::IQ4_XS => multi_q8_act_iq4_xs(row, sel, out),
@@ -1725,7 +1733,10 @@ pub fn dot_row_multi(ty: GgmlType, row: &[u8], xs: &[f32], cols: usize, out: &mu
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
+        let wide = multi_avx512_f32(ty);
         match ty {
+            GgmlType::Q8_0 if wide => multi_f32_q8_0_avx512(row, xs, cols, out),
+            GgmlType::IQ4_XS if wide => multi_f32_iq4_xs_avx512(row, xs, cols, out),
             GgmlType::Q8_0 => multi_f32_q8_0(row, xs, cols, out),
             GgmlType::IQ3_XXS => multi_f32_iq3_xxs(row, xs, cols, out),
             GgmlType::IQ4_XS => multi_f32_iq4_xs(row, xs, cols, out),
@@ -2144,6 +2155,478 @@ unsafe fn multi_f32_iq4_xs(row: &[u8], xs: &[f32], cols: usize, out: &mut [f32])
                     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vh, 8))),
                     dlb,
                 );
+                for (t, (a0, a1)) in acc0[..tile]
+                    .iter_mut()
+                    .zip(acc1[..tile].iter_mut())
+                    .enumerate()
+                {
+                    let xb = xs.as_ptr().add((lo + t) * cols + b * 256 + ib * 32);
+                    *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(va, _mm256_loadu_ps(xb)));
+                    *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(vb, _mm256_loadu_ps(xb.add(8))));
+                    *a1 = _mm256_add_ps(*a1, _mm256_mul_ps(vc, _mm256_loadu_ps(xb.add(16))));
+                    *a1 = _mm256_add_ps(*a1, _mm256_mul_ps(ve, _mm256_loadu_ps(xb.add(24))));
+                }
+            }
+            for (tot, (a0, a1)) in total[..tile]
+                .iter_mut()
+                .zip(acc0[..tile].iter().zip(acc1[..tile].iter()))
+            {
+                *tot += hsum_ps(_mm256_add_ps(*a0, *a1));
+            }
+        }
+        out[lo..lo + tile].copy_from_slice(&total[..tile]);
+        lo = hi;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-activation kernels, AVX-512 + VNNI lane width.
+//
+// Same contract as the AVX2 multi kernels above: one weight operand decoded
+// once per group, `MULTI_TILE` activations dotted against it, and *bit-identical*
+// output. Two things make that hold:
+//
+// * The integer side is a straight substitution. `vpdpbusd` sums four u8*i8
+//   products into one i32 lane where AVX2 needs `maddubs`+`madd` (a saturating
+//   16-bit step that is a no-op for these magnitudes, see the note on the
+//   single-act AVX-512 kernels). `signb`/`signb_nonzero` reproduce `psignb`
+//   (the latter's wraparound at -128 included), and `_mm512_abs_epi8` the
+//   unsigned weight operand. Every product still lands in the same i32 lane.
+// * The float side is untouched. A 512-bit `vpdpbusd` carries two consecutive
+//   groups' i32 partial sums (lanes 0..7 = group 2k, 8..15 = group 2k+1); both
+//   kernels split the halves out *before* any float math and add them to the
+//   same 8-lane accumulator, in the same order, that the AVX2 multi kernel
+//   uses (`acc0`/`acc1` alternating per block for Q8_0, one `acc` per token
+//   added group-by-group for IQ3/IQ4). Folding two groups into one 16-lane
+//   accumulator would reorder the float adds and change the bits.
+//
+// Dispatch: [`multi_avx512_enabled`] is the master switch (hardware + default,
+// `SPILE_MULTI_AVX512=0`/`1` forces it off/on), and the per-type tables below
+// keep the types whose 512-bit form measured *slower* on the target part on
+// their AVX2 kernel. Only the two q8-activation types that won are on by
+// default; `SPILE_MULTI_AVX512=1` arms every kernel here so another part can be
+// re-measured without touching code.
+// ---------------------------------------------------------------------------
+
+/// Master switch for the AVX-512 multi kernels: **off by default**.
+///
+/// The kernels win single-threaded on Q8_0/IQ4_XS q8-act (+17% / +9%) but the
+/// target model's batched prefill does not cash it in: on `lakshaya-gpt`
+/// (512-token prefill, chunk 64, 6 threads, `--expert-cache-mb 0`) two
+/// interleaved rounds put `moe.compute` at 29.21/29.62 ms per token (old,
+/// `spile-w32`) vs 29.01/29.52 (new, SPILE_QUANT_ACT=1) and the base arm at
+/// 41.07 old vs 42.41 new - i.e. flat to slightly negative, prefill 15.81/12.22
+/// -> 15.59/11.92 tok/s. The experts there are IQ3_XXS, which keeps its AVX2
+/// kernel (see below), and at 512 tokens across 6 threads the prefill is
+/// bandwidth-bound, so a faster ALU loop has nothing to buy.
+/// `SPILE_MULTI_AVX512=0` turns the whole family off, `=1` turns it on with the
+/// per-type tables below (exactly the configuration measured end to end), and
+/// `=all` forces every kernel including the types that lost here.
+#[cfg(target_arch = "x86_64")]
+const MULTI_AVX512_DEFAULT: bool = false;
+
+/// The hardware question: AVX2 plus the AVX-512 int8 subset (F + BW + VL + VNNI).
+#[cfg(target_arch = "x86_64")]
+fn multi_avx512_hw() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        avx2_available()
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vnni")
+    })
+}
+
+/// Whether the multi-activation dots may take an AVX-512 kernel at all.
+///
+/// Independent of `SPILE_AVX512` (the single-act opt-in): forcing that env var
+/// must not silently downgrade these kernels, and these must not route a
+/// multi-token window through the single-act path.
+#[cfg(target_arch = "x86_64")]
+fn multi_avx512_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        multi_avx512_hw()
+            && match std::env::var("SPILE_MULTI_AVX512").ok().as_deref() {
+                Some("0") => false,
+                Some("1") | Some("all") => true,
+                _ => MULTI_AVX512_DEFAULT,
+            }
+    })
+}
+
+/// `SPILE_MULTI_AVX512=all`: force every AVX-512 kernel in this file, including
+/// the ones the tables below leave off because they measured slower here.
+#[cfg(target_arch = "x86_64")]
+fn multi_avx512_forced() -> bool {
+    multi_avx512_enabled() && std::env::var("SPILE_MULTI_AVX512").is_ok_and(|v| v == "all")
+}
+
+/// Which types take the 512-bit q8-activation kernel.
+///
+/// Measured on the target part (i5-11400H, 64 activations, single thread, 2048
+/// wide, GMAC/s AVX2 multi -> AVX-512 multi, two rounds): Q8_0 44.8 -> 52.3,
+/// IQ4_XS 46.7 -> 51.6, IQ3_XXS 36.6 -> 27.9. IQ3 loses because `vpdpbusd`
+/// has no 512-bit `vpsignb` to pair with: folding the sign into the activation
+/// costs three 512-bit ops per group against one 256-bit `psignb`, and the
+/// 16-lane grid gather is slower than sixteen scalar loads plus `setr`.
+#[cfg(target_arch = "x86_64")]
+fn multi_avx512_q8_act(ty: GgmlType) -> bool {
+    multi_avx512_enabled()
+        && (multi_avx512_forced() || matches!(ty, GgmlType::Q8_0 | GgmlType::IQ4_XS))
+}
+
+/// Which types take the 512-bit f32-activation kernel.
+///
+/// Nothing does by default: the per-token float chain has to stay 8-lane to be
+/// bit-exact, so only the block decode widens, and measured that is parity to a
+/// loss (Q8_0 27.2 -> 26.6, IQ4_XS 36.8 -> 32.9 GMAC/s at 64 activations).
+#[cfg(target_arch = "x86_64")]
+fn multi_avx512_f32(ty: GgmlType) -> bool {
+    multi_avx512_forced() && matches!(ty, GgmlType::Q8_0 | GgmlType::IQ4_XS)
+}
+
+/// Q8_0 weights against `MULTI_TILE` Q8_0 activations, AVX-512 + VNNI.
+/// Mirrors [`multi_q8_act_q8_0`]: two blocks per step into `acc0`/`acc1`, the
+/// odd tail block into `acc0`, `hsum(acc0 + acc1)`.
+///
+/// # Safety
+/// AVX512F/BW/VL/VNNI; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    let (blocks, _) = row.as_chunks::<34>();
+    let n = blocks.len();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut b = 0;
+        while b + 1 < n {
+            let blk0 = &blocks[b];
+            let blk1 = &blocks[b + 1];
+            let d0 = f16::from_bits(u16::from_le_bytes([blk0[0], blk0[1]])).to_f32();
+            let d1 = f16::from_bits(u16::from_le_bytes([blk1[0], blk1[1]])).to_f32();
+            // Blocks b and b+1 are 32 activation quants each, contiguous.
+            let w = join512(
+                _mm256_loadu_si256(blk0.as_ptr().add(2).cast::<__m256i>()),
+                _mm256_loadu_si256(blk1.as_ptr().add(2).cast::<__m256i>()),
+            );
+            let aw = _mm512_abs_epi8(w);
+            for t in 0..tile {
+                let act = sel.get(lo + t);
+                let aq = act.quants().as_ptr();
+                let ad = act.scales().as_ptr();
+                let x = _mm512_loadu_si512(aq.add(b * 32) as *const __m512i);
+                let dots = _mm512_dpbusd_epi32(zero, aw, signb(x, w));
+                let k0 = _mm256_set1_ps(d0 * *ad.add(b));
+                let k1 = _mm256_set1_ps(d1 * *ad.add(b + 1));
+                acc0[t] = _mm256_add_ps(
+                    acc0[t],
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), k0),
+                );
+                acc1[t] =
+                    _mm256_add_ps(acc1[t], _mm256_mul_ps(_mm256_cvtepi32_ps(hi256(dots)), k1));
+            }
+            b += 2;
+        }
+        if b < n {
+            let blk = &blocks[b];
+            let d = f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+            let w = _mm256_loadu_si256(blk.as_ptr().add(2).cast::<__m256i>());
+            let aw = _mm256_abs_epi8(w);
+            for (t, a0) in acc0[..tile].iter_mut().enumerate() {
+                let act = sel.get(lo + t);
+                let x = _mm256_loadu_si256(act.quants().as_ptr().add(b * 32) as *const __m256i);
+                let s = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw, signb256(x, w));
+                let k = _mm256_set1_ps(d * *act.scales().as_ptr().add(b));
+                *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
+            }
+        }
+        for t in 0..tile {
+            out[lo + t] = hsum_ps(_mm256_add_ps(acc0[t], acc1[t]));
+        }
+        lo = hi;
+    }
+}
+
+/// 256-bit `psignb` with the same zero-weight semantics as [`signb`], for the
+/// Q8_0 tail block (Q8_0 quants do contain zeros).
+///
+/// # Safety
+/// AVX2 + AVX512VL/VNNI (for `vpdpbusd`); `x`/`w` are full 32-byte vectors.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn signb256(
+    x: std::arch::x86_64::__m256i,
+    w: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // `_mm256_sign_epi8` is exactly psignb; nothing to rebuild at this width.
+    _mm256_sign_epi8(x, w)
+}
+
+/// IQ3_XXS weights against `MULTI_TILE` Q8_0 activations, AVX-512 + VNNI:
+/// two 32-value groups per iteration (one grid gather, one `vpdpbusd`), each
+/// token's group contribution added to its own 8-lane accumulator in ascending
+/// group order - exactly [`multi_q8_act_iq3_xxs`].
+///
+/// # Safety
+/// AVX512F/BW/VL/VNNI; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use crate::iq_tables::IQ3XXS_GRID;
+    use std::arch::x86_64::*;
+    static SIGN: [u64; 256] = iq3_sign_bytes();
+    let grid = IQ3XXS_GRID.as_ptr() as *const i32;
+    let (blocks, _) = row.as_chunks::<98>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let qp = block.as_ptr().add(2);
+            let sp = block.as_ptr().add(66);
+            for ib in 0..4usize {
+                let aux0 = u32::from_le_bytes(*sp.add(8 * ib).cast::<[u8; 4]>());
+                let aux1 = u32::from_le_bytes(*sp.add(8 * ib + 4).cast::<[u8; 4]>());
+                let db0 = d * (0.5 + (aux0 >> 28) as f32) * 0.5;
+                let db1 = d * (0.5 + (aux1 >> 28) as f32) * 0.5;
+                // 16 grid indices cover groups 2*ib and 2*ib+1: one byte load,
+                // one gather of the 32-bit lattice words.
+                let idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(qp.add(16 * ib) as *const __m128i));
+                let w = _mm512_i32gather_epi32::<4>(idx, grid);
+                let sg = _mm512_setr_epi64(
+                    SIGN[(aux0 & 127) as usize] as i64,
+                    SIGN[((aux0 >> 7) & 127) as usize] as i64,
+                    SIGN[((aux0 >> 14) & 127) as usize] as i64,
+                    SIGN[((aux0 >> 21) & 127) as usize] as i64,
+                    SIGN[(aux1 & 127) as usize] as i64,
+                    SIGN[((aux1 >> 7) & 127) as usize] as i64,
+                    SIGN[((aux1 >> 14) & 127) as usize] as i64,
+                    SIGN[((aux1 >> 21) & 127) as usize] as i64,
+                );
+                let g = b * 8 + 2 * ib;
+                for (t, a) in acc[..tile].iter_mut().enumerate() {
+                    let act = sel.get(lo + t);
+                    let ad = act.scales().as_ptr();
+                    let x = _mm512_loadu_si512(act.quants().as_ptr().add(g * 32) as *const __m512i);
+                    let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, signb_nonzero(x, sg));
+                    let s0 = _mm256_set1_ps(db0 * *ad.add(g));
+                    let s1 = _mm256_set1_ps(db1 * *ad.add(g + 1));
+                    *a = _mm256_add_ps(
+                        *a,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), s0),
+                    );
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(hi256(dots)), s1));
+                }
+            }
+        }
+        for (o, a) in out[lo..lo + tile].iter_mut().zip(acc[..tile].iter()) {
+            *o = hsum_ps(*a);
+        }
+        lo = hi;
+    }
+}
+
+/// IQ4_XS weights against `MULTI_TILE` Q8_0 activations, AVX-512 + VNNI: two
+/// groups per iteration, codebook values decoded once per pair.
+/// Mirrors [`multi_q8_act_iq4_xs`]'s accumulate order.
+///
+/// # Safety
+/// AVX512F/BW/VL/VNNI; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn multi_q8_act_iq4_xs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    use std::arch::x86_64::*;
+    let mut kv = [0u8; 16];
+    for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+        *k = v as u8;
+    }
+    let table = _mm512_broadcast_i32x4(_mm_loadu_si128(kv.as_ptr() as *const __m128i));
+    let low4 = _mm512_set1_epi8(0x0F);
+    let (blocks, _) = row.as_chunks::<136>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let scales_h = u16::from_le_bytes([block[2], block[3]]) as u32;
+            let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap());
+            let qp = block.as_ptr().add(8);
+            for ib in 0..4usize {
+                // Group 2*ib is bytes 32*ib.., group 2*ib+1 the next 16: the
+                // nibble planes blend into the 64-value order the dot wants.
+                let la = _mm_loadu_si128(qp.add(32 * ib) as *const __m128i);
+                let lb = _mm_loadu_si128(qp.add(32 * ib + 16) as *const __m128i);
+                let q = _mm512_mask_blend_epi32(
+                    0xFF00,
+                    _mm512_broadcast_i32x4(la),
+                    _mm512_broadcast_i32x4(lb),
+                );
+                let qlo = _mm512_and_si512(q, low4);
+                let qhi = _mm512_and_si512(_mm512_srli_epi16(q, 4), low4);
+                let nib = _mm512_mask_blend_epi32(0xF0F0, qlo, qhi);
+                let w = _mm512_shuffle_epi8(table, nib);
+                let aw = _mm512_abs_epi8(w);
+                let g = b * 8 + 2 * ib;
+                let ls0 = ((scales_l >> (4 * (2 * ib))) & 0xF)
+                    | (((scales_h >> (2 * (2 * ib))) & 3) << 4);
+                let ls1 = ((scales_l >> (4 * (2 * ib + 1))) & 0xF)
+                    | (((scales_h >> (2 * (2 * ib + 1))) & 3) << 4);
+                let dl0 = d * (ls0 as i32 - 32) as f32;
+                let dl1 = d * (ls1 as i32 - 32) as f32;
+                for (t, a) in acc[..tile].iter_mut().enumerate() {
+                    let act = sel.get(lo + t);
+                    let ad = act.scales().as_ptr();
+                    let x = _mm512_loadu_si512(act.quants().as_ptr().add(g * 32) as *const __m512i);
+                    let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), aw, signb_nonzero(x, w));
+                    let s0 = _mm256_set1_ps(dl0 * *ad.add(g));
+                    let s1 = _mm256_set1_ps(dl1 * *ad.add(g + 1));
+                    *a = _mm256_add_ps(
+                        *a,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), s0),
+                    );
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(hi256(dots)), s1));
+                }
+            }
+        }
+        for (o, a) in out[lo..lo + tile].iter_mut().zip(acc[..tile].iter()) {
+            *o = hsum_ps(*a);
+        }
+        lo = hi;
+    }
+}
+
+/// Q8_0 weights against `MULTI_TILE` f32 activations, AVX-512: the block's 32
+/// quants widen 16 at a time and are split back into the same four 8-lane i32
+/// vectors [`multi_f32_q8_0`] uses, so the per-token float chain (and its
+/// `hsum(acc) * d` reduction in block order) is unchanged.
+///
+/// # Safety
+/// AVX512F; `xs` must hold `out.len() * cols` values and `row` `cols` weights.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn multi_f32_q8_0_avx512(row: &[u8], xs: &[f32], cols: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (blocks, _) = row.as_chunks::<34>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut total = [0.0f32; MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let mut w = [_mm256_setzero_si256(); 4];
+            for j in 0..2usize {
+                let q16 = _mm_loadu_si128(block.as_ptr().add(2 + j * 16).cast::<__m128i>());
+                let v = _mm512_cvtepi8_epi32(q16);
+                w[2 * j] = _mm512_castsi512_si256(v);
+                w[2 * j + 1] = hi256(v);
+            }
+            for (t, tot) in total[..tile].iter_mut().enumerate() {
+                let xp = xs.as_ptr().add((lo + t) * cols + b * 32);
+                let mut acc = _mm256_setzero_ps();
+                for (j, wq) in w.iter().enumerate() {
+                    acc = _mm256_add_ps(
+                        acc,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(*wq), _mm256_loadu_ps(xp.add(j * 8))),
+                    );
+                }
+                *tot += hsum_ps(acc) * d;
+            }
+        }
+        out[lo..lo + tile].copy_from_slice(&total[..tile]);
+        lo = hi;
+    }
+}
+
+/// IQ4_XS against `MULTI_TILE` f32 activations, AVX-512: the group's four
+/// 8-lane `value * group_scale` planes are formed 16 lanes at a time and split
+/// back before the per-token multiply, so the add order matches
+/// [`multi_f32_iq4_xs`] exactly.
+///
+/// # Safety
+/// AVX512F; `xs` must hold `out.len() * cols` values and `row` `cols` weights.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn multi_f32_iq4_xs_avx512(row: &[u8], xs: &[f32], cols: usize, out: &mut [f32]) {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    use std::arch::x86_64::*;
+    let mut kv = [0u8; 16];
+    for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+        *k = v as u8;
+    }
+    let table = _mm_loadu_si128(kv.as_ptr() as *const __m128i);
+    let low_mask = _mm_set1_epi8(0x0F);
+    let (blocks, _) = row.as_chunks::<136>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut total = [0.0f32; MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let scales_h = u16::from_le_bytes([block[2], block[3]]) as i32;
+            let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap()) as i32;
+            let qp = block.as_ptr().add(8);
+            let sl = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(scales_l));
+            let lo4 = _mm_and_si128(sl, _mm_set1_epi32(0x0F));
+            let hi4 = _mm_and_si128(_mm_srli_epi32(sl, 4), _mm_set1_epi32(0x0F));
+            let sh = _mm_and_si128(
+                _mm_srlv_epi32(_mm_set1_epi32(scales_h), _mm_setr_epi32(0, 4, 8, 12)),
+                _mm_set1_epi32(0x0F),
+            );
+            let evens = _mm_or_si128(lo4, _mm_slli_epi32(_mm_and_si128(sh, _mm_set1_epi32(3)), 4));
+            let odds = _mm_or_si128(
+                hi4,
+                _mm_slli_epi32(_mm_and_si128(_mm_srli_epi32(sh, 2), _mm_set1_epi32(3)), 4),
+            );
+            let ls = _mm256_set_m128i(
+                _mm_unpackhi_epi32(evens, odds),
+                _mm_unpacklo_epi32(evens, odds),
+            );
+            let dlv = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(ls, _mm256_set1_epi32(32))),
+                _mm256_set1_ps(d),
+            );
+            let mut dl = [0.0f32; 8];
+            _mm256_storeu_ps(dl.as_mut_ptr(), dlv);
+            let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
+            let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
+            for (ib, &dli) in dl.iter().enumerate() {
+                let dlb = _mm512_set1_ps(dli);
+                let qv = _mm_loadu_si128(qp.add(ib * 16) as *const __m128i);
+                let vl = _mm_shuffle_epi8(table, _mm_and_si128(qv, low_mask));
+                let vh = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(qv, 4), low_mask));
+                // One 512-bit widening covers what the single-lane kernel
+                // splits into two 8-lane planes; halve it back out so the
+                // per-token float adds keep their operands and order.
+                let lowv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(vl)), dlb);
+                let hihv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(vh)), dlb);
+                let va = lo256_ps(lowv);
+                let vb = hi256_ps(lowv);
+                let vc = lo256_ps(hihv);
+                let ve = hi256_ps(hihv);
                 for (t, (a0, a1)) in acc0[..tile]
                     .iter_mut()
                     .zip(acc1[..tile].iter_mut())
@@ -4139,6 +4622,165 @@ mod tests {
         }
     }
 
+    /// The AVX-512 multi kernels against the single-token kernels they mirror.
+    ///
+    /// Unlike the test above this calls the AVX-512 bodies directly, so the
+    /// comparison runs on this host whatever `SPILE_MULTI_AVX512` /
+    /// `SPILE_AVX512` say (those are cached for the process and would make an
+    /// env-flipping test order-dependent).
+    #[test]
+    fn multi_act_avx512_matches_single_token_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !multi_avx512_hw() {
+                eprintln!("skipping: no AVX512F/BW/VL/VNNI on this host");
+                return;
+            }
+            let mut seed = 0x0bad_c0de_dead_beef_u64;
+            let mut lcg = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed >> 11
+            };
+            let mut checked = 0;
+            for ty in [GgmlType::Q8_0, GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+                for blocks in [1usize, 2, 3, 7, 8] {
+                    let cols = blocks * ty.block().0;
+                    let (_, bb) = ty.block();
+                    let mut row = vec![0u8; blocks * bb];
+                    for b in row.chunks_exact_mut(bb) {
+                        b[0] = 0x00;
+                        b[1] = (0x20 + (lcg() % 0x10)) as u8;
+                        for v in b[2..].iter_mut() {
+                            *v = (lcg() & 0xFF) as u8;
+                        }
+                    }
+                    let xs: Vec<Vec<f32>> = (0..9)
+                        .map(|_| {
+                            (0..cols)
+                                .map(|_| ((lcg() % 2001) as f32 - 1000.0) / 500.0)
+                                .collect::<Vec<f32>>()
+                        })
+                        .collect();
+                    let acts: Vec<Q8Act> = xs.iter().map(|x| Q8Act::quantize(x)).collect();
+
+                    // q8 activations
+                    let mut out = vec![0.0f32; acts.len()];
+                    unsafe {
+                        match ty {
+                            GgmlType::Q8_0 => multi_q8_act_q8_0_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: None,
+                                },
+                                &mut out,
+                            ),
+                            GgmlType::IQ3_XXS => multi_q8_act_iq3_xxs_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: None,
+                                },
+                                &mut out,
+                            ),
+                            GgmlType::IQ4_XS => multi_q8_act_iq4_xs_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: None,
+                                },
+                                &mut out,
+                            ),
+                            other => unreachable!("{other:?} has no avx512 multi kernel"),
+                        }
+                    }
+                    for t in 0..acts.len() {
+                        let want = dot_row_q8_act(ty, &row, &acts[t]).expect("integer kernel");
+                        assert_eq!(
+                            out[t].to_bits(),
+                            want.to_bits(),
+                            "{ty:?} blocks={blocks} token={t}: avx512 multi q8_act != single"
+                        );
+                    }
+                    // The grouped-MoE permutation, as in the AVX2 test.
+                    let order: Vec<usize> = vec![3, 0, 4, 1, 2, 8, 7, 5, 6];
+                    let mut perm = vec![0.0f32; order.len()];
+                    unsafe {
+                        match ty {
+                            GgmlType::Q8_0 => multi_q8_act_q8_0_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: Some(&order),
+                                },
+                                &mut perm,
+                            ),
+                            GgmlType::IQ3_XXS => multi_q8_act_iq3_xxs_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: Some(&order),
+                                },
+                                &mut perm,
+                            ),
+                            GgmlType::IQ4_XS => multi_q8_act_iq4_xs_avx512(
+                                &row,
+                                ActSel {
+                                    acts: &acts,
+                                    order: Some(&order),
+                                },
+                                &mut perm,
+                            ),
+                            other => unreachable!("{other:?} has no avx512 multi kernel"),
+                        }
+                    }
+                    for (t, &src) in order.iter().enumerate() {
+                        assert_eq!(
+                            perm[t].to_bits(),
+                            out[src].to_bits(),
+                            "{ty:?} blocks={blocks} order[{t}]: avx512 multi permutation"
+                        );
+                    }
+                    checked += 1;
+
+                    // f32 activations: Q8_0 and IQ4_XS have a 512-bit decode
+                    // path; IQ3_XXS stays on the AVX2 multi kernel (its
+                    // grid-times-sign operand has no wider form).
+                    let flat: Vec<f32> = xs.concat();
+                    let mut fout = vec![0.0f32; xs.len()];
+                    let ran = unsafe {
+                        match ty {
+                            GgmlType::Q8_0 => {
+                                multi_f32_q8_0_avx512(&row, &flat, cols, &mut fout);
+                                true
+                            }
+                            GgmlType::IQ4_XS => {
+                                multi_f32_iq4_xs_avx512(&row, &flat, cols, &mut fout);
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if ran {
+                        for t in 0..xs.len() {
+                            assert_eq!(
+                                fout[t].to_bits(),
+                                dot_row(ty, &row, &xs[t]).to_bits(),
+                                "{ty:?} blocks={blocks} token={t}: avx512 multi f32 != single"
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked >= 10, "avx512 multi coverage too thin ({checked})");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        eprintln!("skipping: not x86_64");
+    }
+
     /// Throughput of the multi-activation kernels against the per-token loop
     /// they replace. `cargo test --release --lib -- --ignored multi_act_bench --nocapture`.
     ///
@@ -4148,7 +4790,16 @@ mod tests {
     fn multi_act_bench() {
         use std::time::Instant;
         let cols = 2048usize;
-        let rows = 64usize;
+        // Big enough that each timing is ~10 ms (a 64-row shape measured in
+        // ~1 ms and the numbers swung by 5% run to run).
+        let rows = 256usize;
+        const REPS: usize = 10;
+        println!(
+            "multi_avx512_enabled={} forced={} (SPILE_MULTI_AVX512={:?})",
+            multi_avx512_enabled(),
+            multi_avx512_forced(),
+            std::env::var("SPILE_MULTI_AVX512").ok()
+        );
         let mut seed = 0x1234_5678_u64;
         let mut lcg = || {
             seed = seed
@@ -4180,7 +4831,7 @@ mod tests {
                 let mut out = vec![0.0f32; tokens];
                 // Single-token loop, the shape every batched path uses today.
                 let t0 = Instant::now();
-                for _rep in 0..5 {
+                for _rep in 0..REPS {
                     for r in 0..rows {
                         let row = &data[r * row_bytes..(r + 1) * row_bytes];
                         for t in 0..tokens {
@@ -4188,11 +4839,11 @@ mod tests {
                         }
                     }
                 }
-                let single = t0.elapsed().as_secs_f64() / 5.0;
+                let single = t0.elapsed().as_secs_f64() / REPS as f64;
                 // Multi-activation kernel at the same shape.
                 let t1 = Instant::now();
                 let mut ran = true;
-                for _rep in 0..5 {
+                for _rep in 0..REPS {
                     for r in 0..rows {
                         let row = &data[r * row_bytes..(r + 1) * row_bytes];
                         ran &= dot_row_q8_act_multi(
@@ -4206,7 +4857,7 @@ mod tests {
                         );
                     }
                 }
-                let multi = t1.elapsed().as_secs_f64() / 5.0;
+                let multi = t1.elapsed().as_secs_f64() / REPS as f64;
                 let macs = 2.0 * (cols * rows * tokens) as f64;
                 if ran {
                     println!(
@@ -4218,7 +4869,7 @@ mod tests {
                 }
                 // f32 activations, same budget.
                 let t2 = Instant::now();
-                for _rep in 0..5 {
+                for _rep in 0..REPS {
                     for r in 0..rows {
                         let row = &data[r * row_bytes..(r + 1) * row_bytes];
                         for t in 0..tokens {
@@ -4226,16 +4877,16 @@ mod tests {
                         }
                     }
                 }
-                let single = t2.elapsed().as_secs_f64() / 5.0;
+                let single = t2.elapsed().as_secs_f64() / REPS as f64;
                 let t3 = Instant::now();
                 let mut ran = true;
-                for _rep in 0..5 {
+                for _rep in 0..REPS {
                     for r in 0..rows {
                         let row = &data[r * row_bytes..(r + 1) * row_bytes];
                         ran &= dot_row_multi(ty, row, &xs, cols, &mut out);
                     }
                 }
-                let multi = t3.elapsed().as_secs_f64() / 5.0;
+                let multi = t3.elapsed().as_secs_f64() / REPS as f64;
                 if ran {
                     println!(
                         "{ty:?} f32   tokens={tokens:>2}: single {:7.2} GMAC/s  multi {:7.2} GMAC/s  x{:.2}",
