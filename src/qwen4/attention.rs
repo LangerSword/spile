@@ -552,6 +552,239 @@ pub fn forward(
     y
 }
 
+/// A whole chunk of tokens through one full-attention block: the batched twin
+/// of [`forward`].
+///
+/// Chunked prefill used to call [`forward`] once per chunk row, so every
+/// projection `matvec` re-read its weight matrix once per token - for the ten
+/// full-attention layers that is ~200 MB of weight traffic per token, which is
+/// what held prefill at ~10 tok/s. Here q/k/v/o and the indexer key are
+/// projected once for the whole chunk with [`Qt::matmul_rows`], so each weight
+/// row is decoded once per chunk instead of once per token. Everything that
+/// depends on a token's own position or on the growing cache - the per-head
+/// norms, the rotary, the cache append, the indexer, the GQA core, the gate -
+/// still runs per token, in [`forward`]'s order.
+///
+/// `matmul_rows` is bit-identical to a loop of `matvec_rows` (see its doc and
+/// `tensor::tests::dequant_once_matmul_matches_a_loop_of_matvecs`), and the
+/// per-token steps below are the same statements on the same values in the
+/// same order, so the block output and the cache state match the per-token
+/// path bit for bit.
+///
+/// [`Qt::matmul_rows`]: crate::tensor::Qt::matmul_rows
+pub fn forward_chunk(
+    cfg: &Qwen4Config,
+    w: &FullAttn,
+    xs: &[f32],
+    tokens: usize,
+    base: usize,
+    cache: &mut AttnCache,
+) -> Vec<f32> {
+    assert!(tokens > 0, "a chunk needs at least one token");
+    assert_eq!(
+        xs.len(),
+        tokens * cfg.hidden,
+        "chunk rows have the wrong width"
+    );
+    assert_eq!(
+        base, cache.len,
+        "the cache must hold exactly the previous positions"
+    );
+    assert!(base + tokens <= cache.ctx, "chunk past the cache");
+    assert!(
+        cfg.n_kv_heads > 0 && cfg.n_heads.is_multiple_of(cfg.n_kv_heads),
+        "query heads must split evenly over KV heads"
+    );
+    let hd = cfg.head_dim;
+    let q_row = cfg.n_heads * hd;
+    let kv_row = cache.kv_row;
+    let idx_hd = cfg.indexer_key_dim;
+    let hidden = cfg.hidden;
+    let ratio = cache.ratio;
+    let prof = glue::on();
+    if prof {
+        glue::ATTN_CALLS.fetch_add(tokens as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Every stage below spans the whole chunk while the profile reports
+    // `ms/token`, so a stage is charged its mean per token - the same unit the
+    // per-token call site records.
+    let per_token = |t: std::time::Instant| t.elapsed().div_f64(tokens as f64);
+    let mut stage = prof.then(std::time::Instant::now);
+
+    // 1. Projections: one pass per matrix over every chunk row. q emits
+    //    [query, gate] per head when the tensor carries the gate rows.
+    let has_gate = w.q.rows() == 2 * q_row;
+    let mut qboth = vec![0.0f32; tokens * w.q.rows()];
+    w.q.matmul(xs, tokens, &mut qboth);
+    let mut kall = vec![0.0f32; tokens * kv_row];
+    w.k.matmul(xs, tokens, &mut kall);
+    let mut vall = vec![0.0f32; tokens * kv_row];
+    w.v.matmul(xs, tokens, &mut vall);
+    // The indexer pools a key row for every token it sees, so its projection
+    // is batched too; the pending sum below still advances token by token.
+    let mut idxk = vec![0.0f32; tokens * idx_hd];
+    if ratio != 0 {
+        w.idx_k.matmul(xs, tokens, &mut idxk);
+    }
+    if let Some(t) = stage.take() {
+        crate::profile::slot_add(glue::ATTN_PROJ, per_token(t));
+    }
+    stage = prof.then(std::time::Instant::now);
+
+    // 2. Split the gate off the query and run the per-head norms and the
+    //    partial rotary - per token, because the rotary angle is the token's
+    //    position.
+    let mut q_all = vec![0.0f32; tokens * q_row];
+    let mut gate_all = if has_gate {
+        vec![0.0f32; tokens * q_row]
+    } else {
+        Vec::new()
+    };
+    for t in 0..tokens {
+        let q = &mut q_all[t * q_row..(t + 1) * q_row];
+        if has_gate {
+            let src = &qboth[t * 2 * q_row..(t + 1) * 2 * q_row];
+            let g = &mut gate_all[t * q_row..(t + 1) * q_row];
+            for ((qs, gs), src) in q
+                .chunks_exact_mut(hd)
+                .zip(g.chunks_exact_mut(hd))
+                .zip(src.chunks_exact(2 * hd))
+            {
+                qs.copy_from_slice(&src[..hd]);
+                gs.copy_from_slice(&src[hd..]);
+            }
+        } else {
+            q.copy_from_slice(&qboth[t * q_row..(t + 1) * q_row]);
+        }
+        let (cos, sin) = rope_tables(cfg.rope_dim, cfg.theta, base + t);
+        for head in q.chunks_exact_mut(hd) {
+            rmsnorm_centered(head, &w.q_norm, cfg.eps);
+        }
+        apply_rope(q, cfg.n_heads, hd, &cos, &sin);
+        let k = &mut kall[t * kv_row..(t + 1) * kv_row];
+        for head in k.chunks_exact_mut(hd) {
+            rmsnorm_centered(head, &w.k_norm, cfg.eps);
+        }
+        apply_rope(k, cfg.n_kv_heads, hd, &cos, &sin);
+    }
+    drop(qboth);
+    if let Some(t) = stage.take() {
+        crate::profile::slot_add(glue::ATTN_NORM_ROPE, per_token(t));
+    }
+    stage = prof.then(std::time::Instant::now);
+
+    // 3. Append the chunk's keys/values in position order and run the indexer,
+    //    then pick the visible keys of each token. The cache only moves
+    //    forward, so doing this for the whole chunk up front leaves exactly the
+    //    state the per-token loop would have written before each token's core.
+    let Scratch {
+        k: mut krow,
+        v: mut vrow,
+        mut q_idx,
+        scores: mut score_buf,
+        ..
+    } = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut selected: Vec<Vec<usize>> = Vec::with_capacity(tokens);
+    for t in 0..tokens {
+        let pos = base + t;
+        cache
+            .k
+            .put(pos * kv_row, &kall[t * kv_row..(t + 1) * kv_row]);
+        cache
+            .v
+            .put(pos * kv_row, &vall[t * kv_row..(t + 1) * kv_row]);
+        cache.len += 1;
+        q_idx.clear();
+        if ratio != 0 {
+            let key = &idxk[t * idx_hd..(t + 1) * idx_hd];
+            for (sum, val) in cache.pending.iter_mut().zip(key) {
+                *sum += val;
+            }
+            if cache.len.is_multiple_of(ratio) {
+                for val in &mut cache.pending {
+                    *val /= ratio as f32;
+                }
+                rmsnorm_centered(&mut cache.pending, &w.idx_k_norm, cfg.eps);
+                let (c, s) = rope_tables(cfg.rope_dim, cfg.theta, cache.len - ratio);
+                apply_rope(&mut cache.pending, 1, idx_hd, &c, &s);
+                cache.idx_k.extend_from_slice(&cache.pending);
+                cache.pending.fill(0.);
+            }
+            if cache.len / ratio > cfg.indexer_top_k / ratio {
+                q_idx.resize(cfg.indexer_heads * idx_hd, 0.);
+                w.idx_q
+                    .matvec(&xs[t * hidden..(t + 1) * hidden], &mut q_idx);
+                for head in q_idx.chunks_exact_mut(idx_hd) {
+                    rmsnorm_centered(head, &w.idx_q_norm, cfg.eps);
+                }
+                let (c, s) = rope_tables(cfg.rope_dim, cfg.theta, pos);
+                apply_rope(&mut q_idx, cfg.indexer_heads, idx_hd, &c, &s);
+            }
+        }
+        selected.push(select_tokens(cfg, cache, &q_idx));
+    }
+    drop(idxk);
+    if let Some(t) = stage.take() {
+        crate::profile::slot_add(glue::ATTN_IDX_WRITE, per_token(t));
+    }
+    stage = prof.then(std::time::Instant::now);
+
+    // 4. GQA attention over each token's selected keys, then the gate. The
+    //    selection only holds keys at or before the token's position.
+    let group = cfg.n_heads / cfg.n_kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    // One head of a K or V row, the scratch `read` converts into.
+    krow.clear();
+    krow.resize(hd, 0.0);
+    vrow.clear();
+    vrow.resize(hd, 0.0);
+    let mut out_all = vec![0.0f32; tokens * q_row];
+    for (t, sel) in selected.iter().enumerate() {
+        let q = &q_all[t * q_row..(t + 1) * q_row];
+        let gates = &gate_all[t * q_row..(t + 1) * q_row];
+        let out = &mut out_all[t * q_row..(t + 1) * q_row];
+        score_buf.clear();
+        score_buf.resize(sel.len(), 0.0);
+        for (h, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
+            let kbase = (h / group) * hd;
+            for (s, &key_pos) in score_buf.iter_mut().zip(sel) {
+                *s = dot(qh, cache.k.read(key_pos * kv_row + kbase, &mut krow[..hd])) * scale;
+            }
+            softmax(&mut score_buf);
+            for (&p, &key_pos) in score_buf.iter().zip(sel) {
+                let vb = cache.v.read(key_pos * kv_row + kbase, &mut vrow[..hd]);
+                for (o, val) in oh.iter_mut().zip(vb) {
+                    *o += p * val;
+                }
+            }
+            if has_gate {
+                for (o, g) in oh.iter_mut().zip(&gates[h * hd..(h + 1) * hd]) {
+                    *o *= sigmoid(*g);
+                }
+            }
+        }
+    }
+    SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.k = krow;
+        s.v = vrow;
+        s.q_idx = q_idx;
+        s.scores = score_buf;
+    });
+    if let Some(t) = stage.take() {
+        crate::profile::slot_add(glue::ATTN_CORE, per_token(t));
+    }
+    stage = prof.then(std::time::Instant::now);
+
+    // 5. The output projection, again one pass over the whole chunk.
+    let mut y = vec![0.0f32; tokens * hidden];
+    w.o.matmul(&out_all, tokens, &mut y);
+    if let Some(t) = stage.take() {
+        crate::profile::slot_add(glue::ATTN_O, per_token(t));
+    }
+    y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

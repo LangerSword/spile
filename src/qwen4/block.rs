@@ -1095,41 +1095,62 @@ fn prefill_core(
             let t_cmp = prof.then(Instant::now);
             let kind = cfg.layer_kind(i);
             let mut y = vec![0.0f32; n * hidden];
-            for j in 0..n {
-                let xj = &x[j * hidden..(j + 1) * hidden];
-                let pos = base + j;
-                let out = match (&mut st.layers[i], kind) {
-                    #[cfg(feature = "gpu")]
-                    (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
-                        plan.run(layer.linear.as_ref().unwrap(), xj)
-                    }
-                    #[cfg(feature = "cuda")]
-                    (LayerState::Cuda(plan), LayerKind::Recurrent) => {
-                        plan.run(layer.linear.as_ref().unwrap(), xj)
-                    }
-                    #[cfg(feature = "cuda")]
-                    (LayerState::CudaAttn(plan), LayerKind::Attention) => plan.step(xj, pos),
-                    (LayerState::Attention(cache), LayerKind::Attention) => {
-                        let w = layer
-                            .full
-                            .as_ref()
-                            .expect("an attention block has full-attention weights");
-                        Some(attention::forward(cfg, w, xj, pos, cache))
-                    }
-                    (LayerState::Recurrent(state), LayerKind::Recurrent) => {
-                        let w = layer
-                            .linear
-                            .as_ref()
-                            .expect("a recurrent block has DeltaNet weights");
-                        Some(deltanet::forward(cfg, w, xj, state))
-                    }
-                    _ => unreachable!("the layer state and the layer kind disagree"),
+            // A chunk of CPU full-attention rows projects q/k/v/o once for the
+            // whole chunk instead of once per token: the per-token call
+            // re-reads the layer's weights (~20 MB) for every row, which is
+            // what held prefill at ~10 tok/s. `forward_chunk` is bit-identical
+            // to the loop below (it batches only the projections; norms,
+            // rotary, the cache append, the indexer and the core stay
+            // per token). Device-resident layers keep their own plan.
+            if n > 1
+                && kind == LayerKind::Attention
+                && matches!(&st.layers[i], LayerState::Attention(_))
+            {
+                let LayerState::Attention(cache) = &mut st.layers[i] else {
+                    unreachable!("the layer state was just matched")
                 };
-                let Some(out) = out else {
-                    st.failed = true;
-                    return Vec::new();
-                };
-                y[j * hidden..(j + 1) * hidden].copy_from_slice(&out);
+                let w = layer
+                    .full
+                    .as_ref()
+                    .expect("an attention block has full-attention weights");
+                y = attention::forward_chunk(cfg, w, &x, n, base, cache);
+            } else {
+                for j in 0..n {
+                    let xj = &x[j * hidden..(j + 1) * hidden];
+                    let pos = base + j;
+                    let out = match (&mut st.layers[i], kind) {
+                        #[cfg(feature = "gpu")]
+                        (LayerState::Vulkan(plan), LayerKind::Recurrent) => {
+                            plan.run(layer.linear.as_ref().unwrap(), xj)
+                        }
+                        #[cfg(feature = "cuda")]
+                        (LayerState::Cuda(plan), LayerKind::Recurrent) => {
+                            plan.run(layer.linear.as_ref().unwrap(), xj)
+                        }
+                        #[cfg(feature = "cuda")]
+                        (LayerState::CudaAttn(plan), LayerKind::Attention) => plan.step(xj, pos),
+                        (LayerState::Attention(cache), LayerKind::Attention) => {
+                            let w = layer
+                                .full
+                                .as_ref()
+                                .expect("an attention block has full-attention weights");
+                            Some(attention::forward(cfg, w, xj, pos, cache))
+                        }
+                        (LayerState::Recurrent(state), LayerKind::Recurrent) => {
+                            let w = layer
+                                .linear
+                                .as_ref()
+                                .expect("a recurrent block has DeltaNet weights");
+                            Some(deltanet::forward(cfg, w, xj, state))
+                        }
+                        _ => unreachable!("the layer state and the layer kind disagree"),
+                    };
+                    let Some(out) = out else {
+                        st.failed = true;
+                        return Vec::new();
+                    };
+                    y[j * hidden..(j + 1) * hidden].copy_from_slice(&out);
+                }
             }
             if let Some(t0) = t_cmp {
                 let secs = t0.elapsed().as_secs_f64();

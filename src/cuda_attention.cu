@@ -29,58 +29,66 @@
 // inside the 48 KiB static limit on every architecture this runs on.
 #define SPILE_ATTN_SH_LEN 8192
 
-__device__ __forceinline__ float spile_h2f(unsigned short h) {
-    unsigned int s = (unsigned int)(h & 0x8000u) << 16;
-    unsigned int e = (unsigned int)((h >> 10) & 0x1fu);
-    unsigned int m = (unsigned int)(h & 0x3ffu);
-    unsigned int f;
-    if (e == 0u) {
-        if (m == 0u) {
-            f = s;
-        } else {
-            int sh = 0;
-            while ((m & 0x400u) == 0u) {
-                m <<= 1;
-                ++sh;
-            }
-            m &= 0x3ffu;
-            f = s | ((unsigned int)(113 - sh) << 23) | (m << 13);
-        }
-    } else if (e == 31u) {
-        f = s | 0x7f800000u | (m << 13);
-    } else {
-        f = s | ((e + 112u) << 23) | (m << 13);
-    }
-    return __uint_as_float(f);
+// Exact `cvt.f32.f16`, in asm so NVRTC needs no header: one hardware
+// instruction instead of the dozen-op bit twiddle (with its denormal fix-up
+// loop, which diverts a whole warp whenever a weight lands under 2^-14) that
+// the per-weight decode used to spend on every element.
+__device__ __forceinline__ float spile_h2f_fast(unsigned int h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
+    return f;
 }
 
-__device__ __forceinline__ float spile_half_at(const unsigned char* p, int i) {
-    unsigned int h = (unsigned int)p[i] | ((unsigned int)p[(long long)i + 1] << 8);
-    return spile_h2f((unsigned short)h);
-}
+// One weight, with the storage kind fixed at compile time.
+//
+// The kind used to be a runtime argument tested per element, so every weight
+// cost a six-deep branch cascade that the compiler could not hoist out of the
+// row loop; `SPILE_ATTN_HOST` priced that at ~1.6 ms of device time per layer
+// for 22 MB of resident projection weights (14 GB/s on a 224 GB/s part). Each
+// specialization below is the same arithmetic and the same summation order as
+// before - only the dead branches and the scalar byte-at-a-time half decode
+// are gone, so results stay bit-identical.
+template <int KIND>
+struct Weight;
 
-__device__ __forceinline__ float spile_weight(const unsigned char* p, int i, int kind) {
-    if (kind == 0) {  // F32
-        unsigned int u = (unsigned int)p[(long long)i * 4] |
-                         ((unsigned int)p[(long long)i * 4 + 1] << 8) |
-                         ((unsigned int)p[(long long)i * 4 + 2] << 16) |
-                         ((unsigned int)p[(long long)i * 4 + 3] << 24);
-        return __uint_as_float(u);
+template <>
+struct Weight<0> {  // F32
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
+        return __uint_as_float((unsigned int)p[(long long)i * 4] |
+                               ((unsigned int)p[(long long)i * 4 + 1] << 8) |
+                               ((unsigned int)p[(long long)i * 4 + 2] << 16) |
+                               ((unsigned int)p[(long long)i * 4 + 3] << 24));
     }
-    if (kind == 1) {  // F16
-        return spile_half_at(p, i * 2);
+};
+
+template <>
+struct Weight<1> {  // F16: one aligned 16-bit load, one cvt
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
+        return spile_h2f_fast(*(const unsigned short*)(p + (long long)i * 2));
     }
-    if (kind == 2) {  // Q4_0: 18-byte blocks, low nibbles then high nibbles
+};
+
+template <>
+struct Weight<2> {  // Q4_0: 18-byte blocks, low nibbles then high nibbles
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
         long long b = (long long)(i / 32) * 18;
         int q = (p[b + 2 + (i % 16)] >> (((i / 16) % 2) * 4)) & 15;
-        return spile_half_at(p, (int)b) * (float)(q - 8);
+        return spile_h2f_fast(*(const unsigned short*)(p + b)) * (float)(q - 8);
     }
-    if (kind == 3) {  // Q8_0: 34-byte blocks, one fp16 scale then 32 signed bytes
+};
+
+template <>
+struct Weight<3> {  // Q8_0: 34-byte blocks, one fp16 scale then 32 signed bytes
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
         long long b = (long long)(i / 32) * 34;
         int q = (int)(signed char)p[b + 2 + (i % 32)];
-        return spile_half_at(p, (int)b) * (float)q;
+        return spile_h2f_fast(*(const unsigned short*)(p + b)) * (float)q;
     }
-    if (kind == 5) {  // Q5_K: 176-byte superblocks, 8 sub-blocks of 32
+};
+
+template <>
+struct Weight<5> {  // Q5_K: 176-byte superblocks, 8 sub-blocks of 32
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
         long long base = (long long)(i / 256) * 176;
         int j = (i / 32) % 8;
         int l = i % 32;
@@ -91,26 +99,39 @@ __device__ __forceinline__ float spile_weight(const unsigned char* p, int i, int
         int m = (j >= 4) ? ((ps >> 4) | ((mn >> 6) << 4)) : (mn & 63);
         int low = (p[base + 48 + (j / 2) * 32 + l] >> ((j % 2) * 4)) & 15;
         int high = (p[base + 16 + l] >> j) & 1;
-        return spile_half_at(p, (int)base) * (float)sc * (float)(low + 16 * high) -
-               spile_half_at(p, (int)base + 2) * (float)m;
+        return spile_h2f_fast(*(const unsigned short*)(p + base)) * (float)sc *
+                   (float)(low + 16 * high) -
+               spile_h2f_fast(*(const unsigned short*)(p + base + 2)) * (float)m;
     }
-    // Q6_K: 210-byte superblocks
-    long long b = (long long)(i / 256) * 210;
-    int h = (i / 128) % 2;
-    int g = (i / 32) % 4;
-    int lo = (p[b + h * 64 + (g % 2) * 32 + (i % 32)] >> ((g / 2) * 4));
-    int hi = (p[b + 128 + h * 32 + (i % 32)] >> (g * 2));
-    int q = (lo & 15) | ((hi & 3) << 4);
-    int sc = (int)(signed char)p[b + 192 + ((i / 16) % 16)];
-    return spile_half_at(p, (int)b + 208) * (float)sc * (float)(q - 32);
-}
+};
+
+template <>
+struct Weight<6> {  // Q6_K: 210-byte superblocks (the default arm)
+    __device__ __forceinline__ static float at(const unsigned char* p, int i) {
+        long long b = (long long)(i / 256) * 210;
+        int h = (i / 128) % 2;
+        int g = (i / 32) % 4;
+        int lo = (p[b + h * 64 + (g % 2) * 32 + (i % 32)] >> ((g / 2) * 4));
+        int hi = (p[b + 128 + h * 32 + (i % 32)] >> (g * 2));
+        int q = (lo & 15) | ((hi & 3) << 4);
+        int sc = (int)(signed char)p[b + 192 + ((i / 16) % 16)];
+        return spile_h2f_fast(*(const unsigned short*)(p + b + 208)) * (float)sc *
+               (float)(q - 32);
+    }
+};
 
 // y[r] = dot(row r, x). One block per row, warp-reduction tree over strided
 // lanes, grid strided so a row count past the block limit still runs.
-extern "C" __global__ void spile_attn_matvec(const unsigned char* __restrict__ w,
-                                             const float* __restrict__ x,
-                                             float* __restrict__ y, int cols,
-                                             long long row_bytes, int kind, int rows) {
+//
+// `KIND` is a template argument, not an argument: the switch on storage kind
+// is one branch for the whole kernel instead of one per weight, and each
+// thread walks its elements in exactly the order the runtime-kind version did
+// (`j = tid, tid + blockDim, ...`), so the sums are unchanged.
+template <int KIND>
+__device__ __forceinline__ void spile_attn_matvec_kind(const unsigned char* __restrict__ w,
+                                                       const float* __restrict__ x,
+                                                       float* __restrict__ y, int cols,
+                                                       long long row_bytes, int rows) {
     __shared__ float warp_sums[8];
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
@@ -119,7 +140,7 @@ extern "C" __global__ void spile_attn_matvec(const unsigned char* __restrict__ w
         const unsigned char* rowp = w + (long long)row * row_bytes;
         float sum = 0.0f;
         for (int j = threadIdx.x; j < cols; j += blockDim.x) {
-            sum += spile_weight(rowp, j, kind) * x[j];
+            sum += Weight<KIND>::at(rowp, j) * x[j];
         }
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
         if (lane == 0) warp_sums[wid] = sum;
@@ -130,6 +151,20 @@ extern "C" __global__ void spile_attn_matvec(const unsigned char* __restrict__ w
             if (lane == 0) y[row] = v;
         }
         __syncthreads();
+    }
+}
+
+extern "C" __global__ void spile_attn_matvec(const unsigned char* __restrict__ w,
+                                             const float* __restrict__ x,
+                                             float* __restrict__ y, int cols,
+                                             long long row_bytes, int kind, int rows) {
+    switch (kind) {
+        case 0: spile_attn_matvec_kind<0>(w, x, y, cols, row_bytes, rows); break;
+        case 1: spile_attn_matvec_kind<1>(w, x, y, cols, row_bytes, rows); break;
+        case 2: spile_attn_matvec_kind<2>(w, x, y, cols, row_bytes, rows); break;
+        case 3: spile_attn_matvec_kind<3>(w, x, y, cols, row_bytes, rows); break;
+        case 5: spile_attn_matvec_kind<5>(w, x, y, cols, row_bytes, rows); break;
+        default: spile_attn_matvec_kind<6>(w, x, y, cols, row_bytes, rows); break;
     }
 }
 

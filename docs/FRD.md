@@ -238,6 +238,30 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — waves 29-30: decode attn split, templated CUDA attention (attn.full 18.6→13.2 ms), AVX-512 q8-act kernels (parity, opt-in), chunk-batched CPU attention prefill (+5%)
+
+- **wave 29 — decode `attn.compute` now split** (`36f9602`): `step()` fills `attn.delta` /
+  `attn.full` like the chunk path. Measured 3050 (-n 25, SPILE_PROFILE=1, delta 1536 + attn 1024
+  + head 768): base 9.37-9.50 tok/s, attn.compute 32.05 = delta 13.46 + full 18.59 + other 0.02;
+  `SPILE_QUANT_ACT=1` 10.79-11.76 tok/s, attn.compute 25.36 (10.78 + 14.58). Thread sweep
+  6/8/10/12 flat on decode (8.3-8.6) and prefill (1.02-1.03x at 8-12); MoE rayon granularity and
+  per-expert quantize hoist: no win (kernel-bound; reverted).
+- **wave 30 — CUDA attention kernel templated on the weight kind + hardware `cvt.f32.f16`
+  (asm) instead of the runtime kind branch and bit-twiddle half decode**: attn.full 18.59 →
+  **13.21 ms/token** in decode (base decode 9.4 → 9.7-10.0 tok/s; qact arm 11.88 tok/s with
+  attn.compute 22.31, moe.compute 34.80). 11/11 cuda_attention HW tests pass (ctx16384/65536
+  marathons skipped in-suite).
+- **AVX-512/VNNI quant-act kernels** added to quant.rs for IQ3_XXS/IQ4_XS/Q8_0/Q6_K/Q5_K, opt-in
+  `SPILE_AVX512=1` (runtime dispatch, bit-exact vs AVX2 q8_act; default stays AVX2). Verdict on
+  the i5-11400H: parity — single-thread GMAC/s AVX2 → AVX-512: IQ3_XXS 3.31→3.56, IQ4_XS
+  14.99→15.08, Q8_0 14.82→15.80, Q6_K 17.96→17.82, Q5_K 13.33→13.43. Fixed a per-row
+  `std::env::var` in `avx512_q8_act_available()` (cached via OnceLock; it had made
+  SPILE_QUANT_ACT=1 moe.compute 127 ms/token).
+- **Prefill chunk-batched CPU attention** (`attention::forward_chunk`, wired in block.rs chunk
+  path for `LayerState::Attention` when n>1): q/k/v/o projections per chunk via matmul instead
+  of per token; bit-exact (ids match); 512-token prefill 10.29 → **10.81 tok/s** (+5%) at 6
+  threads vs the wave-29 binary on the same box. Modest, not the llama-sized win.
+
 ### 2026-12-16 — wave 27: serve-path decode measured, head hypothesis refuted, quantize skip for small rows (`e0d4644`, no commits)
 
 Host for the serve numbers is the production MSI `lakshaya-gpt` (RTX 3050 Laptop, 4096 MiB) with
