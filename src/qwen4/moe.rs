@@ -1260,6 +1260,21 @@ fn grouped_routed(
     // One transpose scratch for the whole chunk: every expert's three
     // projections reuse it instead of allocating `rows * tokens` apiece.
     let mut scratch: Vec<f32> = Vec::new();
+    // Under `SPILE_QUANT_ACT` every expert dots the *same* gathered rows for
+    // gate and up, so the chunk's activation quantization is done once here
+    // instead of once per expert window (only `down`, whose input `act` is
+    // per-expert, still quantizes its own rows). `Q8Act::quantize` is the same
+    // scalar pass either way, so the values -- and the outputs -- are
+    // unchanged; dims with no integer kernel keep the plain call below.
+    let hoisted = w.gate_exps.wants_quant_act();
+    let xs_acts: Vec<Q8Act> = if hoisted {
+        (0..tokens)
+            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut group_acts: Vec<Q8Act> = Vec::new();
 
     for (e, group) in groups.iter().enumerate() {
         if group.is_empty() {
@@ -1284,10 +1299,36 @@ fn grouped_routed(
         // gathered tokens -- a weight row is decoded once and dotted against
         // every token of the group, straight out of the mapping, which is
         // llama.cpp's `mul_mat_id` shape. No expert bytes are copied anywhere.
-        w.gate_exps
-            .matmul_rows_scratch(e * f, f, &xs_e, n, &mut gate, &mut scratch);
-        w.up_exps
-            .matmul_rows_scratch(e * f, f, &xs_e, n, &mut up, &mut scratch);
+        if hoisted {
+            // Same two windows with the chunk's activation quantization
+            // handed in: `group_acts` is the group's rows of `xs_acts`, in the
+            // order the gather above visited them.
+            group_acts.clear();
+            group_acts.extend(group.iter().map(|&(t, _, _)| xs_acts[t].clone()));
+            w.gate_exps.matmul_rows_scratch_acts(
+                e * f,
+                f,
+                &xs_e,
+                n,
+                &mut gate,
+                &mut scratch,
+                &group_acts,
+            );
+            w.up_exps.matmul_rows_scratch_acts(
+                e * f,
+                f,
+                &xs_e,
+                n,
+                &mut up,
+                &mut scratch,
+                &group_acts,
+            );
+        } else {
+            w.gate_exps
+                .matmul_rows_scratch(e * f, f, &xs_e, n, &mut gate, &mut scratch);
+            w.up_exps
+                .matmul_rows_scratch(e * f, f, &xs_e, n, &mut up, &mut scratch);
+        }
         for i in 0..act.len() {
             act[i] = silu(gate[i]) * up[i];
         }

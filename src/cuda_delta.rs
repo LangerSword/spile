@@ -471,12 +471,22 @@ fn q6_repack(w: &crate::tensor::Qt) -> Option<Vec<u8>> {
 /// decode. The products are the same fp32 values the packed kernel multiplies
 /// (exact widenings, one IEEE multiply), so the output stays bit-identical.
 /// Costs 258 bytes per 256-value superblock instead of 210 (+23% on the Q6_K
-/// projections only); on by default, `=0` falls back to the plain repack, and a
-/// failed allocation falls back on its own.
+/// projections only).
+///
+/// **Off by default.** The kernel-level win is real on the 5060 (1.76x proj /
+/// 2.02x out against the plain repack), but it does not survive end to end on
+/// the 3050, the GPU that decodes this model: two independent interleaved A/Bs
+/// are a wash. Wave 26 (serve, n=60, 3 rounds, `=1` vs `=0`) gave 9.47 vs 9.61
+/// tok/s; wave 29 (CLI, n=40, `-n` arms on/off/off/on/on/off, ctx 65536) gave
+/// 6.67 vs 6.62 tok/s with `attn.compute` 32.3 vs 33.1 ms/token. Neither is
+/// outside run-to-run drift, so the record buys +23% weight traffic on the
+/// Q6_K projections and no measurable token rate. `=1`/`on` re-enables it (and
+/// is what `bench_q6rp2_ab_solo` sets), a failed allocation still falls back on
+/// its own.
 fn q6rp2_on() -> bool {
-    !matches!(
+    matches!(
         std::env::var("SPILE_DELTA_Q6RP2").as_deref(),
-        Ok("0") | Ok("off")
+        Ok("1") | Ok("on")
     )
 }
 

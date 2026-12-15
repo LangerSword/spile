@@ -238,6 +238,67 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 27: serve-path decode measured, head hypothesis refuted, quantize skip for small rows (`e0d4644`, no commits)
+
+Host for the serve numbers is the production MSI `lakshaya-gpt` (RTX 3050 Laptop, 4096 MiB) with
+the shared box at load avg 2.6; kernel/CLI numbers are the sibling lanes' 3050/5060 runs named per
+bullet. Lane evidence: `spile-lanes29/laneC/evidence.md` (serve path, this lane).
+
+- **R2.1 / R3.1 (new evidence) — the serve path is now measured directly, and it is slower than
+  the CLI band.** `curl http://127.0.0.1:18096/completion -d '{"prompt":"Once upon a time",
+  "n_predict":32,"temperature":0}'`, warm, three repeats per arm, `predicted_per_second`:
+  default serve (repack on, `SPILE_QUANT_ACT` unset) **7.38 / 7.47 / 7.50 / 7.62** tok/s
+  (median **7.47**); `SPILE_QUANT_ACT=1` serve **7.68 / 7.84 / 7.99** (median **7.84**).
+  The CUDA head really is in play — the live process carries `SPILE_CUDA_MB=768`,
+  `SPILE_CUDA_DELTA_MB=1536`, `RAYON_NUM_THREADS=6`, `SPILE_KV=f16`, `SPILE_PREFILL_CHUNK=64`,
+  boot log shows `CUDA: ... NVRTC 19 ms` + `CUDA DeltaNet: 30 resident layers`, and the device
+  holds **628 MiB**. So serve decode **7.4-7.6** against CLI **8.6-10.7** (repack on) and
+  **7.7-8.0** against CLI **10.9-11.7** (qact): serve sits **13-30% below** the CLI band and qact
+  buys **+5%** here vs **+15-25%** there. qact output text differs from the default arm on the
+  same prompt, matching the documented id drift.
+- **R2.1 — why the two paths differ (diagnosed, `serve.rs` NOT changed).** The serve decode loop is
+  `sample` → `block::forward` → `st.check()` with nothing extra per token; `predicted_ms` starts
+  before prefill, and `prefix.store` only fires at 1024-token checkpoints (`SPILE_PREFIX_MIN=1024`),
+  which a 4-token prompt never reaches. The gap is therefore configuration + environment, not a
+  bug: serve runs the **expert cache at 1024 MiB** where the CLI arm is `--expert-cache-mb 0`,
+  under `nice -n 10`, on a shared box, and per-token cost **grows with position** on the serve arm
+  itself (7.84 at n=32 → **6.91** at n=128, same arm), so a 25-60-token CLI run and a long serve
+  run are not the same quantity. No single small `serve.rs` edit covers that, so it is documented,
+  not patched; the `cargo test --lib` gate did not apply.
+- **R2.2 — `Q8Act::quantize` is skipped for small row counts (sibling lane, `tensor.rs`).**
+  `Qt::matvec_rows` no longer builds an int8 activation when `out.len() < 128`, which is the
+  4-row inject path: `apply_inj` **32.5 → 6.6 us/call** under `SPILE_QUANT_ACT=1`, giving back
+  **+2.1 ms/token** on the opt-in arm. Flag-off (`SPILE_QUANT_ACT` unset) output is **bit-exact**
+  against the pre-change binary, which is what makes it safe as a default-path change; the win
+  exists only on the drifting arm.
+- **R2.1 — the head hypothesis is refuted, and it was the second-ranked lever.** Profiling the CLI
+  bench path attributed the head to **9-13 ms/token** even with a CPU IQ3 head, but the logits
+  buffer (`vec![0.0; vocab]`, ~600 KB) is only **~60 us** to zero — so the cost is the Q8_0
+  `248320x2048` matvec itself, not allocation or clearing, and the earlier "head is
+  zero-fill-bound" reading is wrong. This is why the CUDA head wins **+16%** end-to-end (R3.4):
+  it removes host-RAM streaming, not scalar glue.
+- **R2.1 — parallel per-stream norm stays rejected.** Re-confirmed on this window's profile:
+  **28.3 us/call** parallel vs **10.6 us serial** for the hc per-stream norm. The serial form
+  ships; the parallel variant is not a lever and should not be revisited without a different
+  decomposition.
+- **R4.1 / ON2 — prefill chunk 64 re-confirmed as the serve default at 6 threads.** The wave-26
+  interleaved two-round comparison (64: 13.26 / 10.54 tok/s; 256: 9.79 / 9.80; 512: 9.24 / 9.24,
+  all bit-exact 513 ids) stands as the decision; nothing this wave moves it, and
+  `scripts/serve-msi.sh` keeps `SPILE_PREFILL_CHUNK=${SPILE_PREFILL_CHUNK:-64}`. The 1.28x
+  chunk-256 win remains a 12-thread-only effect.
+- **R2.2 — Q6_K `repack2` e2e caveat carries forward.** The kernel win (**1.76x** proj, **2.02x**
+  `ssm_out`) is real on the 5060, but the 3050 interleaved A/B (`SPILE_DELTA_Q6RP2=1` vs `0`,
+  n=60) was **9.47 vs 9.61 tok/s** — a wash. Do not cite the kernel multiplier as an end-to-end
+  gain on the 3050; the default keeps repack2 ON for bit-exactness, and the keep/flip decision is
+  queued as wave-28 lane A.
+- **UNVERIFIED, stated as such.** (a) The serve-vs-CLI gap is **attributed**, not isolated: no
+  serve arm was run with `--expert-cache-mb 0`, so the expert-cache share of the 13-30% is
+  inferred from configuration, not measured as an A/B. (b) Serve tok/s moved 7.38-7.99 across arms
+  and sessions on a box at load 2.6, so read the qact +5% as "qact does not hurt on the serve
+  path and may help slightly", not as a precise effect size. (c) `apply_inj` 32.5 → 6.6 us and the
+  9-13 ms head split are the sibling lanes' measurements, quoted with their numbers, not re-run
+  here.
+
 ### 2026-12-15 — wave 26: Q6_K repack2 default ON, hc mix tail parallel, prefill chunk verdict at the serve thread count (`26e20b7`, no commits)
 
 Host/arm for every 3050 number below is unchanged (`qwen4 … --expert-cache-mb 0`, DeltaNet 1536 MiB

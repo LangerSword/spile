@@ -228,6 +228,32 @@ Chunked prefill landed bit-identical to sequential but measured 0.65x on
 the contended 3050 (expert traffic dominates and cannot batch), so it
 stays unwired pending a clean remeasure.
 
+## Measured throughput (RTX 3050 Laptop 4 GB, Qwen4-35B-A3B-IQ3_XXS)
+
+Every number below was measured on the MSI 3050 host with `RAYON_NUM_THREADS=6`,
+`SPILE_KV=f16`, CUDA DeltaNet 1536 MiB and, where marked, the CUDA head at 768 MiB.
+Bands, not single samples: the box is shared and repeated runs move ±20%.
+
+| path | arm | decode |
+|---|---|---|
+| `spile qwen4 … --expert-cache-mb 0` (CLI) | repack default | **8.6-10.7 tok/s** |
+| `spile qwen4 … --expert-cache-mb 0` (CLI) | `SPILE_QUANT_ACT=1` (drifts) | **10.9-11.7 tok/s** |
+| `spile serve` + `/completion` over HTTP | repack default | **7.4-7.6 tok/s** |
+| `spile serve` + `/completion` over HTTP | `SPILE_QUANT_ACT=1` (drifts) | **7.7-8.0 tok/s** |
+
+The serve path is the slower one (13-30% under the CLI band) even though it is the arm
+that has the CUDA head: it runs with a 1024 MiB expert cache where the CLI numbers use
+`--expert-cache-mb 0`, under `nice -n 10`, and per-token cost also grows with position
+(7.8 tok/s at 32 tokens, 6.9 at 128). Quantized activations help the CLI path much more
+than the serve path. Honest llama.cpp reference on the same box: **~12-20 tok/s decode,
+~70-130 tok/s prompt** — spile is roughly 55-60% of llama's best median and near parity
+with its slower runs.
+
+Prefill is the weak half: batched prefill ships at `SPILE_PREFILL_CHUNK=64` (the default
+because it wins at this thread count — 13.26/10.54 tok/s vs 9.79 for chunk 256 and 9.24
+for 512 on a 512-token prompt, all bit-exact), so a 28k-token prompt still costs tens of
+minutes to first byte. Chunk 256 is faster only at 12 threads and does not transfer.
+
 ## Serving
 
 `spile serve <model.gguf> [--host H] [--port P] [--ctx N]` runs a minimal
@@ -236,9 +262,11 @@ HTTP server (`GET /health`, `/v1/models`, `POST /completion`,
 interactive use from other tools. `scripts/serve-msi.sh` builds spile,
 hosts Qwen4-35B-A3B on the MSI laptop over Tailscale, forwards it to
 `127.0.0.1:18096` here (register that as a custom provider to select it in
-a new session), and runs a demo completion. Caveat: prefill is sequential
-single-token forwards, so a ~28k-token agent prompt takes tens of minutes
-to first byte; batched prefill is the queued fix.
+a new session), and runs a demo completion. Caveat: prefill is batched at
+`SPILE_PREFILL_CHUNK=64` (~10-13 tok/s on the 3050 at 6 threads), so long prompts
+still dominate: a ~28k-token agent prompt needs tens of minutes to first byte,
+and the prefix cache (`SPILE_PREFIX_MIN=1024`) only helps repeat turns. Decode
+on that forward is 7.4-7.6 tok/s (see Measured throughput).
 
 ## Roadmap
 
