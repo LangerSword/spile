@@ -1403,8 +1403,11 @@ unsafe fn signb_nonzero(
     w: std::arch::x86_64::__m512i,
 ) -> std::arch::x86_64::__m512i {
     use std::arch::x86_64::*;
-    let neg = _mm512_movm_epi8(_mm512_movepi8_mask(w));
-    _mm512_sub_epi8(_mm512_xor_si512(x, neg), neg)
+    // The sign mask only has to become a `k` register: `mask_sub(0, x)` is
+    // `-x`, so two ops (vpmovb2m + masked vpsubb) beat building 0xff bytes and
+    // xor/subtracting them.
+    let neg = _mm512_movepi8_mask(w);
+    _mm512_mask_sub_epi8(x, neg, _mm512_setzero_si512(), x)
 }
 
 /// Full `psignb` semantics, including "0 where `w == 0`": Q8_0 weights and Q6_K
@@ -1622,8 +1625,15 @@ pub unsafe fn q8_act_dot_q8_0_avx512(row: &[u8], act: &Q8Act) -> f32 {
 
 /// Tokens per tile in the multi-activation kernels. Four keeps the running
 /// per-token accumulators (one or two `__m256` each) in registers while still
-/// amortising a decoded group over four dots.
+/// amortising a decoded group over four dots. Two accumulators per token
+/// (Q8_0's `acc0`/`acc1`) is what caps this at four - eight tiles would spill.
 pub const MULTI_TILE: usize = 4;
+
+/// Tokens per tile for the single-accumulator IQ kernels. One `__m256`
+/// accumulator per token leaves room for eight tiles plus the decoded weight
+/// operand and the loop temporaries, and the wider tile covers the per-group
+/// decode latency with more independent float chains.
+pub const MULTI_TILE_IQ: usize = 8;
 
 /// Fewest tokens a window needs before the multi-activation kernels are worth
 /// their tile setup. Below this the per-token loop is unchanged.
@@ -1766,6 +1776,16 @@ unsafe fn multi_q8_act_q8_0(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     while lo < ntok {
         let hi = (lo + MULTI_TILE).min(ntok);
         let tile = hi - lo;
+        // Decode the activation operand once per tile: the block loop below
+        // touches only these per-token base pointers, so no ActSel/order
+        // indexing or Q8Act field loads sit in the group inner loop.
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
         let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
         let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
         let mut b = 0;
@@ -1779,17 +1799,14 @@ unsafe fn multi_q8_act_q8_0(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
             let aw0 = _mm256_abs_epi8(w0);
             let aw1 = _mm256_abs_epi8(w1);
             for t in 0..tile {
-                let act = sel.get(lo + t);
-                let aq = act.quants().as_ptr();
-                let ad = act.scales().as_ptr();
-                let x0 = _mm256_loadu_si256(aq.add(b * 32) as *const __m256i);
-                let x1 = _mm256_loadu_si256(aq.add((b + 1) * 32) as *const __m256i);
+                let x0 = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
+                let x1 = _mm256_loadu_si256(aq[t].add((b + 1) * 32) as *const __m256i);
                 let p0 = _mm256_maddubs_epi16(aw0, _mm256_sign_epi8(x0, w0));
                 let p1 = _mm256_maddubs_epi16(aw1, _mm256_sign_epi8(x1, w1));
                 let s0 = _mm256_madd_epi16(p0, ones);
                 let s1 = _mm256_madd_epi16(p1, ones);
-                let k0 = _mm256_set1_ps(d0 * *ad.add(b));
-                let k1 = _mm256_set1_ps(d1 * *ad.add(b + 1));
+                let k0 = _mm256_set1_ps(d0 * *ad[t].add(b));
+                let k1 = _mm256_set1_ps(d1 * *ad[t].add(b + 1));
                 acc0[t] = _mm256_add_ps(acc0[t], _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
                 acc1[t] = _mm256_add_ps(acc1[t], _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
             }
@@ -1801,11 +1818,10 @@ unsafe fn multi_q8_act_q8_0(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
             let w = _mm256_loadu_si256(blk.as_ptr().add(2).cast::<__m256i>());
             let aw = _mm256_abs_epi8(w);
             for (t, a0) in acc0[..tile].iter_mut().enumerate() {
-                let act = sel.get(lo + t);
-                let x = _mm256_loadu_si256(act.quants().as_ptr().add(b * 32) as *const __m256i);
+                let x = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
                 let p = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w));
                 let s = _mm256_madd_epi16(p, ones);
-                let k = _mm256_set1_ps(d * *act.scales().as_ptr().add(b));
+                let k = _mm256_set1_ps(d * *ad[t].add(b));
                 *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
             }
         }
@@ -1853,46 +1869,67 @@ unsafe fn multi_q8_act_iq3_xxs(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     use std::arch::x86_64::*;
     static SIGN: [u64; 256] = multi_iq3_sign_bytes();
     let ones = _mm256_set1_epi16(1);
+    let grid = IQ3XXS_GRID.as_ptr() as *const i32;
     let (blocks, _) = row.as_chunks::<98>();
     let ntok = out.len();
     let mut lo = 0;
     while lo < ntok {
-        let hi = (lo + MULTI_TILE).min(ntok);
+        let hi = (lo + MULTI_TILE_IQ).min(ntok);
         let tile = hi - lo;
-        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE_IQ];
         for (b, block) in blocks.iter().enumerate() {
             let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
             let qp = block.as_ptr().add(2);
             let sp = block.as_ptr().add(66);
-            for ib32 in 0..8usize {
-                let aux = u32::from_le_bytes(*sp.add(4 * ib32).cast::<[u8; 4]>());
-                let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
-                let qs = qp.add(ib32 * 8);
-                let w = _mm256_setr_epi32(
-                    IQ3XXS_GRID[*qs as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(1) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(2) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(3) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(4) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(5) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(6) as usize] as i32,
-                    IQ3XXS_GRID[*qs.add(7) as usize] as i32,
+            // Two groups per step: both lattice words and sign masks decode
+            // first, then each token adds group g and g+1 to its one
+            // accumulator in that order (same float chain as the per-token
+            // kernel, so the bits do not move).
+            let mut ib = 0;
+            while ib < 8 {
+                let aux0 = u32::from_le_bytes(*sp.add(4 * ib).cast::<[u8; 4]>());
+                let aux1 = u32::from_le_bytes(*sp.add(4 * ib + 4).cast::<[u8; 4]>());
+                let db0 = d * (0.5 + (aux0 >> 28) as f32) * 0.5;
+                let db1 = d * (0.5 + (aux1 >> 28) as f32) * 0.5;
+                // 16 grid indices are contiguous; one byte load feeds two
+                // 8-lane gathers of the 32-bit lattice words.
+                let idx = _mm_loadu_si128(qp.add(ib * 8) as *const __m128i);
+                let w0 = _mm256_i32gather_epi32::<4>(grid, _mm256_cvtepu8_epi32(idx));
+                let w1 =
+                    _mm256_i32gather_epi32::<4>(grid, _mm256_cvtepu8_epi32(_mm_srli_si128(idx, 8)));
+                let sg0 = _mm256_setr_epi64x(
+                    SIGN[(aux0 & 127) as usize] as i64,
+                    SIGN[((aux0 >> 7) & 127) as usize] as i64,
+                    SIGN[((aux0 >> 14) & 127) as usize] as i64,
+                    SIGN[((aux0 >> 21) & 127) as usize] as i64,
                 );
-                let sg = _mm256_setr_epi64x(
-                    SIGN[(aux & 127) as usize] as i64,
-                    SIGN[((aux >> 7) & 127) as usize] as i64,
-                    SIGN[((aux >> 14) & 127) as usize] as i64,
-                    SIGN[((aux >> 21) & 127) as usize] as i64,
+                let sg1 = _mm256_setr_epi64x(
+                    SIGN[(aux1 & 127) as usize] as i64,
+                    SIGN[((aux1 >> 7) & 127) as usize] as i64,
+                    SIGN[((aux1 >> 14) & 127) as usize] as i64,
+                    SIGN[((aux1 >> 21) & 127) as usize] as i64,
                 );
-                let g = b * 8 + ib32;
+                let g = b * 8 + ib;
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
-                    let act = sel.get(lo + t);
-                    let x = _mm256_loadu_si256(act.quants().as_ptr().add(g * 32) as *const __m256i);
-                    let pairs = _mm256_maddubs_epi16(w, _mm256_sign_epi8(x, sg));
-                    let dots = _mm256_madd_epi16(pairs, ones);
-                    let scale = _mm256_set1_ps(db * *act.scales().as_ptr().add(g));
-                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scale));
+                    let x0 = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(w0, _mm256_sign_epi8(x0, sg0));
+                    let s0 = _mm256_madd_epi16(p0, ones);
+                    let k0 = _mm256_set1_ps(db0 * *ad[t].add(g));
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                    let x1 = _mm256_loadu_si256(aq[t].add((g + 1) * 32) as *const __m256i);
+                    let p1 = _mm256_maddubs_epi16(w1, _mm256_sign_epi8(x1, sg1));
+                    let s1 = _mm256_madd_epi16(p1, ones);
+                    let k1 = _mm256_set1_ps(db1 * *ad[t].add(g + 1));
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
                 }
+                ib += 2;
             }
         }
         for (o, a) in out[lo..lo + tile].iter_mut().zip(acc[..tile].iter()) {
@@ -1924,28 +1961,48 @@ unsafe fn multi_q8_act_iq4_xs(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     let ntok = out.len();
     let mut lo = 0;
     while lo < ntok {
-        let hi = (lo + MULTI_TILE).min(ntok);
+        let hi = (lo + MULTI_TILE_IQ).min(ntok);
         let tile = hi - lo;
-        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE_IQ];
         for (b, block) in blocks.iter().enumerate() {
             let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
             let scales_h = u16::from_le_bytes([block[2], block[3]]) as u32;
             let scales_l = u32::from_le_bytes(block[4..8].try_into().unwrap());
             let qp = block.as_ptr().add(8);
-            for ib in 0..8usize {
-                let ls = ((scales_l >> (4 * ib)) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
-                let dl = d * (ls as i32 - 32) as f32;
+            // Two groups per step, each token adding g then g+1 (the
+            // per-token kernel's order).
+            let mut ib = 0;
+            while ib < 8 {
+                let ls0 = ((scales_l >> (4 * ib)) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
+                let ls1 = ((scales_l >> (4 * (ib + 1))) & 0xF)
+                    | (((scales_h >> (2 * (ib + 1))) & 3) << 4);
+                let dl0 = d * (ls0 as i32 - 32) as f32;
+                let dl1 = d * (ls1 as i32 - 32) as f32;
+                let w0 = iq4_group_values(qp.add(ib * 16), table, low_mask);
+                let w1 = iq4_group_values(qp.add((ib + 1) * 16), table, low_mask);
+                let aw0 = _mm256_abs_epi8(w0);
+                let aw1 = _mm256_abs_epi8(w1);
                 let g = b * 8 + ib;
-                let w = iq4_group_values(qp.add(ib * 16), table, low_mask);
-                let aw = _mm256_abs_epi8(w);
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
-                    let act = sel.get(lo + t);
-                    let x = _mm256_loadu_si256(act.quants().as_ptr().add(g * 32) as *const __m256i);
-                    let pairs = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w));
-                    let dots = _mm256_madd_epi16(pairs, ones);
-                    let scale = _mm256_set1_ps(dl * *act.scales().as_ptr().add(g));
-                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scale));
+                    let x0 = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(aw0, _mm256_sign_epi8(x0, w0));
+                    let s0 = _mm256_madd_epi16(p0, ones);
+                    let k0 = _mm256_set1_ps(dl0 * *ad[t].add(g));
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                    let x1 = _mm256_loadu_si256(aq[t].add((g + 1) * 32) as *const __m256i);
+                    let p1 = _mm256_maddubs_epi16(aw1, _mm256_sign_epi8(x1, w1));
+                    let s1 = _mm256_madd_epi16(p1, ones);
+                    let k1 = _mm256_set1_ps(dl1 * *ad[t].add(g + 1));
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
                 }
+                ib += 2;
             }
         }
         for (o, a) in out[lo..lo + tile].iter_mut().zip(acc[..tile].iter()) {
@@ -2307,6 +2364,13 @@ unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32])
     while lo < ntok {
         let hi = (lo + MULTI_TILE).min(ntok);
         let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
         let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
         let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
         let mut b = 0;
@@ -2322,13 +2386,10 @@ unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32])
             );
             let aw = _mm512_abs_epi8(w);
             for t in 0..tile {
-                let act = sel.get(lo + t);
-                let aq = act.quants().as_ptr();
-                let ad = act.scales().as_ptr();
-                let x = _mm512_loadu_si512(aq.add(b * 32) as *const __m512i);
+                let x = _mm512_loadu_si512(aq[t].add(b * 32) as *const __m512i);
                 let dots = _mm512_dpbusd_epi32(zero, aw, signb(x, w));
-                let k0 = _mm256_set1_ps(d0 * *ad.add(b));
-                let k1 = _mm256_set1_ps(d1 * *ad.add(b + 1));
+                let k0 = _mm256_set1_ps(d0 * *ad[t].add(b));
+                let k1 = _mm256_set1_ps(d1 * *ad[t].add(b + 1));
                 acc0[t] = _mm256_add_ps(
                     acc0[t],
                     _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), k0),
@@ -2344,10 +2405,9 @@ unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32])
             let w = _mm256_loadu_si256(blk.as_ptr().add(2).cast::<__m256i>());
             let aw = _mm256_abs_epi8(w);
             for (t, a0) in acc0[..tile].iter_mut().enumerate() {
-                let act = sel.get(lo + t);
-                let x = _mm256_loadu_si256(act.quants().as_ptr().add(b * 32) as *const __m256i);
+                let x = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
                 let s = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw, signb256(x, w));
-                let k = _mm256_set1_ps(d * *act.scales().as_ptr().add(b));
+                let k = _mm256_set1_ps(d * *ad[t].add(b));
                 *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
             }
         }
@@ -2393,9 +2453,16 @@ unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f3
     let ntok = out.len();
     let mut lo = 0;
     while lo < ntok {
-        let hi = (lo + MULTI_TILE).min(ntok);
+        let hi = (lo + MULTI_TILE_IQ).min(ntok);
         let tile = hi - lo;
-        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE_IQ];
         for (b, block) in blocks.iter().enumerate() {
             let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
             let qp = block.as_ptr().add(2);
@@ -2405,10 +2472,14 @@ unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f3
                 let aux1 = u32::from_le_bytes(*sp.add(8 * ib + 4).cast::<[u8; 4]>());
                 let db0 = d * (0.5 + (aux0 >> 28) as f32) * 0.5;
                 let db1 = d * (0.5 + (aux1 >> 28) as f32) * 0.5;
-                // 16 grid indices cover groups 2*ib and 2*ib+1: one byte load,
-                // one gather of the 32-bit lattice words.
-                let idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(qp.add(16 * ib) as *const __m128i));
-                let w = _mm512_i32gather_epi32::<4>(idx, grid);
+                // 16 grid indices are contiguous. Two 8-lane gathers into a
+                // joined 512-bit weight beat one 16-lane `vpgatherdd`, which
+                // microcodes much worse on this part.
+                let idx = _mm_loadu_si128(qp.add(16 * ib) as *const __m128i);
+                let w = join512(
+                    _mm256_i32gather_epi32::<4>(grid, _mm256_cvtepu8_epi32(idx)),
+                    _mm256_i32gather_epi32::<4>(grid, _mm256_cvtepu8_epi32(_mm_srli_si128(idx, 8))),
+                );
                 let sg = _mm512_setr_epi64(
                     SIGN[(aux0 & 127) as usize] as i64,
                     SIGN[((aux0 >> 7) & 127) as usize] as i64,
@@ -2421,12 +2492,10 @@ unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f3
                 );
                 let g = b * 8 + 2 * ib;
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
-                    let act = sel.get(lo + t);
-                    let ad = act.scales().as_ptr();
-                    let x = _mm512_loadu_si512(act.quants().as_ptr().add(g * 32) as *const __m512i);
+                    let x = _mm512_loadu_si512(aq[t].add(g * 32) as *const __m512i);
                     let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, signb_nonzero(x, sg));
-                    let s0 = _mm256_set1_ps(db0 * *ad.add(g));
-                    let s1 = _mm256_set1_ps(db1 * *ad.add(g + 1));
+                    let s0 = _mm256_set1_ps(db0 * *ad[t].add(g));
+                    let s1 = _mm256_set1_ps(db1 * *ad[t].add(g + 1));
                     *a = _mm256_add_ps(
                         *a,
                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), s0),
@@ -2463,9 +2532,16 @@ unsafe fn multi_q8_act_iq4_xs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32
     let ntok = out.len();
     let mut lo = 0;
     while lo < ntok {
-        let hi = (lo + MULTI_TILE).min(ntok);
+        let hi = (lo + MULTI_TILE_IQ).min(ntok);
         let tile = hi - lo;
-        let mut acc = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [_mm256_setzero_ps(); MULTI_TILE_IQ];
         for (b, block) in blocks.iter().enumerate() {
             let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
             let scales_h = u16::from_le_bytes([block[2], block[3]]) as u32;
@@ -2494,12 +2570,10 @@ unsafe fn multi_q8_act_iq4_xs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32
                 let dl0 = d * (ls0 as i32 - 32) as f32;
                 let dl1 = d * (ls1 as i32 - 32) as f32;
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
-                    let act = sel.get(lo + t);
-                    let ad = act.scales().as_ptr();
-                    let x = _mm512_loadu_si512(act.quants().as_ptr().add(g * 32) as *const __m512i);
+                    let x = _mm512_loadu_si512(aq[t].add(g * 32) as *const __m512i);
                     let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), aw, signb_nonzero(x, w));
-                    let s0 = _mm256_set1_ps(dl0 * *ad.add(g));
-                    let s1 = _mm256_set1_ps(dl1 * *ad.add(g + 1));
+                    let s0 = _mm256_set1_ps(dl0 * *ad[t].add(g));
+                    let s1 = _mm256_set1_ps(dl1 * *ad[t].add(g + 1));
                     *a = _mm256_add_ps(
                         *a,
                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), s0),

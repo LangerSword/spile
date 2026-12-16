@@ -111,6 +111,18 @@ pub struct Qt {
     cuda: Option<Arc<std::sync::Mutex<crate::cuda::CudaHead>>>,
 }
 
+/// One expert window for [`Qt::matmul_groups_acts_rowmajor`].
+///
+/// `start .. start + rows` is the window's slice of the tensor (one expert's
+/// gate/up rows, or its down rows) and `order` names the activations -- by
+/// index into the call's `acts` -- it is dotted against, in output order.
+#[derive(Clone, Copy)]
+pub struct ActGroup<'a> {
+    pub start: usize,
+    pub rows: usize,
+    pub order: &'a [usize],
+}
+
 impl Qt {
     /// Build from raw bytes. Returns None unless `data` is exactly the size the
     /// shape and type call for.
@@ -656,6 +668,97 @@ impl Qt {
             }
         }
         transpose_token_major(tmp, tokens, rows, out);
+    }
+
+    /// Rows of one window per rayon job in [`Qt::matmul_groups_acts_rowmajor`]:
+    /// an expert that drew two tokens still splits into dozens of independent
+    /// dots, so the flat pass has thousands of jobs instead of one per expert.
+    const GROUP_ROWS: usize = 32;
+
+    /// Many expert windows of this tensor as ONE parallel pass.
+    ///
+    /// This is [`Qt::matmul_rows_scratch_acts_ord`] with the windows stacked:
+    /// the grouped MoE runs `experts x matrices` windows per chunk, and one
+    /// rayon fork-join per window (none at all when a window is narrow) made
+    /// the parallel regions themselves the cost. Here every `(window, 32 rows)`
+    /// pair is one job in a single `par_iter_mut`, each row still decoded once
+    /// and dotted against its window's activations by
+    /// [`dot_row_q8_act_multi`] -- the same kernel, the same activation per
+    /// output, so every value is bit-identical to the per-window calls.
+    ///
+    /// `out` is the concatenation of each group's `rows * order.len()` block,
+    /// row-major (`row r` of `order.len()` dots at `r * order.len() ..`): the
+    /// layout the per-window call transposes out of, kept as-is so the caller
+    /// can consume rows contiguously. `acts[i]` is dotted against output `t`
+    /// of a group whose `order[t] == i`.
+    ///
+    /// Returns `false` (leaving `out` untouched) when the type has no
+    /// multi-activation kernel, so the caller keeps its per-window loop.
+    pub fn matmul_groups_acts_rowmajor(
+        &self,
+        groups: &[ActGroup<'_>],
+        acts: &[Q8Act],
+        out: &mut [f32],
+    ) -> bool {
+        let ty = self.ty;
+        if !multi_q8_act_supported(ty) {
+            return false;
+        }
+        let (block_elems, block_bytes) = ty.block();
+        let blocks_per_row = self.cols / block_elems;
+        let row_bytes = blocks_per_row * block_bytes;
+        let data = self.data.as_slice();
+        let width = acts.first().map_or(self.cols, Q8Act::len);
+        assert_eq!(width, self.cols, "activations do not match the row width");
+        let want: usize = groups.iter().map(|g| g.rows * g.order.len()).sum();
+        assert_eq!(
+            want,
+            out.len(),
+            "grouped matmul output has the wrong length"
+        );
+        // (first row, window order, this job's row-major output block)
+        let mut jobs: Vec<(usize, &[usize], &mut [f32])> = Vec::new();
+        let mut rest: &mut [f32] = out;
+        for g in groups {
+            let n = g.order.len();
+            if n == 0 || g.rows == 0 {
+                continue;
+            }
+            assert!(
+                g.start + g.rows <= self.rows,
+                "grouped matmul row window out of range"
+            );
+            let (mine, tail) = std::mem::take(&mut rest).split_at_mut(g.rows * n);
+            rest = tail;
+            let mut cur: &mut [f32] = mine;
+            let mut a = 0;
+            while a < g.rows {
+                let b = Self::GROUP_ROWS.min(g.rows - a);
+                let (blk, left) = std::mem::take(&mut cur).split_at_mut(b * n);
+                cur = left;
+                jobs.push((g.start + a, g.order, blk));
+                a += b;
+            }
+        }
+        debug_assert!(rest.is_empty(), "grouped matmul left output unused");
+        jobs.par_iter_mut().with_min_len(1).for_each(|job| {
+            let order = job.1;
+            let n = order.len();
+            for (i, slot) in job.2.chunks_exact_mut(n).enumerate() {
+                let row = &data[(job.0 + i) * row_bytes..(job.0 + i + 1) * row_bytes];
+                let ok = dot_row_q8_act_multi(
+                    ty,
+                    row,
+                    ActSel {
+                        acts,
+                        order: Some(order),
+                    },
+                    slot,
+                );
+                assert!(ok, "grouped multi-activation kernel declined a window");
+            }
+        });
+        true
     }
 
     /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).

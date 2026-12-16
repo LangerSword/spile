@@ -238,6 +238,13 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-16 — wave 35: multi-act kernel throughput up (IQ3 +23%, IQ4 +55%, Q8 +15% GFLOP/s single-thread, bit-exact); grouped MoE "flat" single-region pass (tie at 64/256); qact prefill best 18.3 tok/s at chunk 256 grouped (+12% vs default) — kernel/GMAC math and thread scaling still unexplained (follow-up)
+
+- **quant.rs multi-act kernels** (bit-exact to single-token tests): hoisted per-token act base pointers out of group loop; `MULTI_TILE_IQ = 8` for the single-accumulator IQ kernels (Q8_0 stays 4); IQ3/IQ4 decode two groups per step keeping each token's float order (group g then g+1); IQ3 index decode via 2×8-lane `vpgatherdd` (AVX2) / two joined 8-lane gathers (AVX-512); sign mask as `mask_sub(0,x)` under `movepi8_mask`. Single-thread bench (2048 cols, the bench's `2*cols*rows*tokens` counts GFLOP/s = 2×MAC): Q8_0 47.8→54.9, IQ3_XXS 32.6→40.1, IQ4_XS 39.7→61.6 @16 tok; AVX-512 arms 45.8/39.2/50.4 → AVX2 wins nearly everywhere, dispatch stays AVX2.
+- **moe.rs/tensor.rs grouped "flat" MoE**: `ActGroup{start, rows, order}` + `Qt::matmul_groups_acts_rowmajor` run all expert windows of one family in ONE `par_iter_mut` over `(window, 32 rows)` jobs, output member-major (no transpose); `grouped_flat` does gate+up (one job list), silu·up parallel, down-activation quantize parallel, router-weighted scatter parallel; `SPILE_MOE_FLAT=1/0` override (default flat only ≥256 tokens). At chunk 64 flat trims routed 21.46→21.27 ms/tok; at 256 it is worse than windows (22.69 vs 20.41) — old per-window loop stays default under 256.
+- **E2E 512-token prefill, quiet box (load 0.63), RAYON 6, qact, ids 18cddd26e7 all arms**: per-token chunk64 16.27 → grouped chunk64 17.13 → grouped chunk128 17.78 → **grouped chunk256 18.32 tok/s (27.94 s, routed 20.41 ms/tok)**; flat chunk256 17.06. So grouped+chunk256 is the best qact config: +12.5% over today's default. Default base arm unchanged (9.4 on loaded box; ids bbe42afc2a).
+- **Open puzzle**: kernel bench single-thread 27–31 GMAC/s implies 6T ≈ 160+ GMAC/s, but e2e routed 20.4 ms/tok = ~50 GMAC/s total (1.03 GMAC/token) — ~3× gap; thread-scaling micro-test dispatched.
+
 ### 2026-12-16 — wave 34: delta-rule split kernel (bit-exact, opt-in; net loss → default stays fused); base-path grouped MoE 6.3→8.5 tok/s but still loses to per-token; default base prefill unchanged 11.8 tok/s
 
 - **CUDA DeltaNet split kernel** (`src/cuda_delta.{rs,cu}`, +327, opt-in `SPILE_DELTA_TILES=n`, default 0 =

@@ -4,9 +4,9 @@ use crate::cache::ExpertCache;
 #[cfg(feature = "cuda")]
 use crate::cuda_expert::{CudaExpertRegistry, RegistryStats};
 use crate::ops::{silu, softmax};
-use crate::quant::{dot_row, dot_row_q8_act, GgmlType, Q8Act};
+use crate::quant::{dot_row, dot_row_q8_act, multi_q8_act_supported, GgmlType, Q8Act};
 use crate::qwen4::{Moe, Qwen4Config};
-use crate::tensor::Qt;
+use crate::tensor::{ActGroup, Qt};
 use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;
@@ -1221,6 +1221,13 @@ pub fn forward_chunk_mode(
 /// starting from zero and added onto the shared branch exactly as
 /// [`forward_cached`] adds them, so the chunk's rows stay bit-identical to the
 /// per-token path.
+///
+/// Under `SPILE_QUANT_ACT` the three families run as one flat parallel pass
+/// ([`grouped_flat`]): at chunk 64 every expert drew ~2 tokens, so a fork-join
+/// per `(expert, matrix)` window was ~750 parallel regions per layer, none of
+/// which had enough rows to fill the pool. The f32 arm (no integer activation
+/// kernels) keeps the per-window loop ([`grouped_windows`]); the picked token
+/// lists are built once for either.
 #[allow(clippy::too_many_arguments)]
 fn grouped_routed(
     cfg: &Qwen4Config,
@@ -1233,18 +1240,8 @@ fn grouped_routed(
     out: &mut [f32],
 ) {
     let hidden = cfg.hidden;
-    let f = cfg.ffn_expert;
     let k = cfg.n_experts_used.min(cfg.n_experts);
-    // (token, route slot, router weight) per expert, in token order so a
-    // group's rows stay in the order the per-token path visits them.
-    let mut groups: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); cfg.n_experts];
-    for (t, p) in picks.iter().enumerate() {
-        for (slot, &(e, weight)) in p.iter().enumerate() {
-            if let Some(g) = groups.get_mut(e) {
-                g.push((t, slot, weight));
-            }
-        }
-    }
+    let groups = Groups::build(picks, cfg.n_experts, k);
 
     // Cache bookkeeping matches the per-token path: one affinity record per
     // token's picks, and a streamed miss per pick when nothing can be held.
@@ -1260,8 +1257,253 @@ fn grouped_routed(
         }
     }
 
-    // `prod[t * k * hidden + slot * hidden ..]` = weight * the expert's down
-    // output for that token, so each token can be summed in route order.
+    // The flat pass needs an integer activation kernel for all three families;
+    // anything else keeps the per-window loop (which decides per window).
+    let flat = flat_enabled(tokens)
+        && w.gate_exps.wants_quant_act()
+        && w.up_exps.wants_quant_act()
+        && w.down_exps.wants_quant_act()
+        && multi_q8_act_supported(w.gate_exps.ty())
+        && multi_q8_act_supported(w.up_exps.ty())
+        && multi_q8_act_supported(w.down_exps.ty());
+    if flat {
+        // Under `SPILE_QUANT_ACT` every expert dots the *same* gathered rows
+        // for gate and up, so the chunk's activation quantization is done once
+        // here instead of once per expert window.
+        let xs_acts: Vec<Q8Act> = (0..tokens)
+            .into_par_iter()
+            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+            .collect();
+        grouped_flat(cfg, w, tokens, picks, &groups, &xs_acts, out);
+    } else {
+        grouped_windows(cfg, w, xs, tokens, picks, &groups, out);
+    }
+}
+
+/// The chunk's routed picks as flat per-expert token lists.
+///
+/// Built in one pass over `picks`; members of an expert are contiguous
+/// (`start[e] .. start[e + 1]`), in token order, so a group is a slice of
+/// `token` / `slot` / `weight` and the same slice position names the member's
+/// row in the member-major activation buffers.
+struct Groups {
+    /// Members of expert `e` are `start[e] .. start[e + 1]`; `n_experts + 1` long.
+    start: Vec<usize>,
+    /// Chunk row of each member.
+    token: Vec<usize>,
+    /// Route slot of each member.
+    slot: Vec<u32>,
+    /// Router weight of each member.
+    weight: Vec<f32>,
+    /// `member_of[row * k + slot]` = that route slot's member index, or
+    /// `u32::MAX` when the pick named an expert the model does not have.
+    member_of: Vec<u32>,
+}
+
+impl Groups {
+    fn build(picks: &[Vec<(usize, f32)>], n_experts: usize, k: usize) -> Self {
+        let mut start = vec![0usize; n_experts + 1];
+        for p in picks {
+            for &(e, _) in p {
+                if e < n_experts {
+                    start[e + 1] += 1;
+                }
+            }
+        }
+        for e in 0..n_experts {
+            start[e + 1] += start[e];
+        }
+        let total = start[n_experts];
+        let mut token = vec![0usize; total];
+        let mut slot = vec![0u32; total];
+        let mut weight = vec![0.0f32; total];
+        let mut member_of = vec![u32::MAX; picks.len() * k];
+        let mut cursor = start.clone();
+        for (t, p) in picks.iter().enumerate() {
+            for (s, &(e, w)) in p.iter().enumerate() {
+                if e >= n_experts || s >= k {
+                    continue;
+                }
+                let i = cursor[e];
+                cursor[e] += 1;
+                token[i] = t;
+                slot[i] = s as u32;
+                weight[i] = w;
+                member_of[t * k + s] = i as u32;
+            }
+        }
+        Self {
+            start,
+            token,
+            slot,
+            weight,
+            member_of,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.token.len()
+    }
+}
+
+/// Fewest chunk rows the flat pass runs on.
+///
+/// The single-pass rewrite was meant to retire the ~750 fork-joins a chunk-64
+/// layer spent one per `(expert, matrix)` window, and it does: three regions
+/// instead of 768. It measures **no faster**: chunk 256 is a tie (32.5 vs 32.5
+/// ms/token routed over three interleaved rounds, best sample 27.1 vs 32.6) and
+/// chunk 64 is 50% *slower* (49-67 vs 31-42), because the flat pass materialises
+/// every member's gate/up/down rows at once (10 MiB/layer at chunk 64) where the
+/// per-window loop keeps one expert's ~2 members (16 KiB, L2-resident). So the
+/// fork-joins were never the cost -- the row decode is -- and the serve's
+/// chunk 64 keeps the per-window loop.
+///
+/// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk and `=0` disables it;
+/// unset runs it only from [`FLAT_MIN_TOKENS`] up.
+const FLAT_MIN_TOKENS: usize = 256;
+
+/// Whether the flat pass runs for a chunk of `tokens` rows.
+fn flat_enabled(tokens: usize) -> bool {
+    match std::env::var("SPILE_MOE_FLAT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => tokens >= FLAT_MIN_TOKENS,
+    }
+}
+
+/// The grouped routed pass as one parallel region per family.
+///
+/// `gate`, `up` and `down` each run every expert window as a single `par_iter`
+/// over `(window, 32 rows)` jobs
+/// ([`Qt::matmul_groups_acts_rowmajor`]), so the chunk pays three fork-joins
+/// instead of one per `(expert, matrix)`. Every output is still the same
+/// `dot_row_q8_act_multi` dot against the same activation, in the same block
+/// order, so the chunk's rows are bit-identical to [`grouped_windows`] (and
+/// therefore to the per-token path).
+///
+/// Buffers are member-major (`member * width`), which is what the flat kernel
+/// writes and what `down` reads, so the only layout change against the
+/// per-window loop is the missing transposes -- no value moves.
+fn grouped_flat(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    tokens: usize,
+    picks: &[Vec<(usize, f32)>],
+    groups: &Groups,
+    xs_acts: &[Q8Act],
+    out: &mut [f32],
+) {
+    let hidden = cfg.hidden;
+    let f = cfg.ffn_expert;
+    let k = cfg.n_experts_used.min(cfg.n_experts);
+    let total = groups.len();
+    if total == 0 {
+        return;
+    }
+    // `gate`/`up` windows: the expert's `f` rows against its token list.
+    let windows: Vec<ActGroup<'_>> = (0..cfg.n_experts)
+        .filter(|&e| groups.start[e + 1] > groups.start[e])
+        .map(|e| ActGroup {
+            start: e * f,
+            rows: f,
+            order: &groups.token[groups.start[e]..groups.start[e + 1]],
+        })
+        .collect();
+
+    let mut gate = vec![0.0f32; f * total];
+    let mut up = vec![0.0f32; f * total];
+    assert!(
+        w.gate_exps
+            .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut gate),
+        "gate_exps has no multi-activation kernel"
+    );
+    assert!(
+        w.up_exps
+            .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut up),
+        "up_exps has no multi-activation kernel"
+    );
+    gate.par_iter_mut()
+        .zip(up.par_iter())
+        .for_each(|(g, u)| *g = silu(*g) * *u);
+
+    // `down` windows: the expert's `hidden` rows against its members' activated
+    // rows, each quantized once (the per-window loop quantizes the same rows
+    // inside each window's own call).
+    let members: Vec<usize> = (0..total).collect();
+    let down_acts: Vec<Q8Act> = (0..total)
+        .into_par_iter()
+        .map(|i| Q8Act::quantize(&gate[i * f..(i + 1) * f]))
+        .collect();
+    let dwindows: Vec<ActGroup<'_>> = (0..cfg.n_experts)
+        .filter(|&e| groups.start[e + 1] > groups.start[e])
+        .map(|e| ActGroup {
+            start: e * hidden,
+            rows: hidden,
+            order: &members[groups.start[e]..groups.start[e + 1]],
+        })
+        .collect();
+    let mut down = vec![0.0f32; hidden * total];
+    assert!(
+        w.down_exps
+            .matmul_groups_acts_rowmajor(&dwindows, &down_acts, &mut down),
+        "down_exps has no multi-activation kernel"
+    );
+
+    // `prod[(t * k + slot) * hidden]` = weight * the member's down output, so
+    // every token can be summed in route order below.
+    let mut prod = vec![0.0f32; tokens * k * hidden];
+    prod.par_chunks_mut(hidden)
+        .enumerate()
+        .for_each(|(row, p)| {
+            let i = match groups.member_of.get(row) {
+                Some(&i) if i != u32::MAX => i as usize,
+                _ => return,
+            };
+            let weight = groups.weight[i];
+            let d = &down[i * hidden..(i + 1) * hidden];
+            for (a, v) in p.iter_mut().zip(d) {
+                *a = weight * v;
+            }
+        });
+
+    // Per token: the routed sum in route order, then onto the shared branch.
+    out.par_chunks_mut(hidden).enumerate().for_each_init(
+        || vec![0.0f32; hidden],
+        |acc, (t, row)| {
+            if t >= picks.len() {
+                return;
+            }
+            acc.iter_mut().for_each(|a| *a = 0.0);
+            for slot in 0..picks[t].len().min(k) {
+                let base = (t * k + slot) * hidden;
+                for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
+                    *a += p;
+                }
+            }
+            for (o, a) in row.iter_mut().zip(acc.iter()) {
+                *o += a;
+            }
+        },
+    );
+}
+
+/// [`grouped_flat`]'s per-window fallback: one `matmul_rows` call per
+/// `(expert, matrix)` window, exactly as the grouped path has always run it.
+fn grouped_windows(
+    cfg: &Qwen4Config,
+    w: &Moe,
+    xs: &[f32],
+    tokens: usize,
+    picks: &[Vec<(usize, f32)>],
+    groups: &Groups,
+    out: &mut [f32],
+) {
+    let hidden = cfg.hidden;
+    let f = cfg.ffn_expert;
+    let k = cfg.n_experts_used.min(cfg.n_experts);
+
+    // `prod[(t * k + slot) * hidden]` = weight * the expert's down output for
+    // that token, so each token can be summed in route order.
     let mut prod = vec![0.0f32; tokens * k * hidden];
     let mut xs_e: Vec<f32> = Vec::new();
     let mut gate: Vec<f32> = Vec::new();
@@ -1274,9 +1516,7 @@ fn grouped_routed(
     // Under `SPILE_QUANT_ACT` every expert dots the *same* gathered rows for
     // gate and up, so the chunk's activation quantization is done once here
     // instead of once per expert window (only `down`, whose input `act` is
-    // per-expert, still quantizes its own rows). `Q8Act::quantize` is the same
-    // scalar pass either way, so the values -- and the outputs -- are
-    // unchanged; dims with no integer kernel keep the plain call below.
+    // per-expert, still quantizes its own rows).
     let hoisted = w.gate_exps.wants_quant_act();
     let xs_acts: Vec<Q8Act> = if hoisted {
         (0..tokens)
@@ -1285,22 +1525,20 @@ fn grouped_routed(
     } else {
         Vec::new()
     };
-    // Candidate indices into `xs_acts` for the current group, in gather order:
-    // the window kernels normalize by index, so no `Q8Act` is cloned (a clone
-    // is a `Vec` per `(token, expert)` pair, which dominated chunk-64 headers).
-    let mut order: Vec<usize> = Vec::new();
 
-    for (e, group) in groups.iter().enumerate() {
-        if group.is_empty() {
+    for e in 0..cfg.n_experts {
+        let (lo, hi) = (groups.start[e], groups.start[e + 1]);
+        let n = hi - lo;
+        if n == 0 {
             continue;
         }
-        let n = group.len();
+        let ids = &groups.token[lo..hi];
         // The group's input rows, gathered so the kernel walks them contiguously.
         // This is the only gather the grouped path does: `n` hidden rows of
         // activations (64 tokens is 0.5 MiB), never weight bytes.
         xs_e.clear();
         xs_e.reserve(n * hidden);
-        for &(t, _, _) in group {
+        for &t in ids {
             xs_e.extend_from_slice(&xs[t * hidden..(t + 1) * hidden]);
         }
         gate.resize(n * f, 0.0);
@@ -1314,17 +1552,11 @@ fn grouped_routed(
         // every token of the group, straight out of the mapping, which is
         // llama.cpp's `mul_mat_id` shape. No expert bytes are copied anywhere.
         if hoisted {
-            // Same two windows with the chunk's activation quantization handed
-            // in by index: `order` is the group's rows of `xs_acts`, in the
-            // order the gather above visited them, and `xs_e` stays the
-            // gathered floats the fallback path dots.
-            order.clear();
-            order.extend(group.iter().map(|&(t, _, _)| t));
             w.gate_exps.matmul_rows_scratch_acts_ord(
                 e * f,
                 f,
                 &xs_e,
-                &order,
+                ids,
                 &mut gate,
                 &mut scratch,
                 &xs_acts,
@@ -1333,7 +1565,7 @@ fn grouped_routed(
                 e * f,
                 f,
                 &xs_e,
-                &order,
+                ids,
                 &mut up,
                 &mut scratch,
                 &xs_acts,
@@ -1350,8 +1582,9 @@ fn grouped_routed(
         w.down_exps
             .matmul_rows_scratch(e * hidden, hidden, &act, n, &mut down, &mut scratch);
 
-        for (i, &(t, slot, weight)) in group.iter().enumerate() {
-            let base = (t * k + slot) * hidden;
+        for i in 0..n {
+            let base = (groups.token[lo + i] * k + groups.slot[lo + i] as usize) * hidden;
+            let weight = groups.weight[lo + i];
             let d = &down[i * hidden..(i + 1) * hidden];
             for (p, v) in prod[base..base + hidden].iter_mut().zip(d) {
                 *p = weight * v;
@@ -1363,7 +1596,7 @@ fn grouped_routed(
     let mut acc = vec![0.0f32; hidden];
     for (t, row) in out.chunks_exact_mut(hidden).enumerate() {
         acc.iter_mut().for_each(|a| *a = 0.0);
-        for slot in 0..picks[t].len() {
+        for slot in 0..picks[t].len().min(k) {
             let base = (t * k + slot) * hidden;
             for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
                 *a += p;
