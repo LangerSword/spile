@@ -1610,6 +1610,7 @@ fn grouped_flat(
     let f = cfg.ffn_expert;
     let k = cfg.n_experts_used.min(cfg.n_experts);
     let total = groups.len();
+    debug_assert!(picks.len() <= tokens);
     if total == 0 {
         return;
     }
@@ -1655,17 +1656,12 @@ fn grouped_flat(
             .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut up),
         "up_exps has no multi-activation kernel"
     );
-    // `silu(gate) * up` is elementwise and both buffers share the block layout,
-    // so the fused activation stays in place -- the same product the per-window
-    // loop forms on its token-major `act`.
-    gate.par_iter_mut()
-        .zip(up.par_iter())
-        .for_each(|(g, u)| *g = silu(*g) * *u);
-    drop(up);
-
-    // Member index -> its expert, so a member's column in its expert's block is
-    // `member - groups.start[expert]`. Members are contiguous per expert, so
-    // walking `live` in order names them by index.
+    // `silu(gate) * up` is folded into the `down` activation quantize: each
+    // member's row is gathered out of its expert's strided block column, the
+    // two projections are combined exactly as the per-window loop combines them
+    // on its token-major `act`, and the result is quantized in the same pass.
+    // The chunk never materialises an `f * total` activated buffer, nor reads
+    // one back.
     let member_expert: Vec<usize> = live
         .iter()
         .flat_map(|&(e, n)| std::iter::repeat_n(e, n))
@@ -1685,12 +1681,15 @@ fn grouped_flat(
                 let n = groups.start[e + 1] - groups.start[e];
                 let base = gbase[e] + (i - groups.start[e]);
                 for (r, v) in act.iter_mut().enumerate() {
-                    *v = gate[base + r * n];
+                    let j = base + r * n;
+                    *v = silu(gate[j]) * up[j];
                 }
                 Q8Act::quantize(act)
             },
         )
         .collect();
+    drop(gate);
+    drop(up);
 
     let members: Vec<usize> = (0..total).collect();
     let dwindows: Vec<ActGroup<'_>> = live
@@ -1701,34 +1700,20 @@ fn grouped_flat(
             order: &members[groups.start[e]..groups.start[e] + n],
         })
         .collect();
-    let mut down = vec![0.0f32; hidden * total];
+    let mut down = vec![0.0f32; hidden * total + hidden];
     assert!(
         w.down_exps
-            .matmul_groups_acts_rowmajor(&dwindows, &down_acts, &mut down),
+            .matmul_groups_acts_rowmajor(&dwindows, &down_acts, &mut down[..hidden * total]),
         "down_exps has no multi-activation kernel"
     );
 
-    // `prod[(t * k + slot) * hidden]` = weight * the member's down output, read
-    // out of the block's strided column, so every token can be summed in route
-    // order below.
-    let mut prod = vec![0.0f32; tokens * k * hidden];
-    prod.par_chunks_mut(hidden)
-        .enumerate()
-        .for_each(|(row, p)| {
-            let i = match groups.member_of.get(row) {
-                Some(&i) if i != u32::MAX => i as usize,
-                _ => return,
-            };
-            let e = member_expert[i];
-            let n = groups.start[e + 1] - groups.start[e];
-            let base = dbase[e] + (i - groups.start[e]);
-            let weight = groups.weight[i];
-            for (r, a) in p.iter_mut().enumerate() {
-                *a = weight * down[base + r * n];
-            }
-        });
-
-    // Per token: the routed sum in route order, then onto the shared branch.
+    // Per token: each pick's `down` column is read straight out of its expert's
+    // block, scaled by the router weight, summed in route order (slot 0 first)
+    // and added onto the shared branch -- the same f32 adds the `prod` buffer
+    // used to stage, with the `tokens * k * hidden` staging buffer, its
+    // zero-fill, its write and its read-back gone. The trailing zero row in
+    // `down` stands in for a pick that named an expert the model does not have,
+    // so that slot contributes the same `+0.0` a zeroed `prod` row did.
     out.par_chunks_mut(hidden).enumerate().for_each_init(
         || vec![0.0f32; hidden],
         |acc, (t, row)| {
@@ -1737,9 +1722,17 @@ fn grouped_flat(
             }
             acc.iter_mut().for_each(|a| *a = 0.0);
             for slot in 0..picks[t].len().min(k) {
-                let base = (t * k + slot) * hidden;
-                for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
-                    *a += p;
+                let (base, stride, weight) = match groups.member_of.get(t * k + slot) {
+                    Some(&i) if i != u32::MAX => {
+                        let i = i as usize;
+                        let e = member_expert[i];
+                        let n = groups.start[e + 1] - groups.start[e];
+                        (dbase[e] + (i - groups.start[e]), n, groups.weight[i])
+                    }
+                    _ => (hidden * total, 0, 0.0),
+                };
+                for (r, a) in acc.iter_mut().enumerate() {
+                    *a += weight * down[base + r * stride];
                 }
             }
             for (o, a) in row.iter_mut().zip(acc.iter()) {

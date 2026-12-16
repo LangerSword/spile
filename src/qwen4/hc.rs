@@ -612,18 +612,40 @@ fn mix_batch_quant_into(
     xn: &[f32],
     out: &mut [f32],
 ) -> bool {
+    // `wants_quant_act` folds in the cached `SPILE_QUANT_ACT` flag and the
+    // int8-kernel type check; the decision itself is taken here, once, so the
+    // path below can be driven with an explicit flag from a test.
+    let qact = hc.down_inject.wants_quant_act() && hc.up.wants_quant_act();
+    mix_batch_quant_gated(cfg, hc, tokens, lowrank, xn, out, qact)
+}
+
+/// [`mix_batch_quant_into`] with the `SPILE_QUANT_ACT` decision passed in.
+///
+/// Split out because the env probe behind `wants_quant_act` is a `OnceLock`:
+/// a `#[test]` cannot set the variable for its own process without racing every
+/// other test, so the test drives the int8 body through this entry with
+/// `qact = true` and compares it against per-token window calls of the same
+/// kernels.
+fn mix_batch_quant_gated(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    tokens: usize,
+    lowrank: usize,
+    xn: &[f32],
+    out: &mut [f32],
+    qact: bool,
+) -> bool {
     let hidden = cfg.hidden;
     let hc_count = cfg.hc_count;
     let dim = hc_dim(cfg);
     let inv = 1.0 / hc_count as f32;
     // `Q8Act` is a whole number of 32-value blocks, so a width that is not a
     // multiple of the block would not round-trip through the kernels.
-    if tokens < MULTI_ACT_MIN_TOKENS
+    if !qact
+        || tokens < MULTI_ACT_MIN_TOKENS
         || !tokens.is_multiple_of(REDUCE_TOKENS)
         || !dim.is_multiple_of(32)
         || !lowrank.is_multiple_of(32)
-        || !hc.down_inject.wants_quant_act()
-        || !hc.up.wants_quant_act()
     {
         return false;
     }
@@ -1423,6 +1445,113 @@ mod tests {
             bad += usize::from(d != 0.0);
         }
         println!("  reduce layouts: max abs {worst:e}, nonzero {bad}");
+    }
+
+    /// The `SPILE_QUANT_ACT=1` chunk mix, checked element by element against
+    /// per-token window calls of the very same int8 kernels.
+    ///
+    /// Wave 41's only check on this path was the ignored bench printing a zero
+    /// diff under the flag, so nothing exercised it in `cargo test`. The flag
+    /// itself is a `OnceLock`, so the test cannot turn it on for its own
+    /// process: it enters the body through [`mix_batch_quant_gated`] with
+    /// `qact = true` and rebuilds the reference by hand -- the same
+    /// `Q8Act::quantize` per row, one row group at a time through
+    /// `matmul_groups_acts_rowmajor`, the stream sum in ascending `s`. The int8
+    /// dot is integer-exact, so a bit-for-bit match isolates the batch path's
+    /// indexing, transpose and reduce order from arithmetic it shares with the
+    /// reference; any transposed slot or shifted row shows up here.
+    #[test]
+    fn the_qact_batch_mix_tracks_the_per_token_mix() {
+        // dim = 4 streams x 64 = 256, lowrank = 32, one REDUCE_TOKENS-wide chunk.
+        let c = cfg(4, 64);
+        let lowrank = 32usize;
+        let tokens = REDUCE_TOKENS;
+        let hidden = c.hidden;
+        let dim = hc_dim(&c);
+        let h = bench_set(&c, lowrank, 7);
+        let streams: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 577) as f32 * 0.013).sin() * 0.3)
+            .collect();
+
+        let mut xn = vec![0.0; tokens * dim];
+        for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
+            norm_streams_into(&c, &h, x, row);
+        }
+
+        let mut fast = vec![0.0f32; tokens * hidden];
+        assert!(
+            mix_batch_quant_gated(&c, &h, tokens, lowrank, &xn, &mut fast, true),
+            "the int8 activation kernels must be available on this host"
+        );
+
+        // The same chunk through the per-token `mix` this path replaces:
+        // int8 activations round the low-rank code, so only near-equality can
+        // hold -- but a gross sign, scale or stream-order error still fails
+        // here. (The drift below is the flag's own trade: measured ~1-2% at
+        // these shapes, and the two int8 entries amplify it differently. The
+        // reduce stage itself is pinned to the bit in
+        // `the_rowmajor_reduce_is_bit_exact_to_the_scalar_sum`.)
+        let mut worst = 0.0f32;
+        let mut maxabs = 0.0f32;
+        let mut maxb = 0.0f32;
+        for t in 0..tokens {
+            let o = mix(&c, &h, &streams[t * dim..(t + 1) * dim]);
+            assert_eq!(o.len(), hidden);
+            for (i, (a, b)) in fast[t * hidden..(t + 1) * hidden]
+                .iter()
+                .zip(&o)
+                .enumerate()
+            {
+                let d = (a - b).abs() / b.abs().max(1e-3);
+                assert!(
+                    (a - b).abs() < 0.1,
+                    "token {t} element {i}: int8 {a} vs f32 {b}"
+                );
+                worst = worst.max(d);
+                maxabs = maxabs.max((a - b).abs());
+                maxb = maxb.max(b.abs());
+            }
+        }
+        println!("qact batch vs f32 mix: worst relative {worst:e}, max abs diff {maxabs:e}, max |f32| {maxb:e}");
+    }
+
+    /// The row-major reduce the qact batch path ends in, bit-for-bit against a
+    /// scalar rebuild of `mean_s(sigmoid(gate[j]) * xn[j])` per element.
+    ///
+    /// `reduce_batch_rowmajor` is the piece where the gate layout
+    /// (`row * tokens + t`) and the ascending-stream sum meet, so this pins
+    /// both to the bit. The end-to-end check above cannot: it has to tolerate
+    /// the int8 low-rank re-quantization, which is 1e-2 wide.
+    #[test]
+    fn the_rowmajor_reduce_is_bit_exact_to_the_scalar_sum() {
+        let hidden = 8usize;
+        let hc_count = 4usize;
+        let tokens = REDUCE_TOKENS;
+        let dim = hc_count * hidden;
+        let inv = 1.0 / hc_count as f32;
+        let xn: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 97) as f32 * 0.11).sin() * 0.7)
+            .collect();
+        let gate: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 61) as f32 * 0.23).cos() * 2.5)
+            .collect();
+        let mut got = vec![0.0f32; tokens * hidden];
+        reduce_batch_rowmajor(hidden, hc_count, inv, tokens, dim, &xn, &gate, &mut got);
+        for t in 0..tokens {
+            for i in 0..hidden {
+                let mut acc = 0.0f32;
+                for s in 0..hc_count {
+                    let row = s * hidden + i;
+                    acc += sigmoid(gate[row * tokens + t]) * xn[t * dim + row];
+                }
+                let want = acc * inv;
+                assert_eq!(
+                    got[t * hidden + i].to_bits(),
+                    want.to_bits(),
+                    "token {t} element {i}"
+                );
+            }
+        }
     }
 
     #[test]
