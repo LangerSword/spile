@@ -108,7 +108,7 @@ impl Rows {
         match self {
             Self::Full(v) => &v[range],
             Self::Half(v) => {
-                v[range].convert_to_f32_slice(tmp);
+                decode_f16(&v[range], tmp);
                 tmp
             }
         }
@@ -273,6 +273,202 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// f16 -> f32 decode of one cache row, runtime-dispatched.
+///
+/// The cache row is the hot load of the GQA core: two decodes per selected key
+/// per KV head per token (one for the score pass, one for the value pass). On
+/// x86 with F16C the eight-at-a-time hardware convert runs; everywhere else
+/// `half`'s scalar [`HalfFloatSliceExt::convert_to_f32_slice`] does.
+///
+/// Bit-exactness: f16 -> f32 is exact for every finite f16 (f32's exponent
+/// range covers f16's, and an f16 subnormal becomes a normal f32 of the same
+/// value), so both paths give the same f32 for every non-NaN pattern - the
+/// test below checks all 65536 of them. NaN is the only place they can differ
+/// (hardware may quiet a signalling NaN), so it is worth stating that no NaN
+/// can reach a decode whose result is consumed arithmetically: a NaN score
+/// poisons only its own key's score, and the test skips those rows rather than
+/// asserting a payload the ISA does not fix.
+#[inline]
+fn decode_f16(src: &[f16], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "destination and source slices have different lengths"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_avx2() && std::is_x86_feature_detected!("f16c") {
+            // SAFETY: the CPU has F16C and AVX2, both checked just above;
+            // `src` and `dst` have equal lengths (asserted).
+            unsafe { decode_f16c(src.reinterpret_cast(), dst) };
+            return;
+        }
+    }
+    src.convert_to_f32_slice(dst);
+}
+
+/// True when the running CPU has AVX2. Checked once, then cached.
+#[cfg(target_arch = "x86_64")]
+fn x86_avx2() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+}
+
+/// True when the running CPU has AVX-512F. Checked once, then cached.
+#[cfg(target_arch = "x86_64")]
+fn x86_avx512() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::is_x86_feature_detected!("avx512f"))
+}
+
+/// Eight f16 values per instruction into eight f32: the hardware conversion,
+/// exact for every non-NaN pattern (see [`decode_f16`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx", enable = "f16c")]
+unsafe fn decode_f16c(src: &[u16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    let mut i = 0;
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(s.add(i).cast::<__m128i>());
+        _mm256_storeu_ps(d.add(i), _mm256_cvtph_ps(h));
+        i += 8;
+    }
+    while i < n {
+        // half's own scalar tail, so a row shorter than eight is identical.
+        *d.add(i) = f16::from_bits(*s.add(i)).to_f32();
+        i += 1;
+    }
+}
+
+/// Eight lanes of independent K dots: the GQA group's eight query heads
+/// against one decoded key row.
+///
+/// Lane `j` adds `qt[d * 8 + j] * k[d]` for `d = 0, 1, 2, ...` to an
+/// accumulator that starts at zero - `dot`'s operations in `dot`'s order, one
+/// `d` at a time - so every score is bit-identical to the scalar chain. `mul`
+/// and `add` stay separate: an FMA would round once instead of twice and move
+/// the low bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn k_row_scores_8(krow: &[f32], qt: &[f32], acc: &mut [f32; 8]) {
+    use std::arch::x86_64::*;
+    let mut sum = _mm256_setzero_ps();
+    for d in 0..krow.len() {
+        let q = _mm256_loadu_ps(qt.as_ptr().add(d * 8));
+        let k = _mm256_set1_ps(*krow.get_unchecked(d));
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(q, k));
+    }
+    _mm256_storeu_ps(acc.as_mut_ptr(), sum);
+}
+
+/// Scores of `m` of a group's query heads against one decoded key row: the
+/// AVX2 eight-lane kernel when the group is exactly eight wide (the real GQA
+/// ratio here) and the CPU has AVX2, otherwise the scalar lane chain.
+#[inline]
+fn k_group_scores(
+    krow: &[f32],
+    qt: &[f32],
+    group: usize,
+    jb: usize,
+    m: usize,
+    acc: &mut [f32; Gqa::LANES],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if m == Gqa::LANES && group == Gqa::LANES && x86_avx2() {
+        // SAFETY: the CPU has AVX2 (checked). With `group == LANES` the eight
+        // lanes of dimension `d` are contiguous from `qt[d * 8 + jb]`, `qt` is
+        // `hd * group` long, and `krow` is `hd` long.
+        unsafe { k_row_scores_8(krow, &qt[jb..], acc) };
+        return;
+    }
+    for (d, &k) in krow.iter().enumerate() {
+        let lane = &qt[d * group + jb..d * group + jb + m];
+        for (a, &qv) in acc[..m].iter_mut().zip(lane) {
+            *a += qv * k;
+        }
+    }
+}
+
+/// One value row folded into one head's output, eight lanes wide.
+///
+/// These lanes are *output elements*, not separate sums: element `d` still
+/// takes its `p * v[d]` additions one key at a time, in key order, so widening
+/// the lane count cannot reorder any element's chain.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn v_fold_8(out: &mut [f32], p: f32, vrow: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(vrow.len());
+    let pv = _mm256_set1_ps(p);
+    let (o, v) = (out.as_mut_ptr(), vrow.as_ptr());
+    let mut d = 0;
+    while d + 8 <= n {
+        let acc = _mm256_loadu_ps(o.add(d));
+        let r = _mm256_add_ps(acc, _mm256_mul_ps(pv, _mm256_loadu_ps(v.add(d))));
+        _mm256_storeu_ps(o.add(d), r);
+        d += 8;
+    }
+    while d < n {
+        *o.add(d) += p * *v.add(d);
+        d += 1;
+    }
+}
+
+/// [`v_fold_8`] sixteen lanes wide (AVX-512F). Same per-element arithmetic.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn v_fold_16(out: &mut [f32], p: f32, vrow: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len().min(vrow.len());
+    let pv = _mm512_set1_ps(p);
+    let (o, v) = (out.as_mut_ptr(), vrow.as_ptr());
+    let mut d = 0;
+    while d + 16 <= n {
+        let acc = _mm512_loadu_ps(o.add(d));
+        let r = _mm512_add_ps(acc, _mm512_mul_ps(pv, _mm512_loadu_ps(v.add(d))));
+        _mm512_storeu_ps(o.add(d), r);
+        d += 16;
+    }
+    while d + 8 <= n {
+        let acc = _mm256_loadu_ps(o.add(d));
+        let r = _mm256_add_ps(
+            acc,
+            _mm256_mul_ps(_mm256_set1_ps(p), _mm256_loadu_ps(v.add(d))),
+        );
+        _mm256_storeu_ps(o.add(d), r);
+        d += 8;
+    }
+    while d < n {
+        *o.add(d) += p * *v.add(d);
+        d += 1;
+    }
+}
+
+/// `out[d] += p * vrow[d]` for every `d`, widest lane count the CPU has.
+#[inline]
+fn v_fold(out: &mut [f32], p: f32, vrow: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_avx512() {
+            // SAFETY: the CPU has AVX-512F (checked) and AVX2 (implied).
+            unsafe { v_fold_16(out, p, vrow) };
+            return;
+        }
+        if x86_avx2() {
+            // SAFETY: the CPU has AVX2 (checked).
+            unsafe { v_fold_8(out, p, vrow) };
+            return;
+        }
+    }
+    for (o, v) in out.iter_mut().zip(vrow) {
+        *o += p * v;
+    }
+}
+
 /// The GQA sharing pattern of one layer: `group = n_heads / n_kv_heads` query
 /// heads read the same `hd`-wide slice of a KV row, `kv_row = n_kv_heads * hd`
 /// apart.
@@ -368,12 +564,7 @@ impl Gqa {
                 for (i, &t) in keys.iter().enumerate() {
                     let krow = cache.k.read(t * kv_row + kbase, &mut row[..hd]);
                     let mut acc = [0.0f32; Self::LANES];
-                    for (d, &k) in krow.iter().enumerate() {
-                        let lane = &qt[d * group + jb..d * group + jb + m];
-                        for (a, &qv) in acc[..m].iter_mut().zip(lane) {
-                            *a += qv * k;
-                        }
-                    }
+                    k_group_scores(krow, qt, group, jb, m, &mut acc);
                     for (j, &a) in acc[..m].iter().enumerate() {
                         scores[(jb + j) * n + i] = a * scale;
                     }
@@ -390,10 +581,7 @@ impl Gqa {
             for (i, &t) in keys.iter().enumerate() {
                 let vrow = cache.v.read(t * kv_row + kbase, &mut row[..hd]);
                 for (j, oh) in og.chunks_exact_mut(hd).enumerate() {
-                    let p = scores[j * n + i];
-                    for (o, val) in oh.iter_mut().zip(vrow) {
-                        *o += p * val;
-                    }
+                    v_fold(oh, scores[j * n + i], vrow);
                 }
             }
             if !gates.is_empty() {
@@ -1366,7 +1554,7 @@ mod tests {
         let hd = cfg.head_dim;
         let kv_row = cfg.n_kv_heads * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        for group in 1..=3 {
+        for group in [1usize, 2, 3, 8] {
             cfg.n_heads = cfg.n_kv_heads * group;
             let q_row = cfg.n_heads * hd;
             for half in [false, true] {
@@ -1416,6 +1604,95 @@ mod tests {
                         );
                         assert_eq!(got, want, "group {group} half {half} keys {keys:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Every f16 bit pattern decodes to the same f32 through the F16C path as
+    /// through `half`'s conversion. NaN rows are skipped (hardware may pick a
+    /// different quiet-NaN payload; the payload is not arithmetic identity) and
+    /// counted instead, so a change in the NaN set still fails the test.
+    #[test]
+    fn f16c_decode_matches_half_for_every_bit_pattern() {
+        let all: Vec<f16> = (0..=u16::MAX).map(f16::from_bits).collect();
+        let mut got = vec![0.0f32; all.len()];
+        decode_f16(&all, &mut got);
+        let (mut checked, mut nan) = (0, 0);
+        for (bits, &g) in (0..=u16::MAX).zip(&got) {
+            let want = f16::from_bits(bits).to_f32();
+            if want.is_nan() {
+                nan += 1;
+                continue;
+            }
+            assert_eq!(g.to_bits(), want.to_bits(), "pattern {bits:#06x}");
+            checked += 1;
+        }
+        assert_eq!(checked + nan, 65536);
+        assert_eq!(nan, 2 * 1023, "f16 has 2 * 1023 NaN patterns");
+        // Both signs of zero, every subnormal, every normal and both
+        // infinities are compared above.
+        assert_eq!(got[0x0000].to_bits(), 0x0000_0000);
+        assert_eq!(got[0x8000].to_bits(), 0x8000_0000);
+    }
+
+    /// The wider lanes (the AVX2 eight-lane K kernel and AVX-512 value fold)
+    /// change only instruction shape, never a sum: an `hd` of 8 or 16 makes the
+    /// test cover a full vector plus a scalar tail in every lane.
+    #[test]
+    fn wide_lanes_are_bit_identical_to_the_scalar_chains() {
+        let mut cfg = cfg();
+        cfg.n_kv_heads = 2;
+        cfg.compress_ratios = vec![0];
+        for hd in [2usize, 8, 16] {
+            cfg.head_dim = hd;
+            cfg.value_dim = hd;
+            let kv_row = cfg.n_kv_heads * hd;
+            let scale = 1.0 / (hd as f32).sqrt();
+            for group in [1usize, 8] {
+                cfg.n_heads = cfg.n_kv_heads * group;
+                let q_row = cfg.n_heads * hd;
+                let mut cache = AttnCache::for_layer(&cfg, 5, 0, true);
+                for pos in 0..4 {
+                    let row: Vec<f32> = (0..kv_row)
+                        .map(|j| (((pos * 7 + j * 5) % 23) as f32 - 11.0) / 8.0)
+                        .collect();
+                    cache.k.put(pos * kv_row, &row);
+                    let row: Vec<f32> = (0..kv_row)
+                        .map(|j| (((pos * 11 + j * 3) % 29) as f32 - 14.0) / 16.0)
+                        .collect();
+                    cache.v.put(pos * kv_row, &row);
+                }
+                let q: Vec<f32> = (0..q_row)
+                    .map(|i| (((i * 7 + 5) % 31) as f32 - 15.0) / 9.0)
+                    .collect();
+                let gates: Vec<f32> = (0..q_row).map(|i| (i as f32 - 4.0) / 5.0).collect();
+                for keys in [vec![0usize], vec![0, 1, 2, 3], vec![3, 1]] {
+                    let want =
+                        per_head_reference(&cache, &q, &keys, &gates, group, hd, kv_row, scale);
+                    let mut got = vec![0.0f32; q_row];
+                    let mut scores = vec![0.0f32; group * keys.len()];
+                    let mut row = vec![0.0f32; hd];
+                    let mut qt = vec![0.0f32; group * hd];
+                    Gqa {
+                        kv_row,
+                        hd,
+                        group,
+                        scale,
+                    }
+                    .core(
+                        &cache,
+                        &q,
+                        &keys,
+                        &gates,
+                        &mut got,
+                        &mut GqaBufs {
+                            scores: &mut scores,
+                            row: &mut row,
+                            qt: &mut qt,
+                        },
+                    );
+                    assert_eq!(got, want, "hd {hd} group {group} keys {keys:?}");
                 }
             }
         }

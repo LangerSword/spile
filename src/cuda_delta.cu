@@ -1518,3 +1518,136 @@ __device__ __forceinline__ void matvec_body_q8rp_t(const unsigned char* __restri
     }
 }
 SPILE_DELTA_T4_SYM(spile_delta_matvec_q8rp_t4, matvec_body_q8rp_t, 4)
+
+// ---- the input projection: ROWS weight rows against NT tokens ---------------
+//
+// The projection is 26.7 MB of Q8_0 records re-read for every token, which at
+// 105 GB/s is 254 us of DRAM per layer-token -- and that is what the chunked
+// chain measured before this. Grouping tokens per record divides that traffic
+// (four tokens per record, `_t4`, gave 254 -> 240 us) but the grouped kernels
+// then ran at 28 GB/s effective, so something else was in the way, and a
+// sixteen-token version that keeps the record to ONE read per sub-batch
+// (`_g16`, 1.7 MB/layer-token) measured *slower* than `_t4`: 182.7 vs 107.7
+// us/layer-token at the real shape on an RTX 5060. What is in the way is the
+// activation side, not the weights: every product needs its own x load, so a
+// warp running one row issues one 32-lane load per FMA and saturates the LSU
+// long before it saturates DRAM. Adding tokens adds loads; it does not remove
+// any.
+//
+// This body fixes that side: a warp owns ROWS weight rows at once and folds
+// each of its activation values against all ROWS of them, so one x load feeds
+// ROWS FMAs. Two rows and eight tokens per launch keeps the same 4 * ROWS * NT
+// = 64 accumulator registers the sixteen-token version used, halves the loads
+// per product against `_t4`, and still reads a record twice per sub-batch, not
+// sixteen times.
+//
+// Bit-exactness: per (row, token) the element map, the four accumulator slots
+// `s0..s3` and the shuffle tree are `matvec_body_q8rp`'s, and this body walks
+// the same 128-value chunks in the same increasing order (two-chunk stride,
+// `cols % 256 == 0` required, which the caller checks). Interleaving rows only
+// reorders work that touches disjoint accumulators -- no slot sees its elements
+// in a different order -- and the products are the same `h2f(sc) * (float)q`
+// and `c * x` expressions.
+template <int NT, int ROWS>
+__device__ __forceinline__ void matvec_body_q8rp_gr(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int span = warps * ROWS;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int r0 = (blockIdx.x * warps + (threadIdx.x >> 5)) * ROWS; r0 + ROWS <= rows;
+         r0 += gridDim.x * span) {
+        const unsigned char* rowp[ROWS];
+        float s0[ROWS][NT], s1[ROWS][NT], s2[ROWS][NT], s3[ROWS][NT];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            rowp[r] = w + (long long)(r0 + r) * row_bytes;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                s0[r][t] = 0.0f;
+                s1[r][t] = 0.0f;
+                s2[r][t] = 0.0f;
+                s3[r][t] = 0.0f;
+            }
+        }
+        int j = lane;
+        for (int q = 0; j + 224 < cols; j += 256, q += 272) {
+            // Every row's two chunks decoded first: 4 * ROWS independent loads
+            // are in flight before the first of them is multiplied.
+            float c[ROWS][8];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const unsigned char* pa = rowp[r] + q;
+                const unsigned char* pb = pa + 136;
+                const unsigned int qa = __ldg((const unsigned int*)(pa + 8) + lane);
+                const unsigned int qb = __ldg((const unsigned int*)(pb + 8) + lane);
+                const uint2 sa = __ldg((const uint2*)pa);
+                const uint2 sb = __ldg((const uint2*)pb);
+                c[r][0] = spile_h2f_hw(sa.x & 0xffffu) *
+                          (float)(int)(signed char)(qa & 0xffu);
+                c[r][1] = spile_h2f_hw(sa.x >> 16) *
+                          (float)(int)(signed char)((qa >> 8) & 0xffu);
+                c[r][2] = spile_h2f_hw(sa.y & 0xffffu) *
+                          (float)(int)(signed char)((qa >> 16) & 0xffu);
+                c[r][3] = spile_h2f_hw(sa.y >> 16) *
+                          (float)(int)(signed char)((qa >> 24) & 0xffu);
+                c[r][4] = spile_h2f_hw(sb.x & 0xffffu) *
+                          (float)(int)(signed char)(qb & 0xffu);
+                c[r][5] = spile_h2f_hw(sb.x >> 16) *
+                          (float)(int)(signed char)((qb >> 8) & 0xffu);
+                c[r][6] = spile_h2f_hw(sb.y & 0xffffu) *
+                          (float)(int)(signed char)((qb >> 16) & 0xffu);
+                c[r][7] = spile_h2f_hw(sb.y >> 16) *
+                          (float)(int)(signed char)((qb >> 24) & 0xffu);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                const float x0 = __ldg(xj);
+                const float x1 = __ldg(xj + 32);
+                const float x2 = __ldg(xj + 64);
+                const float x3 = __ldg(xj + 96);
+                const float x4 = __ldg(xj + 128);
+                const float x5 = __ldg(xj + 160);
+                const float x6 = __ldg(xj + 192);
+                const float x7 = __ldg(xj + 224);
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    s0[r][t] += c[r][0] * x0;
+                    s1[r][t] += c[r][1] * x1;
+                    s2[r][t] += c[r][2] * x2;
+                    s3[r][t] += c[r][3] * x3;
+                    s0[r][t] += c[r][4] * x4;
+                    s1[r][t] += c[r][5] * x5;
+                    s2[r][t] += c[r][6] * x6;
+                    s3[r][t] += c[r][7] * x7;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float sum = (s0[r][t] + s1[r][t]) + (s2[r][t] + s3[r][t]);
+                for (int off = 16; off > 0; off >>= 1)
+                    sum += __shfl_down_sync(0xffffffffu, sum, off);
+                if (lane == 0) yt[(long long)t * rows + (r0 + r)] = sum;
+            }
+        }
+    }
+}
+
+// `grid.y` = group of `nt` tokens; a warp owns `rows` weight rows of that
+// group. Only whole groups run -- the caller picks `nt` so it divides the
+// sub-batch and `rows` so it divides the projection's row count.
+#define SPILE_DELTA_GEMM_SYM(name, body, nt, rws)                              \
+    extern "C" __global__ void name(const unsigned char* __restrict__ w,       \
+                                    const float* __restrict__ x,               \
+                                    float* __restrict__ y, int cols,           \
+                                    long long row_bytes, int kind, int rows) {  \
+        body<nt, rws>(w, x, y, cols, row_bytes, rows);                         \
+    }
+SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q8rp_g8r2, matvec_body_q8rp_gr, 8, 2)

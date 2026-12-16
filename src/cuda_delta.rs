@@ -54,6 +54,14 @@ const SPLIT_TILES_DEFAULT: u32 = 0;
 /// which is token-for-token the same kernels.
 const CHUNK_TOKENS: usize = 16;
 
+/// Tokens per launch of the weight-stationary projection
+/// (`spile_delta_matvec_q8rp_g8r2`), and weight rows a warp owns in it: the
+/// kernel's `NT`/`ROWS`, which fix its register budget at `4 * NT * ROWS`
+/// accumulators. One launch per group of `GEMM_TOKENS` rows of the sub-batch.
+const GEMM_TOKENS: usize = 8;
+const GEMM_ROWS: usize = 2;
+const _: () = assert!(CHUNK_TOKENS.is_multiple_of(GEMM_TOKENS));
+
 /// The specialization for `kind`, or the runtime-kind kernel when this module
 /// has no variant for it.
 fn pick<'a>(
@@ -215,6 +223,13 @@ pub struct CudaDelta {
     /// four tokens per weight row, so a record's traffic is a quarter. The
     /// chunked path prefers them whenever the projection is one of those.
     matvec_t4: [Option<CudaFunction>; 3],
+    /// `spile_delta_matvec_q8rp_g8r2`: eight tokens against one decode of each
+    /// weight record, two records per warp so every activation load feeds two
+    /// products. This is the arm the chunked path wants -- the record is
+    /// 26.7 MB and the per-token walk re-reads it -- and `gemm_on` lets one
+    /// binary measure both (`SPILE_DELTA_GEMM=0`).
+    matvec_gemm: Option<CudaFunction>,
+    gemm_on: bool,
     beta_nt: [Option<CudaFunction>; 6],
     conv_nt: Option<CudaFunction>,
     update_gate_nt: Option<CudaFunction>,
@@ -921,6 +936,7 @@ impl CudaDelta {
             optional("spile_delta_matvec_q6rp_t4"),
             optional("spile_delta_matvec_q8rp_t4"),
         ];
+        let matvec_gemm = optional("spile_delta_matvec_q8rp_g8r2");
         let mut beta_nt: [Option<CudaFunction>; 6] = Default::default();
         for (k, slot) in beta_nt.iter_mut().enumerate() {
             *slot = optional(&format!("spile_delta_beta_nt{k}"));
@@ -1214,6 +1230,10 @@ impl CudaDelta {
             matvec_nt,
             matvec_rp_nt,
             matvec_t4,
+            matvec_gemm,
+            // The weight-stationary projection is the default; SPILE_DELTA_GEMM=0
+            // keeps the four-token arm so one binary can measure both.
+            gemm_on: std::env::var("SPILE_DELTA_GEMM").map_or(true, |v| v != "0"),
             beta_nt,
             conv_nt,
             update_gate_nt,
@@ -1400,13 +1420,14 @@ impl CudaDelta {
     fn attempt_chunk(&mut self, w: &LinearAttn, x: &[f32], n: usize) -> Result<Vec<f32>, String> {
         if !CHUNK_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
-                "CUDA DeltaNet chunk on: n={n} sub={CHUNK_TOKENS} kinds={}/{} t4={:?}",
+                "CUDA DeltaNet chunk on: n={n} sub={CHUNK_TOKENS} kinds={}/{} t4={:?} gemm={}",
                 self.qkv_kind,
                 self.out_kind,
                 self.matvec_t4
                     .iter()
                     .map(Option::is_some)
                     .collect::<Vec<_>>(),
+                self.matvec_gemm.is_some() && self.gemm_on,
             );
         }
         if self.chunk.is_none() {
@@ -1651,6 +1672,24 @@ impl CudaDelta {
         // records: the record's traffic is what a layer-token spends its time on
         // here (254 of 353 us), and it divides by four.
         let rp = if out { self.out_rp } else { self.qkv_rp };
+        // Eight tokens against one decode of each weight record, and two weight
+        // rows per warp so an activation load feeds two products: the record is
+        // 26.7 MB against a 2 MB L2, and the per-token walk re-reads it for
+        // every row. Only the repacked Q8_0 record, a cols that is a whole
+        // number of 256-value pairs (the pair stride the bit-identity rests
+        // on), a sub-batch that is whole groups of `GEMM_TOKENS` and a row
+        // count that is whole warp tiles.
+        if self.gemm_on
+            && rp
+            && kind == 3
+            && cols.is_multiple_of(256)
+            && m.is_multiple_of(GEMM_TOKENS)
+            && rows_total.is_multiple_of(warps * GEMM_ROWS)
+        {
+            if let Some(f) = self.matvec_gemm.clone() {
+                return self.launch_gemm(f, out, m, cols, row_bytes);
+            }
+        }
         let t4 = if rp && m.is_multiple_of(4) {
             match (kind, rp2) {
                 (4, true) => self.matvec_t4[0].clone(),
@@ -1693,6 +1732,54 @@ impl CudaDelta {
             .arg(&rows_i);
         // SAFETY: the same signature and record stride as the per-token
         // projection, with `m` rows in `grid.y` and one row per block-warp.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
+    }
+
+    /// One launch of the weight-stationary projection over `m` rows of the
+    /// sub-batch (a whole number of [`GEMM_TOKENS`] groups): `grid.x` walks the
+    /// weight rows in warp tiles of [`GEMM_ROWS`], `grid.y` is the token group
+    /// and every block decodes each record once, folding it against the
+    /// accumulators it keeps in registers.
+    fn launch_gemm(
+        &mut self,
+        f: CudaFunction,
+        out: bool,
+        m: usize,
+        cols: usize,
+        row_bytes: i64,
+    ) -> Result<(), String> {
+        let warps = (BLOCK / 32) as usize;
+        let (rows_total, _, _, kind) = self.matvec_shape(out);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                (rows_total / (warps * GEMM_ROWS)).min(MAX_GRID as usize) as u32,
+                (m / GEMM_TOKENS) as u32,
+                1,
+            ),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols_i, rows_i) = (cols as i32, rows_total as i32);
+        let stream = self.stream.clone();
+        let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+        let (w, x, y) = if out {
+            (&self.out_w, &chunk.value, &mut chunk.y)
+        } else {
+            (&self.qkv_w, &chunk.x, &mut chunk.proj)
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(y)
+            .arg(&cols_i)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows_i);
+        // SAFETY: the projection's own weight buffer and record stride, the
+        // sub-batch's x and out scratch (`GEMM_TOKENS` rows of `cols`), one row
+        // per block-warp.
         unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
         Ok(())
     }
@@ -2795,6 +2882,129 @@ mod tests {
         assert_eq!(s1.history, s2.history, "conv history");
         assert_eq!(s1.state, s2.state, "delta state");
         println!("CUDA DeltaNet q8rp t4: {n} rows bit-identical");
+    }
+
+    /// The weight-stationary projection (`q8rp_g8r2`): one decode of a record
+    /// against eight sub-batch rows, two records per warp. Three ways of the
+    /// same weights must agree bit for bit -- the per-token chain, the
+    /// four-token arm (`SPILE_DELTA_GEMM=0`) and this one -- which is what says
+    /// the grouped kernel re-associated nothing while it collapsed the record's
+    /// traffic and shared each activation load across two rows.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn q8rp_gemm_bits_match_one_token() {
+        let mut c = cfg();
+        c.hidden = 256;
+        c.ssm_state = 64;
+        c.ssm_dt_rank = 4;
+        c.ssm_inner = 256;
+        let mut w = weights(&c);
+        w.norm = vec![1.0; c.ssm_state];
+        let rows = w.qkv_gate.rows();
+        w.qkv_gate = q8one(rows, c.hidden, 7);
+        w.out = q8one(c.hidden, w.out.cols(), 11);
+        w.beta_alpha = q8one(w.beta_alpha.rows(), c.hidden, 13);
+        let mut stepwise = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        let mut chunked = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        assert!(chunked.chunk_ready(), "chunked kernels missing");
+        assert!(
+            chunked.matvec_gemm.is_some() && chunked.qkv_rp && chunked.gemm_on,
+            "the chunked path is not on the weight-stationary Q8_0 kernel: rp={} gemm={:?} on={} kind={}",
+            chunked.qkv_rp,
+            chunked.matvec_gemm.is_some(),
+            chunked.gemm_on,
+            chunked.qkv_kind,
+        );
+        // The four-token arm over the same weights, as the control the sixteen
+        // must match.
+        let mut grouped = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        grouped.gemm_on = false;
+        let n = CHUNK_TOKENS;
+        let mut x = vec![0.0f32; n * c.hidden];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = (((i * 37) as f32) * 0.011).sin();
+        }
+        let mut expect = Vec::new();
+        for i in 0..n {
+            let row = &x[i * c.hidden..(i + 1) * c.hidden];
+            expect.extend_from_slice(&stepwise.run(&w, row).unwrap());
+        }
+        let got = chunked.run_chunk(&w, &x, n).unwrap();
+        let t4 = grouped.run_chunk(&w, &x, n).unwrap();
+        for (k, ((a, b), g)) in expect.iter().zip(&got).zip(&t4).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "gemm row element {k}: {a} vs {b}");
+            assert_eq!(
+                b.to_bits(),
+                g.to_bits(),
+                "gemm vs t4 element {k}: {b} vs {g}"
+            );
+        }
+        let (s1, s2) = (
+            stepwise.export_state().unwrap(),
+            chunked.export_state().unwrap(),
+        );
+        assert_eq!(s1.history, s2.history, "conv history");
+        assert_eq!(s1.state, s2.state, "delta state");
+        println!("CUDA DeltaNet q8rp gemm: {n} rows bit-identical to the token loop and t4");
+    }
+
+    /// A/B of the two projection arms at the real delta shape (Q8_0 in, Q8_0
+    /// out, 2048 wide), one sixteen-token chunk a pass: the four-token arm
+    /// (`SPILE_DELTA_GEMM=0`) against the sixteen-token weight-stationary one.
+    /// Alternating rounds, so a clock or thermal swing cannot pick the winner,
+    /// and the two runs must agree bit for bit -- the bench is not allowed to
+    /// be fast by being different.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn bench_gemm_ab() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let n = CHUNK_TOKENS;
+        let xs: Vec<f32> = (0..n * c.hidden)
+            .map(|i| (((i * 37) as f32) * 0.011).sin())
+            .collect();
+        let mut new = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let mut old = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        old.gemm_on = false;
+        assert!(
+            new.matvec_gemm.is_some() && new.gemm_on && new.chunk_ready(),
+            "gemm arm unavailable"
+        );
+        assert!(old.chunk_ready());
+        let a = new.run_chunk(&w, &xs, n).unwrap();
+        let b = old.run_chunk(&w, &xs, n).unwrap();
+        assert_eq!(a.len(), b.len());
+        for (k, (p, q)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(p.to_bits(), q.to_bits(), "arm mismatch at {k}: {p} vs {q}");
+        }
+        let iters = 20u32;
+        let (mut tn, mut to) = (0.0f64, 0.0f64);
+        for _ in 0..3 {
+            new.stream.synchronize().unwrap();
+            let t = Instant::now();
+            for _ in 0..iters {
+                let _ = new.run_chunk(&w, &xs, n).unwrap();
+            }
+            new.stream.synchronize().unwrap();
+            tn += t.elapsed().as_secs_f64();
+            old.stream.synchronize().unwrap();
+            let t = Instant::now();
+            for _ in 0..iters {
+                let _ = old.run_chunk(&w, &xs, n).unwrap();
+            }
+            old.stream.synchronize().unwrap();
+            to += t.elapsed().as_secs_f64();
+        }
+        let per = |s: f64| s * 1e6 / (3 * iters) as f64;
+        println!(
+            "chunk16: gemm8r2 {:7.1} us ({:5.1} us/layer-token) | t4 {:7.1} us ({:5.1} us/layer-token) | {:.2}x",
+            per(tn),
+            per(tn) / n as f64,
+            per(to),
+            per(to) / n as f64,
+            per(to) / per(tn)
+        );
     }
 
     /// Parent probe with real checkpoint weights: blk1 from SPILE_PROBE_MODEL,
