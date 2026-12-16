@@ -583,6 +583,11 @@ fn mix_batch_into(
 /// exactly once.
 const REDUCE_TOKENS: usize = 16;
 
+/// Elements of every stream one tiled reduce block owns, alongside
+/// `REDUCE_TOKENS` tokens: one 64-byte chunk of `xn` and of `out` per token per
+/// stream, so the gather stays on cache lines it consumes whole.
+const REDUCE_BAND: usize = 16;
+
 /// The `SPILE_QUANT_ACT=1` chunk mix: both projections on the int8
 /// multi-activation kernels, with the chunk's activations quantized once (in
 /// parallel) and the gate consumed in the row-major order the kernels write.
@@ -712,7 +717,22 @@ fn mix_batch_quant_gated(
 /// Element `(t, i)` of the result is the same sum as [`mix_tail`]'s: the
 /// streams are visited in ascending `s` and `inv` scales the finished sum, so
 /// only the walk order over `(t, i)` differs and no sum is reordered.
-#[allow(clippy::too_many_arguments)]
+///
+/// The gate is the operand that is transposed against `xn`: a row `(s, i)` is
+/// contiguous in `t`, while `xn[t][s * hidden + i]` and `out[t][i]` are
+/// contiguous in `i`. Walking `i` alone (one accumulator per token) leaves the
+/// `xn` read and the `out` store as a 16-line gather per element index and
+/// measured ~2.2-2.8 ms/mix at `tokens = 256, hidden = 2048`, of which a
+/// sigmoid-free body still cost ~2.1 ms: the gather, not `expf`, was the cost
+/// (the exp-only pass is ~0.95 ms and a token-major walk sits on it at 0.92).
+/// So both axes are tiled at 16: a 16-element band of `16 * hc_count` gate
+/// rows is gathered into a `[token][element]` sigmoid tile once, and the `xn`
+/// read, the fma and the `out` store then move 16-float chunks (1.84 ms/mix,
+/// same bits -- the tile only fixes the address pattern, `s` is still summed
+/// ascending per element).
+// The tile's inner loop writes `st` transposed (`st[token][element]`), so an
+// iterator over `st[k]` cannot express it: the element index is the column.
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn reduce_batch_rowmajor(
     hidden: usize,
     hc_count: usize,
@@ -726,23 +746,53 @@ fn reduce_batch_rowmajor(
     let task = REDUCE_TOKENS * hidden;
     let body = |t0: usize, o: &mut [f32]| {
         let ntok = o.len() / hidden;
-        let mut acc = [0.0f32; REDUCE_TOKENS];
-        for i in 0..hidden {
-            for a in acc[..ntok].iter_mut() {
-                *a = 0.0;
-            }
+        let mut i = 0;
+        // The tiled band: `REDUCE_BAND` elements of every stream at once.
+        while i + REDUCE_BAND <= hidden {
+            let mut acc = [[0.0f32; REDUCE_BAND]; REDUCE_TOKENS];
+            let mut st = [[0.0f32; REDUCE_BAND]; REDUCE_TOKENS];
             for s in 0..hc_count {
-                let base = (s * hidden + i) * tokens + t0;
-                let g = &gate[base..base + ntok];
-                for (t, g) in g.iter().enumerate() {
-                    acc[t] += sigmoid(*g) * xn[(t0 + t) * dim + s * hidden + i];
+                for ii in 0..REDUCE_BAND {
+                    let col = s * hidden + i + ii;
+                    let base = col * tokens + t0;
+                    let g: &[f32; REDUCE_TOKENS] = gate[base..base + REDUCE_TOKENS]
+                        .try_into()
+                        .expect("one gate row is REDUCE_TOKENS wide");
+                    for k in 0..ntok {
+                        st[k][ii] = sigmoid(g[k]);
+                    }
+                }
+                for k in 0..ntok {
+                    let x = &xn[(t0 + k) * dim + s * hidden + i..][..REDUCE_BAND];
+                    for ii in 0..REDUCE_BAND {
+                        acc[k][ii] += st[k][ii] * x[ii];
+                    }
                 }
             }
-            // One store per output element, after every stream has landed in
-            // the accumulator -- the same order the token-major walk used.
-            for (t, a) in acc[..ntok].iter().enumerate() {
-                o[t * hidden + i] = a * inv;
+            for k in 0..ntok {
+                let o = &mut o[k * hidden + i..][..REDUCE_BAND];
+                for ii in 0..REDUCE_BAND {
+                    o[ii] = acc[k][ii] * inv;
+                }
             }
+            i += REDUCE_BAND;
+        }
+        // Whatever the band does not divide (a width under `REDUCE_BAND`, or a
+        // remainder): one element at a time, the same sum order.
+        while i < hidden {
+            let mut acc = [0.0f32; REDUCE_TOKENS];
+            for s in 0..hc_count {
+                let col = s * hidden + i;
+                let base = col * tokens + t0;
+                let g = &gate[base..base + ntok];
+                for (k, g) in g.iter().enumerate() {
+                    acc[k] += sigmoid(*g) * xn[(t0 + k) * dim + col];
+                }
+            }
+            for (k, a) in acc[..ntok].iter().enumerate() {
+                o[k * hidden + i] = a * inv;
+            }
+            i += 1;
         }
     };
     if tokens > REDUCE_TOKENS {
@@ -1447,6 +1497,150 @@ mod tests {
         println!("  reduce layouts: max abs {worst:e}, nonzero {bad}");
     }
 
+    /// Where the reduce's 3.4-4.7 ms/mix goes: the same
+    /// `mean_s(sigmoid(gate[j]) * xn[j])` walk over the row-major gate the qact
+    /// up-matmul writes, over a token-major copy of that gate, with a
+    /// sigmoid-free body and with `sigmoid` precomputed in a separate pass --
+    /// so the layout's cost and `expf`'s share are named separately instead of
+    /// guessed.
+    #[test]
+    #[ignore = "timing probe, run explicitly with --ignored"]
+    fn bench_hc_reduce_layouts() {
+        use std::time::Instant;
+        let hidden = 2048usize;
+        let hc_count = 4usize;
+        let tokens = 256usize;
+        let dim = hc_count * hidden;
+        let inv = 1.0 / hc_count as f32;
+        let reps = 20usize;
+        let xn: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 977) as f32 * 0.011).sin() * 0.3)
+            .collect();
+        let gate_rm: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 613) as f32 * 0.017).cos() * 3.0)
+            .collect();
+        let mut gate_tm = vec![0.0f32; tokens * dim];
+        for s in 0..hc_count {
+            for i in 0..hidden {
+                let row = s * hidden + i;
+                for t in 0..tokens {
+                    gate_tm[t * dim + row] = gate_rm[row * tokens + t];
+                }
+            }
+        }
+        let mut out = vec![0.0f32; tokens * hidden];
+        let mut sg = vec![0.0f32; tokens * dim];
+        let per_mix = |t: std::time::Duration| t.as_secs_f64() * 1e3 / reps as f64;
+        println!(
+            "reduce {} tok, {} streams x {hidden} (dim {dim}), {:.2}M sigmoid/mix",
+            tokens,
+            hc_count,
+            (tokens * dim) as f64 / 1e6
+        );
+        macro_rules! timed {
+            ($label:expr, $body:block) => {{
+                $body;
+                let t = Instant::now();
+                for _ in 0..reps {
+                    $body;
+                }
+                println!("  {:24} {:8.2} ms/mix", $label, per_mix(t.elapsed()));
+            }};
+        }
+
+        timed!("rowmaj (now)", {
+            reduce_batch_rowmajor(hidden, hc_count, inv, tokens, dim, &xn, &gate_rm, &mut out);
+        });
+
+        // Register-resident accumulators: 16 fixed slots, `g` a fixed-size
+        // array so the inner walk has no dynamic index and no bounds check.
+        let regs16 = |gate: &[f32], out: &mut [f32]| {
+            out.par_chunks_exact_mut(REDUCE_TOKENS * hidden)
+                .enumerate()
+                .with_min_len(1)
+                .for_each(|(b, o)| {
+                    let t0 = b * REDUCE_TOKENS;
+                    for i in 0..hidden {
+                        let mut acc = [0.0f32; REDUCE_TOKENS];
+                        for s in 0..hc_count {
+                            let col = s * hidden + i;
+                            let base = col * tokens + t0;
+                            let g: &[f32; REDUCE_TOKENS] =
+                                gate[base..base + REDUCE_TOKENS].try_into().unwrap();
+                            for k in 0..REDUCE_TOKENS {
+                                acc[k] += sigmoid(g[k]) * xn[(t0 + k) * dim + col];
+                            }
+                        }
+                        for k in 0..REDUCE_TOKENS {
+                            o[k * hidden + i] = acc[k] * inv;
+                        }
+                    }
+                });
+        };
+        timed!("rowmaj 16 regs", {
+            regs16(&gate_rm, &mut out);
+        });
+
+        timed!("tokenmajor (tm gate)", {
+            out.par_chunks_exact_mut(hidden)
+                .enumerate()
+                .with_min_len(1)
+                .for_each(|(rt, o)| {
+                    let x = &xn[rt * dim..(rt + 1) * dim];
+                    let g = &gate_tm[rt * dim..(rt + 1) * dim];
+                    for (x, g) in x.chunks_exact(hidden).zip(g.chunks_exact(hidden)) {
+                        for (o, (x, g)) in o.iter_mut().zip(x.iter().zip(g)) {
+                            *o += sigmoid(*g) * x;
+                        }
+                    }
+                    for v in o.iter_mut() {
+                        *v *= inv;
+                    }
+                });
+        });
+
+        timed!("sigmoid only (rm rows)", {
+            let s: f32 = gate_rm
+                .par_chunks(tokens)
+                .map(|r| r.iter().map(|&g| sigmoid(g)).sum::<f32>())
+                .sum();
+            std::hint::black_box(s);
+        });
+
+        timed!("sigmoid pass (rm rows)", {
+            sg.par_chunks_mut(tokens)
+                .zip(gate_rm.par_chunks(tokens))
+                .for_each(|(o, g)| {
+                    for (o, g) in o.iter_mut().zip(g) {
+                        *o = sigmoid(*g);
+                    }
+                });
+        });
+        timed!("rowmaj 16 regs no-exp", {
+            regs16(&sg, &mut out);
+        });
+
+        // The transpose route the tile replaced: gate token-major + the
+        // token-major walk would sit on the exp floor, but building the
+        // token-major gate costs a full strided pass of its own.
+        let mut gtm2 = vec![0.0f32; tokens * dim];
+        timed!("gate transpose 16x16", {
+            gtm2.par_chunks_mut(64 * dim)
+                .enumerate()
+                .for_each(|(b, blk)| {
+                    let t0 = b * 64;
+                    for i0 in (0..dim).step_by(16) {
+                        for t in 0..64 {
+                            for ii in 0..16 {
+                                blk[t * dim + i0 + ii] = gate_rm[(i0 + ii) * tokens + t0 + t];
+                            }
+                        }
+                    }
+                });
+        });
+        std::hint::black_box(&out);
+    }
+
     /// The `SPILE_QUANT_ACT=1` chunk mix, checked element by element against
     /// per-token window calls of the very same int8 kernels.
     ///
@@ -1524,32 +1718,35 @@ mod tests {
     /// the int8 low-rank re-quantization, which is 1e-2 wide.
     #[test]
     fn the_rowmajor_reduce_is_bit_exact_to_the_scalar_sum() {
-        let hidden = 8usize;
-        let hc_count = 4usize;
-        let tokens = REDUCE_TOKENS;
-        let dim = hc_count * hidden;
-        let inv = 1.0 / hc_count as f32;
-        let xn: Vec<f32> = (0..tokens * dim)
-            .map(|i| ((i % 97) as f32 * 0.11).sin() * 0.7)
-            .collect();
-        let gate: Vec<f32> = (0..tokens * dim)
-            .map(|i| ((i % 61) as f32 * 0.23).cos() * 2.5)
-            .collect();
-        let mut got = vec![0.0f32; tokens * hidden];
-        reduce_batch_rowmajor(hidden, hc_count, inv, tokens, dim, &xn, &gate, &mut got);
-        for t in 0..tokens {
-            for i in 0..hidden {
-                let mut acc = 0.0f32;
-                for s in 0..hc_count {
-                    let row = s * hidden + i;
-                    acc += sigmoid(gate[row * tokens + t]) * xn[t * dim + row];
+        // hidden 8 exercises the scalar tail (no full band), hidden 32 and 40
+        // the tiled body plus a remainder band.
+        for hidden in [8usize, 32, 40] {
+            let hc_count = 4usize;
+            let tokens = REDUCE_TOKENS;
+            let dim = hc_count * hidden;
+            let inv = 1.0 / hc_count as f32;
+            let xn: Vec<f32> = (0..tokens * dim)
+                .map(|i| ((i % 97) as f32 * 0.11).sin() * 0.7)
+                .collect();
+            let gate: Vec<f32> = (0..tokens * dim)
+                .map(|i| ((i % 61) as f32 * 0.23).cos() * 2.5)
+                .collect();
+            let mut got = vec![0.0f32; tokens * hidden];
+            reduce_batch_rowmajor(hidden, hc_count, inv, tokens, dim, &xn, &gate, &mut got);
+            for t in 0..tokens {
+                for i in 0..hidden {
+                    let mut acc = 0.0f32;
+                    for s in 0..hc_count {
+                        let row = s * hidden + i;
+                        acc += sigmoid(gate[row * tokens + t]) * xn[t * dim + row];
+                    }
+                    let want = acc * inv;
+                    assert_eq!(
+                        got[t * hidden + i].to_bits(),
+                        want.to_bits(),
+                        "hidden {hidden} token {t} element {i}"
+                    );
                 }
-                let want = acc * inv;
-                assert_eq!(
-                    got[t * hidden + i].to_bits(),
-                    want.to_bits(),
-                    "token {t} element {i}"
-                );
             }
         }
     }

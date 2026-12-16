@@ -62,6 +62,65 @@ fn quant_act_type(ty: GgmlType) -> bool {
     )
 }
 
+/// Smallest tensor window that gets [`Advice::Sequential`] on the weight map.
+///
+/// The three per-layer expert tensors (`ffn_{gate,up,down}_exps`) are 100+ MiB
+/// each and are streamed front-to-back once per prefill chunk; every other
+/// tensor in the checkpoint (attention, router, norms, embeddings) is small
+/// enough that the page cache keeps it across chunks on its own, and advising
+/// it sequential would make the kernel drop those reusable pages. 64 MiB
+/// splits the two classes cleanly. Override with `SPILE_MADVISE_MIN_MB`.
+const MADVISE_MIN_BYTES: usize = 64 << 20;
+
+/// The mapping advice in force, from `SPILE_MADVISE`:
+/// `seq` (default), `random`, `willneed`, `normal`, or `off` to leave the
+/// mapping alone. Parsed once per process.
+fn mapped_advice() -> Option<memmap2::Advice> {
+    use std::sync::OnceLock;
+    static ADVICE: OnceLock<Option<memmap2::Advice>> = OnceLock::new();
+    *ADVICE.get_or_init(|| match std::env::var("SPILE_MADVISE").ok().as_deref() {
+        Some("off") => None,
+        Some("normal") => Some(memmap2::Advice::Normal),
+        Some("random") => Some(memmap2::Advice::Random),
+        Some("willneed") => Some(memmap2::Advice::WillNeed),
+        _ => Some(memmap2::Advice::Sequential),
+    })
+}
+
+/// Read-path advice for one mapped weight window.
+///
+/// The checkpoint (28 GB) is bigger than RAM on the serving box (15.7 GB, no
+/// swap), so a chunked prefill re-reads the expert stream from the device
+/// every chunk: pages faulted for layer 3 are evicted long before layer 40
+/// ends, and the next chunk starts over. Fault-at-a-time readahead is
+/// [128 KiB][ra]; `MADV_SEQUENTIAL` lets the kernel widen that window and drop
+/// pages behind the faulting address instead of holding dead expert bytes
+/// against the following tensors. The advice only changes reclaim and
+/// readahead policy, never the bytes a kernel reads, so results stay
+/// bit-identical.
+///
+/// [ra]: https://man7.org/linux/man-pages/man2/madvise.2.html
+fn advise_window(map: &Mmap, start: usize, len: usize) {
+    use std::sync::OnceLock;
+    static MIN: OnceLock<usize> = OnceLock::new();
+    let Some(advice) = mapped_advice() else {
+        return;
+    };
+    let min = *MIN.get_or_init(|| {
+        std::env::var("SPILE_MADVISE_MIN_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|m| m << 20)
+            .unwrap_or(MADVISE_MIN_BYTES)
+    });
+    if len < min {
+        return;
+    }
+    // Best effort: a kernel that rejects the advice (or a VMA count limit)
+    // must not fail the load, since the advice is a hint.
+    let _ = map.advise_range(advice, start, len);
+}
+
 /// Where a tensor's bytes live.
 #[derive(Clone)]
 pub enum Storage {
@@ -157,6 +216,7 @@ impl Qt {
         if start.checked_add(len)? > map.len() {
             return None;
         }
+        advise_window(&map, start, len);
         Some(Self {
             ty,
             rows,
