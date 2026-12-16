@@ -17,6 +17,102 @@ use std::time::{Duration, Instant};
 use crate::profile;
 
 // ---------------------------------------------------------------------------
+// Grouped routed-path sub-stage profile (`SPILE_MOE_PROFILE=1`).
+//
+// `SPILE_PROFILE`'s `moe.routed` slot is one number for the whole grouped pass:
+// `Groups::build`, the cache bookkeeping, the chunk activation quantize, the
+// three projection calls, the activation quantize and the weighted scatter. The
+// kernels themselves were timed out of context by `mimic_chunk256_bench`, so
+// the bench-vs-serve gap needs the served layers split the same way. One
+// relaxed `Instant::now()` pair per stage, behind a cached env probe; the
+// totals print from an `atexit` hook, so `serve` and `qwen4` both get a line
+// without touching `main.rs`.
+// ---------------------------------------------------------------------------
+
+mod sprof {
+    use super::{atexit, AtomicU64, OnceLock};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    /// `Groups::build` over the chunk's picks.
+    pub const GROUPS: usize = 0;
+    /// `ExpertCache::record` / `fits` / `streamed` bookkeeping.
+    pub const CACHE: usize = 1;
+    /// The chunk's `Q8Act::quantize` pass (`grouped_routed`).
+    pub const XS_Q: usize = 2;
+    /// Flat pass layout: live list, block bases, windows, `gate`/`up` allocs.
+    pub const LAYOUT: usize = 3;
+    /// `gate_exps` flat kernel.
+    pub const GATE: usize = 4;
+    /// `up_exps` flat kernel.
+    pub const UP: usize = 5;
+    /// `silu(gate) * up` + per-member `Q8Act` quantize (`down_acts`).
+    pub const ACT_Q: usize = 6;
+    /// `down_exps` flat kernel.
+    pub const DOWN: usize = 7;
+    /// The per-token weighted read + route-order accumulate onto `out`.
+    pub const SCATTER: usize = 8;
+    pub const N: usize = 9;
+
+    pub static NAMES: [&str; N] = [
+        "groups", "cache", "xs_q", "layout", "gate", "up", "act_q", "down", "scatter",
+    ];
+    pub static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+
+    pub fn on() -> bool {
+        *ON.get_or_init(|| {
+            let on = std::env::var("SPILE_MOE_PROFILE")
+                .map(|v| v == "1" || v == "2")
+                .unwrap_or(false);
+            if on {
+                unsafe {
+                    atexit(dump);
+                }
+            }
+            on
+        })
+    }
+
+    pub fn stamp() -> Option<Instant> {
+        if on() {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
+    pub fn lap(t0: Option<Instant>, slot: usize) {
+        if let Some(t0) = t0 {
+            NS[slot].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    extern "C" fn dump() {
+        let calls = CALLS.load(Relaxed).max(1);
+        let mut line = String::new();
+        let mut total = 0f64;
+        for (i, name) in NAMES.iter().enumerate() {
+            let ms = NS[i].load(Relaxed) as f64 / 1e6 / calls as f64;
+            total += ms;
+            line.push_str(&format!("{name} {ms:.2} | "));
+        }
+        eprintln!(
+            "moe sub-stage profile: {calls} chunk-layers, ms per chunk-layer: {line}sum {total:.2}"
+        );
+    }
+
+    pub fn count_call() {
+        if on() {
+            CALLS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+use sprof::{lap, stamp};
+
+// ---------------------------------------------------------------------------
 // Expert popularity instrumentation (`SPILE_MOE_POPULARITY=1`).
 //
 // Counts, per (layer, expert), how many routed selections the router made.
@@ -1434,13 +1530,17 @@ fn grouped_routed(
 ) {
     let hidden = cfg.hidden;
     let k = cfg.n_experts_used.min(cfg.n_experts);
+    sprof::count_call();
+    let t = stamp();
     let groups = Groups::build(picks, cfg.n_experts, k);
+    lap(t, sprof::GROUPS);
 
     // Cache bookkeeping matches the per-token path: one affinity record per
     // token's picks, and a streamed miss per pick when nothing can be held.
     // The grouped path itself never reads bytes out of the cache: every expert
     // window is dotted straight from the mapping, so an expert's weights are
     // read once per chunk and never copied into a staging buffer.
+    let t = stamp();
     for p in picks {
         cache.record(block, p);
     }
@@ -1449,6 +1549,7 @@ fn grouped_routed(
             cache.streamed(k);
         }
     }
+    lap(t, sprof::CACHE);
 
     // The flat pass needs an integer activation kernel for all three families;
     // anything else keeps the per-window loop (which decides per window).
@@ -1463,10 +1564,12 @@ fn grouped_routed(
         // Under `SPILE_QUANT_ACT` every expert dots the *same* gathered rows
         // for gate and up, so the chunk's activation quantization is done once
         // here instead of once per expert window.
+        let t = stamp();
         let xs_acts: Vec<Q8Act> = (0..tokens)
             .into_par_iter()
             .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
             .collect();
+        lap(t, sprof::XS_Q);
         grouped_flat(cfg, w, tokens, picks, &groups, &xs_acts, out);
     } else {
         grouped_windows(cfg, w, xs, tokens, picks, &groups, out);
@@ -1618,6 +1721,7 @@ fn grouped_flat(
     // member count each block holds. `matmul_groups_acts_rowmajor` skips an
     // empty group without consuming output, so the blocks are laid out in
     // exactly this order.
+    let t_lay = stamp();
     let live: Vec<(usize, usize)> = (0..cfg.n_experts)
         .map(|e| (e, groups.start[e + 1] - groups.start[e]))
         .filter(|&(_, n)| n > 0)
@@ -1644,18 +1748,25 @@ fn grouped_flat(
         })
         .collect();
 
-    let mut gate = vec![0.0f32; f * total];
-    let mut up = vec![0.0f32; f * total];
+    let (mut gate, mut up, mut down) = flat_buffers_take();
+    gate.resize(f * total, 0.0);
+    up.resize(f * total, 0.0);
+    lap(t_lay, sprof::LAYOUT);
+    let t = stamp();
     assert!(
         w.gate_exps
             .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut gate),
         "gate_exps has no multi-activation kernel"
     );
+    lap(t, sprof::GATE);
+    let t = stamp();
     assert!(
         w.up_exps
             .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut up),
         "up_exps has no multi-activation kernel"
     );
+    lap(t, sprof::UP);
+    let t = stamp();
     // `silu(gate) * up` is folded into the `down` activation quantize: each
     // member's row is gathered out of its expert's strided block column, the
     // two projections are combined exactly as the per-window loop combines them
@@ -1688,8 +1799,7 @@ fn grouped_flat(
             },
         )
         .collect();
-    drop(gate);
-    drop(up);
+    lap(t, sprof::ACT_Q);
 
     let members: Vec<usize> = (0..total).collect();
     let dwindows: Vec<ActGroup<'_>> = live
@@ -1700,12 +1810,17 @@ fn grouped_flat(
             order: &members[groups.start[e]..groups.start[e] + n],
         })
         .collect();
-    let mut down = vec![0.0f32; hidden * total + hidden];
+    let t = stamp();
+    down.resize(hidden * total + hidden, 0.0);
+    // The trailing row stands in for a pick that named an expert the model does
+    // not have; it is written by nothing, so it is zeroed here (8 KiB).
+    down[hidden * total..].fill(0.0);
     assert!(
         w.down_exps
             .matmul_groups_acts_rowmajor(&dwindows, &down_acts, &mut down[..hidden * total]),
         "down_exps has no multi-activation kernel"
     );
+    lap(t, sprof::DOWN);
 
     // Per token: each pick's `down` column is read straight out of its expert's
     // block, scaled by the router weight, summed in route order (slot 0 first)
@@ -1714,6 +1829,7 @@ fn grouped_flat(
     // zero-fill, its write and its read-back gone. The trailing zero row in
     // `down` stands in for a pick that named an expert the model does not have,
     // so that slot contributes the same `+0.0` a zeroed `prod` row did.
+    let t = stamp();
     out.par_chunks_mut(hidden).enumerate().for_each_init(
         || vec![0.0f32; hidden],
         |acc, (t, row)| {
@@ -1740,7 +1856,64 @@ fn grouped_flat(
             }
         },
     );
+    lap(t, sprof::SCATTER);
+    flat_buffers_put(gate, up, down);
 }
+
+/// The flat pass' three projection buffers, reused across layer-chunks.
+///
+/// `gate`/`up` are `f * total` and `down` is `hidden * total` f32s -- 24 MiB at
+/// the serve's chunk 256 (256 tokens x 8 picks = 2048 members) -- and every
+/// layer-chunk allocated them afresh: a 24 MiB `mmap`, a page fault per 4 KiB,
+/// a kernel-side zero-fill, then `munmap` on drop. The kernels write every
+/// element of `gate[..f * total]` (`matmul_groups_acts_rowmajor` asserts its
+/// output length is exactly the summed block size) and every element of
+/// `down[..hidden * total]`, so the fill was pure overhead and the *values* are
+/// unchanged by dropping it: the buffers only need `resize`, which neither
+/// faults nor zeroes when the length is already right. Keeping them per thread
+/// costs one 24 MiB working set and removes ~50 alloc/fault/zero rounds per
+/// 256-token prefill chunk.
+///
+/// Only the caller thread touches them (`grouped_flat` is called from the layer
+/// thread, never from inside a rayon job), so a `thread_local` `RefCell` is
+/// enough; they are taken out for the call and put back before it returns, so a
+/// re-entrant call would just allocate instead of aliasing.
+mod flat_buf {
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub struct Buffers {
+        pub gate: Vec<f32>,
+        pub up: Vec<f32>,
+        pub down: Vec<f32>,
+    }
+
+    thread_local! {
+        static BUF: RefCell<Buffers> = RefCell::new(Buffers::default());
+    }
+
+    pub fn take() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            (
+                std::mem::take(&mut b.gate),
+                std::mem::take(&mut b.up),
+                std::mem::take(&mut b.down),
+            )
+        })
+    }
+
+    pub fn put(gate: Vec<f32>, up: Vec<f32>, down: Vec<f32>) {
+        BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            b.gate = gate;
+            b.up = up;
+            b.down = down;
+        });
+    }
+}
+
+use flat_buf::{put as flat_buffers_put, take as flat_buffers_take};
 
 /// [`grouped_flat`]'s per-window fallback: one `matmul_rows` call per
 /// `(expert, matrix)` window, exactly as the grouped path has always run it.
@@ -2657,6 +2830,19 @@ mod tests {
                         grouped_flat(&c, &w, tokens, &picks, &groups, &xs_acts, &mut outf);
                     }
                     let flat = t.elapsed().as_secs_f64() / REPS as f64;
+                    // (f) the full served path -- `Groups::build`, the cache
+                    // bookkeeping, the chunk `xs_acts` quantize and the flat
+                    // pass: exactly what `moe.routed` wraps, so a bench-vs-serve
+                    // gap that is not a kernel is visible here.
+                    let mut cache = ExpertCache::new(0);
+                    let mut out_full = vec![0.0f32; tokens * hidden];
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        out_full.iter_mut().for_each(|v| *v = 0.0);
+                        grouped_routed(&c, &w, &xs, tokens, &picks, &mut cache, 0, &mut out_full);
+                    }
+                    let full = t.elapsed().as_secs_f64() / REPS as f64;
+                    assert_eq!(out_full, outf, "grouped_routed must match grouped_flat");
                     // (e) the flat pass' whole-chunk glue alone: silu over
                     // `f * total`, the weighted prod multiply, the route-order
                     // accumulate. Uniform-sized expert blocks put member `i`'s
@@ -2707,14 +2893,17 @@ mod tests {
                     );
                     println!(
                         "  t{threads}: windows {:6.2} ms ({:6.1} GMAC/s, {:.2} GB/s) | \
-                         flat {:6.2} ms ({:6.1} GMAC/s, {:.2} GB/s) | glue share {:4.1}%",
+                         flat {:6.2} ms ({:6.1} GMAC/s, {:.2} GB/s) | glue share {:4.1}% | \
+                         full served path {:6.2} ms (glue+groups+bookkeeping {:5.2} ms)",
                         win * 1e3,
                         rate(win),
                         (gate_bytes + down_bytes) as f64 / win / 1e9,
                         flat * 1e3,
                         rate(flat),
                         (gate_bytes + down_bytes) as f64 / flat / 1e9,
-                        100.0 * glue / flat
+                        100.0 * glue / flat,
+                        full * 1e3,
+                        (full - flat) * 1e3
                     );
                 });
         }

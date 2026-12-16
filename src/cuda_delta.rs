@@ -12,7 +12,8 @@
 use crate::quant::GgmlType;
 use crate::qwen4::{LinearAttn, Qwen4Config};
 use cudarc::driver::{
-    CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
+    PushKernelArg,
 };
 use std::sync::Arc;
 
@@ -53,6 +54,29 @@ const SPLIT_TILES_DEFAULT: u32 = 0;
 /// that is not a multiple of this runs its tail through the per-token path,
 /// which is token-for-token the same kernels.
 const CHUNK_TOKENS: usize = 16;
+
+/// Rows one chunked-prefill sub-batch runs, as [`CHUNK_TOKENS`] unless
+/// `SPILE_DELTA_CHUNK` overrides it (rounded down to a whole [`GEMM_TOKENS`]
+/// group, clamped to 8..=256) so one binary can sweep the sub-batch size.
+///
+/// Every kernel already loops tokens inside (`grid.y` = token for the
+/// projections, an explicit token loop for the conv and the delta rule), so the
+/// sub-batch size is purely how many rows share one upload, one set of four
+/// launches and one readback. Measured on the 3050 at 16 / 64 / 256 rows it
+/// does not move the projection at all (240.9 / 242.5 / 242.3 us a
+/// layer-token), so the default stays at the smallest scratch.
+fn chunk_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        match std::env::var("SPILE_DELTA_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(n) => (n / GEMM_TOKENS * GEMM_TOKENS).clamp(GEMM_TOKENS, 256),
+            None => CHUNK_TOKENS,
+        }
+    })
+}
 
 /// Tokens per launch of the weight-stationary projection
 /// (`spile_delta_matvec_q8rp_g8r2`), and weight rows a warp owns in it: the
@@ -236,6 +260,9 @@ pub struct CudaDelta {
     /// Chunk scratch: one sub-batch of [`CHUNK_TOKENS`] rows. Allocated on the
     /// first chunked prefill, so a decode-only session never pays for it.
     chunk: Option<ChunkScratch>,
+    /// The device every buffer above lives on, kept for the chunk scratch's
+    /// page-locked staging (`alloc_pinned` needs the context, not the stream).
+    ctx: Arc<CudaContext>,
     /// Set when the scratch could not be allocated at all: a device that cannot
     /// afford it keeps the per-token chain instead of failing the prefill.
     chunk_off: bool,
@@ -289,6 +316,15 @@ struct ChunkScratch {
     value: CudaSlice<f32>,
     y: CudaSlice<f32>,
     factors: CudaSlice<f32>,
+    /// Rows this scratch was sized for ([`chunk_rows`] at allocation).
+    rows: usize,
+    /// Page-locked staging for the sub-batch's rows in and out. A pageable
+    /// `&[f32]` makes cudarc's "async" copy a synchronizing one, so every
+    /// sub-batch used to stall the host and drain the stream twice around work
+    /// that is a single burst; pinned, the copies are enqueued like the
+    /// launches and the one explicit sync at the end is the only drain.
+    x_host: PinnedHostSlice<f32>,
+    y_host: PinnedHostSlice<f32>,
 }
 
 impl std::fmt::Debug for CudaDelta {
@@ -1226,6 +1262,7 @@ impl CudaDelta {
             y,
             x_host,
             y_host,
+            ctx: ctx.clone(),
             graph: None,
             matvec_nt,
             matvec_rp_nt,
@@ -1451,10 +1488,11 @@ impl CudaDelta {
         }
         let mut out = Vec::with_capacity(n * self.hidden);
         let mut done = 0;
-        while done + CHUNK_TOKENS <= n {
-            let rows = &x[done * self.hidden..(done + CHUNK_TOKENS) * self.hidden];
-            self.chunk_step(w, rows, &mut out)?;
-            done += CHUNK_TOKENS;
+        let rows = chunk_rows();
+        while done + rows <= n {
+            let xs = &x[done * self.hidden..(done + rows) * self.hidden];
+            self.chunk_step(w, xs, &mut out)?;
+            done += rows;
         }
         // A tail shorter than a sub-batch runs the per-token chain, which is the
         // same kernels token for token.
@@ -1466,9 +1504,9 @@ impl CudaDelta {
         Ok(out)
     }
 
-    /// The scratch one sub-batch needs, sized by [`CHUNK_TOKENS`].
+    /// The scratch one sub-batch needs, sized by [`chunk_rows`].
     fn alloc_chunk(&self) -> Result<ChunkScratch, String> {
-        let n = CHUNK_TOKENS;
+        let n = chunk_rows();
         let z = |len: usize| {
             self.stream
                 .alloc_zeros::<f32>(len)
@@ -1481,6 +1519,9 @@ impl CudaDelta {
             value: z(n * self.v * self.d)?,
             y: z(n * self.hidden)?,
             factors: z(n * 2 * self.v)?,
+            rows: n,
+            x_host: crate::cuda_common::pinned_f32(&self.ctx, n * self.hidden)?,
+            y_host: crate::cuda_common::pinned_f32(&self.ctx, n * self.hidden)?,
         })
     }
 
@@ -1489,7 +1530,7 @@ impl CudaDelta {
     /// kernel (`grid.y` = token) or, when the checkpoint's projection type has
     /// no device decode, one CPU matvec per row as before.
     fn chunk_step(&mut self, w: &LinearAttn, xs: &[f32], out: &mut Vec<f32>) -> Result<(), String> {
-        let m = CHUNK_TOKENS;
+        let m = self.chunk.as_ref().ok_or("no chunk scratch")?.rows;
         let stream = self.stream.clone();
         let hidden = self.hidden;
         // SPILE_DELTA_HOST: drain after each stage so the line says which kernel
@@ -1507,8 +1548,13 @@ impl CudaDelta {
         }
         {
             let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            chunk
+                .x_host
+                .as_mut_slice()
+                .map_err(|e| format!("CUDA chunk staging: {e}"))?
+                .copy_from_slice(xs);
             stream
-                .memcpy_htod(xs, &mut chunk.x)
+                .memcpy_htod(&chunk.x_host, &mut chunk.x)
                 .map_err(|e| format!("CUDA chunk upload: {e}"))?;
         }
         // 0. beta/alpha per row.
@@ -1645,17 +1691,21 @@ impl CudaDelta {
         mark!(chunkprof::OUT);
         {
             let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
-            let mut host = vec![0.0f32; m * hidden];
             stream
-                .memcpy_dtoh(&chunk.y, &mut host)
+                .memcpy_dtoh(&chunk.y, &mut chunk.y_host)
                 .map_err(|e| format!("CUDA chunk readback: {e}"))?;
             stream
                 .synchronize()
                 .map_err(|e| format!("CUDA chunk readback: {e}"))?;
+            let host = chunk
+                .y_host
+                .as_slice()
+                .map_err(|e| format!("CUDA chunk readback: {e}"))?;
+            debug_assert_eq!(host.len(), m * hidden);
             if !host.iter().all(|v| v.is_finite()) {
                 return Err("non-finite output".into());
             }
-            out.extend_from_slice(&host);
+            out.extend_from_slice(host);
         }
         mark!(chunkprof::READ);
         let _ = at;

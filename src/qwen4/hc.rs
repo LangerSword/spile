@@ -89,6 +89,9 @@ thread_local! {
     static XN: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static LO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static GATE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// The chunk norm's row buffer, one per thread so a prefill chunk does not
+    /// allocate (and zero-fill) 8 MiB on every mix.
+    static XN_BATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static LOGITS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     /// Row-major chunk projection output (`dim * tokens`) of the int8 batch
     /// path: the multi-activation kernels write it directly, so the chunk mix
@@ -183,6 +186,92 @@ fn norm_streams_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]
         };
         rmsnorm(x, gamma, cfg.eps, o);
     }
+}
+
+/// How many streams [`norm_streams_quant_into`] can carry in registers at once.
+const NORM_ILP: usize = 8;
+
+/// [`norm_streams_into`] with the streams' sum-of-squares chains interleaved,
+/// plus the Q8_0 activation of the row it just wrote.
+///
+/// Bit-exact to `norm_streams_into` followed by `Q8Act::quantize`: each
+/// stream's sum still starts at `0.0` and accumulates in ascending `i` over
+/// that stream's own slice, the mean divide, `eps`, the reciprocal root and
+/// the `x * inv_rms * w` scale-out are the same operations in the same order,
+/// and the quantize is handed the identical f32 row. Only the *interleaving*
+/// of the independent streams changes -- which is what makes it faster: one
+/// chain of 2048 dependent `vaddss` costs its 4-cycle latency 2048 times, so
+/// four chains in flight hide it and the sum runs at one add per cycle.
+///
+/// The quantize rides along because the row it reads (32 KiB at the prefill
+/// shapes) was written a few hundred nanoseconds earlier by this same core:
+/// what was a cold 8 MiB re-read per chunk is an L1/L2 hit.
+fn norm_streams_quant_into(cfg: &Qwen4Config, hc: &Hc, stream: &[f32], out: &mut [f32]) -> Q8Act {
+    let hidden = cfg.hidden;
+    let dim = hc_dim(cfg);
+    assert_eq!(
+        stream.len(),
+        dim,
+        "hyper-connection stream has the wrong length"
+    );
+    assert!(
+        hc.norm.len() == dim || hc.norm.len() == hidden,
+        "hc norm gamma must be {hidden} or {dim} long, got {}",
+        hc.norm.len()
+    );
+    let shared = hc.norm.len() == hidden;
+    let n = dim / hidden;
+    if n == 0 || n > NORM_ILP {
+        // Nothing to interleave (or more streams than registers): the serial
+        // walk, unchanged, and the quantize on top of it.
+        norm_streams_into(cfg, hc, stream, out);
+        return Q8Act::quantize(&out[..dim]);
+    }
+    let mut ss = [0.0f32; NORM_ILP];
+    // Ascending `i` within every stream; the four-chain shape is spelled out
+    // because it is the one every Qwen4 checkpoint has and it is the one where
+    // the extra ILP pays.
+    if n == 4 {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..hidden {
+            let v0 = stream[i];
+            let v1 = stream[hidden + i];
+            let v2 = stream[2 * hidden + i];
+            let v3 = stream[3 * hidden + i];
+            a0 += v0 * v0;
+            a1 += v1 * v1;
+            a2 += v2 * v2;
+            a3 += v3 * v3;
+        }
+        ss[0] = a0;
+        ss[1] = a1;
+        ss[2] = a2;
+        ss[3] = a3;
+    } else {
+        for i in 0..hidden {
+            for (s, acc) in ss[..n].iter_mut().enumerate() {
+                let v = stream[s * hidden + i];
+                *acc += v * v;
+            }
+        }
+    }
+    let width = hidden as f32;
+    for (s, sum) in ss[..n].iter().enumerate() {
+        // `src`/`dst` are the same slices `norm_streams_into` would hand
+        // `rmsnorm`; only the loop over `s` is shared with the sums above.
+        let src = &stream[s * hidden..(s + 1) * hidden];
+        let dst = &mut out[s * hidden..(s + 1) * hidden];
+        let gamma = if shared {
+            &hc.norm[..]
+        } else {
+            &hc.norm[s * hidden..(s + 1) * hidden]
+        };
+        let inv_rms = 1.0 / (*sum / width + cfg.eps).sqrt();
+        for i in 0..hidden {
+            dst[i] = src[i] * inv_rms * gamma[i];
+        }
+    }
+    Q8Act::quantize(&out[..dim])
 }
 
 /// The reference's gated reduction of the streams to one hidden vector.
@@ -485,8 +574,14 @@ fn apply_normed_into(
 /// [`dot_row`](crate::quant::dot_row) the per-token [`mix`] uses, so the rows
 /// are bit-identical to calling `mix` once per token.
 pub fn mix_batch(cfg: &Qwen4Config, hc: &Hc, streams: &[f32], tokens: usize) -> Vec<f32> {
-    let mut xn = Vec::new();
-    mix_batch_into(cfg, hc, streams, tokens, &mut xn)
+    // A fresh `Vec` per call costs an 8 MiB zero fill and then a page-range
+    // fault-in at these shapes, every one of the ~80 chunk mixes a prefill
+    // token's layers run. The buffer is fully written by the norm pass before
+    // anything reads it, so reusing it needs no fill and cannot change a value.
+    let mut xn = XN_BATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let out = mix_batch_into(cfg, hc, streams, tokens, &mut xn);
+    XN_BATCH.with(|c| *c.borrow_mut() = xn);
+    out
 }
 
 /// [`mix_batch`] that also hands back the normalized chunk for
@@ -518,20 +613,40 @@ fn mix_batch_into(
         tokens * dim,
         "hyper-connection chunk has the wrong length"
     );
-    xn.clear();
-    xn.resize(tokens * dim, 0.0);
-    // Per token the four stream norms are independent, so splitting on the
-    // token cannot change a value; at chunk 256 the serial walk is 2.3 ms of
-    // the mix (the decode path's single-token split is different -- there the
-    // fork costs more than the work).
-    xn.par_chunks_exact_mut(dim)
-        .zip(streams.par_chunks_exact(dim))
-        .for_each(|(row, x)| norm_streams_into(cfg, hc, x, row));
-
+    // Sized without a fill: the norm pass below (fused or not) writes every
+    // element of every row before anything reads it, and the buffer is reused
+    // across chunks.
+    scratch_len(xn, tokens * dim);
     let lowrank = lowrank(cfg, hc);
     let mut out = vec![0.0f32; tokens * hidden];
-    if mix_batch_quant_into(cfg, hc, tokens, lowrank, xn, &mut out) {
-        return out;
+    // When the int8 block below is going to run, the norm pass quantizes the
+    // row it just wrote instead of leaving a second walk to re-read it cold --
+    // see `norm_streams_quant_into`. The values are the ones that second walk
+    // would have produced, so the block's output is unchanged.
+    if quant_path_applies(hc, tokens, dim, lowrank) {
+        let mut rows: Vec<(usize, Q8Act)> = xn
+            .par_chunks_exact_mut(dim)
+            .zip(streams.par_chunks_exact(dim))
+            .enumerate()
+            .map(|(t, (row, x))| (t, norm_streams_quant_into(cfg, hc, x, row)))
+            .collect();
+        // An indexed parallel collect already keeps `t` ascending; the sort
+        // only makes the activation order independent of how rayon scheduled
+        // the tokens.
+        rows.sort_unstable_by_key(|r| r.0);
+        let acts: Vec<Q8Act> = rows.into_iter().map(|r| r.1).collect();
+        if mix_batch_quant_with_acts(cfg, hc, tokens, lowrank, xn, &mut out, &acts) {
+            return out;
+        }
+        drop(acts);
+    } else {
+        // Per token the four stream norms are independent, so splitting on the
+        // token cannot change a value; at chunk 256 the serial walk is 2.3 ms of
+        // the mix (the decode path's single-token split is different -- there the
+        // fork costs more than the work).
+        xn.par_chunks_exact_mut(dim)
+            .zip(streams.par_chunks_exact(dim))
+            .for_each(|(row, x)| norm_streams_into(cfg, hc, x, row));
     }
     // Reuse the per-thread projection buffers: the zero fill `vec![0.0; ..]`
     // costs 8 MiB of memset per mix at chunk 256 (the `up` gate alone), and
@@ -588,15 +703,16 @@ const REDUCE_TOKENS: usize = 16;
 /// stream, so the gather stays on cache lines it consumes whole.
 const REDUCE_BAND: usize = 16;
 
-/// The `SPILE_QUANT_ACT=1` chunk mix: both projections on the int8
-/// multi-activation kernels, with the chunk's activations quantized once (in
-/// parallel) and the gate consumed in the row-major order the kernels write.
+/// Whether the int8 chunk mix will run for this shape, decided from the bound
+/// tensors and the chunk alone.
 ///
-/// Returns `false`, leaving `out` untouched, whenever the build or the shapes
-/// are outside that path, so the caller keeps its plain loop bit-for-bit.
+/// The norm pass has to know before it runs: it quantizes as it writes when
+/// this holds (see [`norm_streams_quant_into`]) and leaves the row alone
+/// otherwise.
 ///
-/// Why this is cheaper than the per-window calls it replaces, at the shapes a
-/// 256-token prefill chunk hits (`down` 256x8192, `up` 8192x256, Q8_0):
+/// Why the int8 chunk mix is cheaper than the per-window calls it replaces, at
+/// the shapes a 256-token prefill chunk hits (`down` 256x8192, `up` 8192x256,
+/// Q8_0):
 ///
 /// * `Q8Act::quantize` is scalar and serial inside the window call (~26 us per
 ///   8192-wide row = 6.6 ms per chunk of 256 rows). Quantizing the rows here
@@ -609,28 +725,45 @@ const REDUCE_BAND: usize = 16;
 /// * the reduce then reads that row-major gate contiguously (one cache line
 ///   per `(stream, element)`), pairing it with the token-major norm it already
 ///   has, instead of chasing a transposed copy.
-fn mix_batch_quant_into(
-    cfg: &Qwen4Config,
-    hc: &Hc,
-    tokens: usize,
-    lowrank: usize,
-    xn: &[f32],
-    out: &mut [f32],
-) -> bool {
-    // `wants_quant_act` folds in the cached `SPILE_QUANT_ACT` flag and the
-    // int8-kernel type check; the decision itself is taken here, once, so the
-    // path below can be driven with an explicit flag from a test.
-    let qact = hc.down_inject.wants_quant_act() && hc.up.wants_quant_act();
-    mix_batch_quant_gated(cfg, hc, tokens, lowrank, xn, out, qact)
+///
+/// The activations themselves are produced by the norm pass
+/// ([`norm_streams_quant_into`]), so the chunk never re-reads its 8 MiB norm
+/// from memory just to quantize it.
+/// Whether the int8 chunk mix will run for this shape, decided from the bound
+/// tensors and the chunk alone.
+///
+/// The norm pass has to know before it runs: it quantizes as it writes when
+/// this holds (see [`norm_streams_quant_into`]) and leaves the row alone
+/// otherwise.
+fn quant_path_applies(hc: &Hc, tokens: usize, dim: usize, lowrank: usize) -> bool {
+    hc.down_inject.wants_quant_act()
+        && hc.up.wants_quant_act()
+        && quant_shape_ok(tokens, dim, lowrank)
 }
 
-/// [`mix_batch_quant_into`] with the `SPILE_QUANT_ACT` decision passed in.
+/// [`quant_path_applies`] for a decision about the flag that the caller has
+/// already had the chance to override.
+fn quant_shape_ok(tokens: usize, dim: usize, lowrank: usize) -> bool {
+    // `Q8Act` is a whole number of 32-value blocks, so a width that is not a
+    // multiple of the block would not round-trip through the kernels.
+    tokens >= MULTI_ACT_MIN_TOKENS
+        && tokens.is_multiple_of(REDUCE_TOKENS)
+        && dim.is_multiple_of(32)
+        && lowrank.is_multiple_of(32)
+}
+
+/// [`quant_path_applies`] with the `SPILE_QUANT_ACT` decision passed in, the
+/// two-pass form that quantizes the chunk's rows itself.
 ///
 /// Split out because the env probe behind `wants_quant_act` is a `OnceLock`:
 /// a `#[test]` cannot set the variable for its own process without racing every
 /// other test, so the test drives the int8 body through this entry with
 /// `qact = true` and compares it against per-token window calls of the same
-/// kernels.
+/// kernels -- and bit-for-bit against the fused prefill path's activations.
+///
+/// Test-only now that the chunk mix produces its activations inside the norm
+/// pass: this is the two-pass reference those tests compare against.
+#[cfg(test)]
 fn mix_batch_quant_gated(
     cfg: &Qwen4Config,
     hc: &Hc,
@@ -640,24 +773,40 @@ fn mix_batch_quant_gated(
     out: &mut [f32],
     qact: bool,
 ) -> bool {
-    let hidden = cfg.hidden;
-    let hc_count = cfg.hc_count;
     let dim = hc_dim(cfg);
-    let inv = 1.0 / hc_count as f32;
-    // `Q8Act` is a whole number of 32-value blocks, so a width that is not a
-    // multiple of the block would not round-trip through the kernels.
-    if !qact
-        || tokens < MULTI_ACT_MIN_TOKENS
-        || !tokens.is_multiple_of(REDUCE_TOKENS)
-        || !dim.is_multiple_of(32)
-        || !lowrank.is_multiple_of(32)
-    {
+    if !qact || !quant_shape_ok(tokens, dim, lowrank) {
         return false;
     }
     let acts: Vec<Q8Act> = (0..tokens)
         .into_par_iter()
         .map(|t| Q8Act::quantize(&xn[t * dim..(t + 1) * dim]))
         .collect();
+    mix_batch_quant_with_acts(cfg, hc, tokens, lowrank, xn, out, &acts)
+}
+
+/// The int8 chunk mix over activations the caller has already quantized.
+///
+/// `acts[t]` must be `Q8Act::quantize(&xn[t * dim..(t + 1) * dim])`; the
+/// prefill path produces them inside the norm pass (bit-for-bit the same
+/// `quantize` call on the same values), which is what makes this entry able to
+/// skip the cold re-read. Returns `false` when the shape is outside the path or
+/// the `up` kernel declines, leaving `out` untouched.
+fn mix_batch_quant_with_acts(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    tokens: usize,
+    lowrank: usize,
+    xn: &[f32],
+    out: &mut [f32],
+    acts: &[Q8Act],
+) -> bool {
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
+    if !quant_shape_ok(tokens, dim, lowrank) || acts.len() != tokens {
+        return false;
+    }
 
     let mut lo = LO.with(|c| std::mem::take(&mut *c.borrow_mut()));
     scratch_len(&mut lo, tokens * lowrank);
@@ -669,9 +818,8 @@ fn mix_batch_quant_gated(
         tokens,
         &mut lo[..tokens * lowrank],
         &mut mm,
-        &acts,
+        acts,
     );
-    drop(acts);
     for v in lo[..tokens * lowrank].iter_mut() {
         *v = silu(*v * inv);
     }
@@ -1367,6 +1515,21 @@ mod tests {
         }
         println!("  acts xn (par)    {:8.2} ms/mix", per_mix(t.elapsed()));
 
+        let t = Instant::now();
+        let mut fused_acts: Vec<Q8Act> = Vec::new();
+        for _ in 0..reps {
+            fused_acts = xn
+                .par_chunks_exact_mut(dim)
+                .zip(streams.par_chunks_exact(dim))
+                .map(|(row, x)| norm_streams_quant_into(&c, &h, x, row))
+                .collect();
+        }
+        println!(
+            "  norm+acts fused  {:8.2} ms/mix  ({} acts)",
+            per_mix(t.elapsed()),
+            fused_acts.len()
+        );
+
         let mut lo = vec![0.0; tokens * lowrank];
         let mut mm = Vec::new();
         let t = Instant::now();
@@ -1707,6 +1870,111 @@ mod tests {
             }
         }
         println!("qact batch vs f32 mix: worst relative {worst:e}, max abs diff {maxabs:e}, max |f32| {maxb:e}");
+    }
+
+    /// The fused norm+quantize the prefill chunk now uses, bit-for-bit against
+    /// the two walks it replaces (`norm_streams_into` then `Q8Act::quantize`).
+    ///
+    /// The chunk's whole result rides on this: the int8 dots are integer-exact,
+    /// so if the row and its Q8_0 activation are the same bits as before, the
+    /// mix output is the same bits -- which is what the end-to-end ids need.
+    /// Shapes: the `n == 4` fast path every checkpoint has, a three-stream
+    /// generic path, an odd width that is not a block multiple, and both gamma
+    /// layouts (shared `hidden`, and one slice per stream).
+    #[test]
+    fn the_fused_norm_quantize_is_bit_exact_to_the_two_pass_norm() {
+        for (hc_count, hidden) in [(4usize, 2048usize), (4, 40), (3, 64), (4, 17)] {
+            let c = cfg(hc_count, hidden);
+            let dim = hc_dim(&c);
+            let stream: Vec<f32> = (0..dim)
+                .map(|i| ((i % 211) as f32 * 0.037).sin() * 1.7 + (i % 7) as f32 * 0.01)
+                .collect();
+            for shared in [true, false] {
+                let h = Hc {
+                    norm: if shared {
+                        (0..hidden).map(|i| 0.9 + (i % 13) as f32 * 0.01).collect()
+                    } else {
+                        (0..dim).map(|i| 0.9 + (i % 13) as f32 * 0.01).collect()
+                    },
+                    up: q8(64, 32, 3),
+                    down_inject: q8(32 + hc_count, 64, 5),
+                };
+                let mut want = vec![0.0f32; dim];
+                norm_streams_into(&c, &h, &stream, &mut want);
+                let want_act = Q8Act::quantize(&want);
+
+                let mut got = vec![0.0f32; dim];
+                let got_act = norm_streams_quant_into(&c, &h, &stream, &mut got);
+
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "hc {hc_count} hidden {hidden} shared {shared} element {i}"
+                    );
+                }
+                assert_eq!(got_act.len(), want_act.len());
+                assert_eq!(got_act.quants(), want_act.quants(), "quants {hidden}");
+                for (b, w) in got_act.scales().iter().zip(want_act.scales()) {
+                    assert_eq!(b.to_bits(), w.to_bits(), "scale bits {hidden}");
+                }
+            }
+        }
+    }
+
+    /// The prefills' int8 mix is unchanged by the norm/quantize fusion: the
+    /// fused activations fed through `mix_batch_quant_with_acts` reproduce the
+    /// two-pass `mix_batch_quant_gated` output to the bit.
+    ///
+    /// This is the check the end-to-end ids rest on, at the granularity where a
+    /// fusion bug would show (a shifted row, a stream-scale mix-up, a dropped
+    /// quantize) without depending on a checkpoint or a GPU.
+    #[test]
+    fn the_fused_activations_reproduce_the_two_pass_qact_mix() {
+        let c = cfg(4, 64);
+        let lowrank = 32usize;
+        let tokens = REDUCE_TOKENS * 2;
+        let hidden = c.hidden;
+        let dim = hc_dim(&c);
+        let h = bench_set(&c, lowrank, 9);
+        let streams: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 401) as f32 * 0.019).sin() * 0.4)
+            .collect();
+
+        // Fused: norm + quantize in one walk, exactly as `mix_batch_into` does.
+        let mut xn_fused = vec![0.0f32; tokens * dim];
+        let mut acts = Vec::with_capacity(tokens);
+        for t in 0..tokens {
+            let row = &mut xn_fused[t * dim..(t + 1) * dim];
+            acts.push(norm_streams_quant_into(
+                &c,
+                &h,
+                &streams[t * dim..(t + 1) * dim],
+                row,
+            ));
+        }
+        let mut fused = vec![0.0f32; tokens * hidden];
+        assert!(
+            mix_batch_quant_with_acts(&c, &h, tokens, lowrank, &xn_fused, &mut fused, &acts),
+            "the int8 activation kernels must be available on this host"
+        );
+
+        // Two passes: the norm, then `Q8Act::quantize` over the written chunk.
+        let mut xn_two = vec![0.0f32; tokens * dim];
+        for (row, x) in xn_two.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
+            norm_streams_into(&c, &h, x, row);
+        }
+        let mut two = vec![0.0f32; tokens * hidden];
+        assert!(mix_batch_quant_gated(
+            &c, &h, tokens, lowrank, &xn_two, &mut two, true
+        ));
+
+        for (i, (a, b)) in xn_fused.iter().zip(&xn_two).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "norm element {i}");
+        }
+        for (i, (a, b)) in fused.iter().zip(&two).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "mix element {i}");
+        }
     }
 
     /// The row-major reduce the qact batch path ends in, bit-for-bit against a
