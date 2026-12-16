@@ -1749,17 +1749,45 @@ impl CudaDelta {
         cols: usize,
         row_bytes: i64,
     ) -> Result<(), String> {
-        let warps = (BLOCK / 32) as usize;
-        let (rows_total, _, _, kind) = self.matvec_shape(out);
+        let (rows_total, _, _, _) = self.matvec_shape(out);
+        // Geometry measured on the 3050 (`bench_proj_kernel`, kernel-only, 16
+        // tokens): the tall qkv projection drops 66.6 -> 57.7 us/token with 512
+        // threads and four blocks per warp tile (grid.x x4, the kernel's own
+        // `r0 += gridDim.x * span` stride covers the rows), while the square-ish
+        // ssm_out loses 20.6 -> 25.9 and keeps 256. Both are launch geometry
+        // only: the row map, the chunk walk and every add stay the same, so the
+        // output is bit-identical by construction.
+        let (block, split) = if rows_total >= 4 * cols && rows_total % 32 == 0 {
+            (512u32, 4usize)
+        } else {
+            (BLOCK, 1)
+        };
+        let warps = (block / 32) as usize;
         let cfg = LaunchConfig {
             grid_dim: (
-                (rows_total / (warps * GEMM_ROWS)).min(MAX_GRID as usize) as u32,
+                (rows_total / (warps * GEMM_ROWS) * split).min(MAX_GRID as usize) as u32,
                 (m / GEMM_TOKENS) as u32,
                 1,
             ),
-            block_dim: (BLOCK, 1, 1),
+            block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
+        self.launch_proj_cfg(f, out, cols, row_bytes, cfg)
+    }
+
+    /// One launch of a projection kernel with an explicit launch geometry, the
+    /// arguments bound exactly as [`Self::launch_gemm`] binds them. Split out so
+    /// the kernel-only bench can sweep block size and row tiling without a
+    /// second copy of the argument list.
+    fn launch_proj_cfg(
+        &mut self,
+        f: CudaFunction,
+        out: bool,
+        cols: usize,
+        row_bytes: i64,
+        cfg: LaunchConfig,
+    ) -> Result<(), String> {
+        let (rows_total, _, _, kind) = self.matvec_shape(out);
         let (cols_i, rows_i) = (cols as i32, rows_total as i32);
         let stream = self.stream.clone();
         let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
@@ -3005,6 +3033,147 @@ mod tests {
             per(to) / n as f64,
             per(to) / per(tn)
         );
+    }
+
+    /// Kernel-only timing of the projection at the real DeltaNet shapes: the
+    /// launch geometry is swept (block size, how many blocks the row dimension
+    /// is split into) and every arm is timed with the same `m = CHUNK_TOKENS`
+    /// sub-batch the serving path uses, no e2e and no readback. The record
+    /// traffic alone is timed through `spile_delta_read_probe` at the same
+    /// geometry, so a launch's cost can be attributed to the bytes or to the
+    /// decode/issue path above them.
+    #[test]
+    #[ignore = "perf bench, requires CUDA hardware"]
+    fn bench_proj_kernel() {
+        use std::time::Instant;
+        let c = real_cfg();
+        let w = real_weights(&c, GgmlType::Q8_0);
+        let mut d = CudaDelta::new(&c, &w, 1 << 30).unwrap();
+        let gemm = d.matvec_gemm.clone().expect("gemm arm");
+        let c0 = d.alloc_chunk().expect("chunk scratch");
+        d.chunk = Some(c0);
+        let shared = crate::cuda_common::shared().unwrap();
+        let (module, _) = crate::cuda_common::module_cached(
+            SOURCE,
+            &shared.ctx,
+            shared.cc,
+            &[],
+            &crate::cuda_common::archs(shared.cc),
+        )
+        .unwrap();
+        let probe = module.load_function("spile_delta_read_probe").unwrap();
+        // What the serving path's `stage_proj` actually reaches, and what the
+        // chunked path's arm selector reaches, at the same 16-token sub-batch:
+        // the difference between these two lines is the wall.
+        for (label, chunked) in [("stage_proj m=1/token", false), ("launch_mv_nt m=16", true)] {
+            for _ in 0..3 {
+                if chunked {
+                    d.launch_mv_nt(false, CHUNK_TOKENS).unwrap();
+                } else {
+                    d.launch_matvec(false, false).unwrap();
+                }
+            }
+            d.stream.synchronize().unwrap();
+            let t0 = Instant::now();
+            let reps = if chunked {
+                20u32
+            } else {
+                20 * CHUNK_TOKENS as u32
+            };
+            for _ in 0..reps {
+                if chunked {
+                    d.launch_mv_nt(false, CHUNK_TOKENS).unwrap();
+                } else {
+                    d.launch_matvec(false, false).unwrap();
+                }
+            }
+            d.stream.synchronize().unwrap();
+            let tokens = if chunked {
+                (reps * CHUNK_TOKENS as u32) as f64
+            } else {
+                reps as f64
+            };
+            println!(
+                "  {label:22} {:8.1} us/token",
+                t0.elapsed().as_secs_f64() * 1e6 / tokens
+            );
+        }
+        let iters = 20u32;
+        // The ROWS=1 arm at the qkv shape: half the live accumulators, twice the
+        // blocks an SM can hold.
+        if let Ok(f) = module.load_function("spile_delta_matvec_q8rp_g8r1") {
+            let (rows, cols, rb, _) = d.matvec_shape(false);
+            let ny = (CHUNK_TOKENS / GEMM_TOKENS) as u32;
+            let bytes = rows as f64 * rb as f64 * ny as f64;
+            for block in [128u32, 256, 512] {
+                let warps = block / 32;
+                for split in [1u32, 2, 4] {
+                    let gx = (rows as u32) / warps * split;
+                    let cfg = LaunchConfig {
+                        grid_dim: (gx, ny, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    for _ in 0..3 {
+                        d.launch_proj_cfg(f.clone(), false, cols, rb, cfg).unwrap();
+                    }
+                    d.stream.synchronize().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        d.launch_proj_cfg(f.clone(), false, cols, rb, cfg).unwrap();
+                    }
+                    d.stream.synchronize().unwrap();
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    println!(
+                        "  g8r1 block {block:3} split {split} grid ({gx},{ny}) {us:8.1} us ({:6.1} us/tok, {:5.1} GB/s)",
+                        us / CHUNK_TOKENS as f64,
+                        bytes / us / 1e3
+                    );
+                }
+            }
+        }
+        for out in [false, true] {
+            let (rows, cols, rb, _) = d.matvec_shape(out);
+            let ny = (CHUNK_TOKENS / GEMM_TOKENS) as u32;
+            let bytes = rows as f64 * rb as f64 * ny as f64;
+            println!(
+                "== proj {} {rows}x{cols} rb={rb} ny={ny} traffic {:.1} MB/launch",
+                if out { "out" } else { "qkv" },
+                bytes / 1e6
+            );
+            for block in [128u32, 256, 512] {
+                let warps = block / 32;
+                let gx0 = (rows as u32) / (warps * GEMM_ROWS as u32);
+                for split in [1u32, 2, 4] {
+                    let cfg = LaunchConfig {
+                        grid_dim: (gx0 * split, ny, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let run = |f: &CudaFunction, d: &mut CudaDelta| -> f64 {
+                        for _ in 0..3 {
+                            d.launch_proj_cfg(f.clone(), out, cols, rb, cfg).unwrap();
+                        }
+                        d.stream.synchronize().unwrap();
+                        let t = Instant::now();
+                        for _ in 0..iters {
+                            d.launch_proj_cfg(f.clone(), out, cols, rb, cfg).unwrap();
+                        }
+                        d.stream.synchronize().unwrap();
+                        t.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    let us = run(&gemm, &mut d);
+                    let pr = run(&probe, &mut d);
+                    println!(
+                        "  block {block:3} split {split} grid ({},{ny}) gemm {us:8.1} us ({:6.1} us/tok, {:5.1} GB/s) | read {pr:8.1} us ({:5.1} GB/s)",
+                        gx0 * split,
+                        us / CHUNK_TOKENS as f64,
+                        bytes / us / 1e3,
+                        bytes / pr / 1e3
+                    );
+                }
+            }
+        }
     }
 
     /// Parent probe with real checkpoint weights: blk1 from SPILE_PROBE_MODEL,

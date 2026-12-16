@@ -1651,3 +1651,41 @@ __device__ __forceinline__ void matvec_body_q8rp_gr(const unsigned char* __restr
         body<nt, rws>(w, x, y, cols, row_bytes, rows);                         \
     }
 SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q8rp_g8r2, matvec_body_q8rp_gr, 8, 2)
+// One weight row per warp instead of two: the same per-slot add order and the
+// same record traffic (a row is decoded once per token group either way), half
+// the live accumulators (4*NT*ROWS falls 64 -> 32), so twice as many blocks fit
+// an SM. The projection measures ~8x above its instruction count, i.e. it is
+// stalling on record latency, and stalls are what occupancy buys.
+SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q8rp_g8r1, matvec_body_q8rp_gr, 8, 1)
+
+// Test-only ceiling probe: the same record bytes the projection reads (every
+// row of `w`, `row_bytes` each) with 16-byte loads, no decode and no activation
+// read. A launch of this at the projection's own geometry measures what the
+// traffic alone can reach, which is the floor any projection of this shape has
+// to fit in. Writes only for the first token group so the number is one pass.
+extern "C" __global__ void spile_delta_read_probe(const unsigned char* __restrict__ w,
+                                                  const float* __restrict__ x,
+                                                  float* __restrict__ y, int cols,
+                                                  long long row_bytes, int kind, int rows) {
+    (void)x;
+    (void)cols;
+    (void)kind;
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const long long groups = row_bytes >> 4;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const uint4* __restrict__ base = (const uint4*)(w + (long long)row * row_bytes);
+        float acc = 0.0f;
+        for (long long g = lane; g < groups; g += 32) {
+            const uint4 v = __ldg(base + g);
+            acc += (float)v.x + (float)v.y + (float)v.z + (float)v.w;
+        }
+        if (blockIdx.y == 0) {
+            float sum = acc;
+            for (int off = 16; off > 0; off >>= 1)
+                sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) y[row] = sum;
+        }
+    }
+}

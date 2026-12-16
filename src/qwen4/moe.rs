@@ -1551,17 +1551,32 @@ impl Groups {
 /// fork-joins were never the cost -- the row decode is -- and the serve's
 /// chunk 64 keeps the per-window loop.
 ///
-/// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk. It is **opt-in
-/// only**: the pass is bit-exact to the per-window loop (the chunk-256 divergence
-/// that last kept it off was `grouped_flat` reading
+/// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk (`=0` forces it off).
+/// It is bit-exact to the per-window loop (the chunk-256 divergence that last
+/// kept it off was `grouped_flat` reading
 /// [`Qt::matmul_groups_acts_rowmajor`]'s row-major blocks as if they were
-/// member-major -- see `flat_pass_is_bit_exact_to_the_windowed_reference`), but
-/// it still loses at chunk 64 on memory traffic, so the default stays the
-/// per-window loop until the flat pass is shown faster at the serve's chunk on
-/// the target box.
-fn flat_enabled(_tokens: usize) -> bool {
-    matches!(std::env::var("SPILE_MOE_FLAT").as_deref(), Ok("1"))
+/// member-major -- see `flat_pass_is_bit_exact_to_the_windowed_reference`), and
+/// at the serve's chunk-256 prefill it is simply faster: 13.77 vs 15.6
+/// ms/token routed (75 vs 65 GMAC/s) over interleaved rounds on the 3050, since
+/// three fork-joins replace 768 and the whole-chunk glue (`xs_acts` quantize,
+/// `silu * up`, the weighted scatter, the route-order accumulate) runs as
+/// parallel passes instead of sequentially inside the per-expert loop.
+///
+/// So chunk >= [`FLAT_MIN_TOKENS`] takes it by default. Chunk 64 keeps the
+/// per-window loop: the flat pass materialises every member's gate/up/down rows
+/// at once (10 MiB/layer at chunk 64) where the per-window loop keeps one
+/// expert's ~2 members (16 KiB, L2-resident), and it measured 50% *slower*
+/// there (49-67 vs 31-42 ms/token).
+fn flat_enabled(tokens: usize) -> bool {
+    match std::env::var("SPILE_MOE_FLAT").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => tokens >= FLAT_MIN_TOKENS,
+    }
 }
+
+/// Chunk rows from which the flat pass beats the per-window loop.
+const FLAT_MIN_TOKENS: usize = 256;
 
 /// The grouped routed pass as one parallel region per family.
 ///
@@ -2506,6 +2521,209 @@ mod tests {
                     "element {i}: flat {a} vs windows {b}"
                 );
             }
+        }
+    }
+
+    /// A streamed-bytes tensor: `rows x cols` of `ty`, block scale 0.02 and
+    /// pseudo-random payload (the same filler as tensor.rs' stream bench), so a
+    /// pass over it must come from DRAM the way the served experts do.
+    fn qt_streamed(ty: GgmlType, rows: usize, cols: usize, seed: u64) -> Qt {
+        let (be, bb) = ty.block();
+        assert_eq!(cols % be, 0, "cols must be whole blocks");
+        let row_bytes = cols / be * bb;
+        let mut data = vec![0u8; row_bytes * rows];
+        let mut s = seed | 1;
+        let mut lcg = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let d = half::f16::from_f32(0.02).to_bits().to_le_bytes();
+        for b in data.chunks_exact_mut(bb) {
+            b[0] = d[0];
+            b[1] = d[1];
+            for v in b[2..].iter_mut() {
+                *v = (lcg() & 0xFF) as u8;
+            }
+        }
+        Qt::from_parts(ty, rows, cols, data).unwrap()
+    }
+
+    /// The bench-vs-e2e gap probe: **one chunk-256 routed layer with the real
+    /// per-expert token sets**, timed per glue section and per path.
+    ///
+    /// [`crate::tensor`]'s `grouped_stream_bench` hands every expert the same 8
+    /// acts (`order = 0..8`), so its 108-140 GMAC/s at 6T on the 3050 is the
+    /// kernel ceiling with L1-hot activations and no glue. The served chunk
+    /// instead has 256 distinct member lists (each token picks 8 of 256
+    /// experts), an `xs_e` gather per expert, and four whole-chunk glue passes.
+    /// This builds exactly that — `(t + 23 s) % 256` gives every expert 8
+    /// members and every token 8 distinct experts — and times the pieces:
+    ///
+    /// ```text
+    /// SPILE_QUANT_ACT=1 cargo test --release --lib mimic_chunk256 -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "timing probe, not a correctness gate"]
+    fn mimic_chunk256_bench() {
+        let (hidden, f, experts, k, tokens) = (2048usize, 512usize, 256usize, 8usize, 256usize);
+        let (gate_ty, down_ty) = (GgmlType::IQ3_XXS, GgmlType::IQ4_XS);
+        if !(multi_q8_act_supported(gate_ty) && multi_q8_act_supported(down_ty)) {
+            eprintln!("skipping: no multi-activation kernel for {gate_ty:?}/{down_ty:?}");
+            return;
+        }
+        let c = cfg(hidden, experts, k, f, f);
+        let w = Moe {
+            gate_inp: zeros(1, 1),
+            gate_inp_shexp: vec![0.0; 1],
+            gate_exps: qt_streamed(gate_ty, experts * f, hidden, 0xA5A5),
+            up_exps: qt_streamed(gate_ty, experts * f, hidden, 0x5A5A),
+            down_exps: qt_streamed(down_ty, experts * hidden, f, 0x1234),
+            gate_sh: zeros(1, 1),
+            up_sh: zeros(1, 1),
+            down_sh: zeros(1, 1),
+        };
+        let gate_bytes = w.gate_exps.data().len() * 2;
+        let down_bytes = w.down_exps.data().len();
+        let xs: Vec<f32> = ramp(tokens * hidden, 0.031);
+        let picks: Vec<Vec<(usize, f32)>> = (0..tokens)
+            .map(|t| {
+                (0..k)
+                    .map(|s| ((t + s * 23) % experts, 0.5 / (s as f32 + 1.0)))
+                    .collect()
+            })
+            .collect();
+        let groups = Groups::build(&picks, experts, k);
+        assert_eq!(groups.token.len(), tokens * k, "all picks must land");
+        // Every expert must draw exactly 8 members, like a real chunk.
+        let members: Vec<usize> = (0..experts)
+            .map(|e| groups.start[e + 1] - groups.start[e])
+            .collect();
+        assert_eq!(members.iter().filter(|&&n| n == k).count(), experts);
+        let xs_acts: Vec<Q8Act> = (0..tokens)
+            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+            .collect();
+        let total = groups.len();
+        let macs = (tokens * k) as f64 * (3.0 * (f * hidden) as f64);
+        println!(
+            "chunk {tokens}: gate+up {:.0} MB + down {:.0} MB = {:.0} MB streamed per layer-chunk; \
+             hoisted={} flat-eligible={}",
+            gate_bytes as f64 / 1e6,
+            down_bytes as f64 / 1e6,
+            (gate_bytes + down_bytes) as f64 / 1e6,
+            w.gate_exps.wants_quant_act(),
+            w.gate_exps.wants_quant_act()
+                && w.up_exps.wants_quant_act()
+                && w.down_exps.wants_quant_act()
+        );
+        const REPS: usize = 3;
+        for threads in [1usize, 6] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    // (a) chunk activation quantize (once per chunk).
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        let a: Vec<Q8Act> = (0..tokens)
+                            .into_par_iter()
+                            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+                            .collect();
+                        std::hint::black_box(&a);
+                    }
+                    let q = t.elapsed().as_secs_f64() / REPS as f64;
+                    // (b) per-expert xs_e gather (only the windowed path pays it).
+                    let mut buf = vec![0.0f32; k * hidden];
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        for e in 0..experts {
+                            let ids = &groups.token[groups.start[e]..groups.start[e + 1]];
+                            buf.clear();
+                            for &tk in ids {
+                                buf.extend_from_slice(&xs[tk * hidden..(tk + 1) * hidden]);
+                            }
+                            std::hint::black_box(&buf);
+                        }
+                    }
+                    let g = t.elapsed().as_secs_f64() / REPS as f64;
+                    // (c) the windowed chain.
+                    let mut outw = vec![0.0f32; tokens * hidden];
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        outw.iter_mut().for_each(|v| *v = 0.0);
+                        grouped_windows(&c, &w, &xs, tokens, &picks, &groups, &mut outw);
+                    }
+                    let win = t.elapsed().as_secs_f64() / REPS as f64;
+                    // (d) the flat pass.
+                    let mut outf = vec![0.0f32; tokens * hidden];
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        outf.iter_mut().for_each(|v| *v = 0.0);
+                        grouped_flat(&c, &w, tokens, &picks, &groups, &xs_acts, &mut outf);
+                    }
+                    let flat = t.elapsed().as_secs_f64() / REPS as f64;
+                    // (e) the flat pass' whole-chunk glue alone: silu over
+                    // `f * total`, the weighted prod multiply, the route-order
+                    // accumulate. Uniform-sized expert blocks put member `i`'s
+                    // strided column at `i * k + r * k`.
+                    let mut gate = vec![0.5f32; f * total];
+                    let down = vec![0.25f32; hidden * total];
+                    let mut prod = vec![0.0f32; tokens * k * hidden];
+                    let t = Instant::now();
+                    for _ in 0..REPS {
+                        gate.par_iter_mut().for_each(|g| *g = silu(*g) * 0.5);
+                        prod.par_chunks_mut(hidden)
+                            .enumerate()
+                            .for_each(|(row, p)| {
+                                let i = row % total;
+                                let weight = groups.weight[i];
+                                // Member `i`'s column in expert `i / k`'s block:
+                                // rows stride by `k` floats, the member picks
+                                // the lane (the flat pass' real read pattern).
+                                let base = (i / k) * hidden * k + (i % k);
+                                for (r, a) in p.iter_mut().enumerate() {
+                                    *a = weight * down[base + r * k];
+                                }
+                            });
+                        outw.par_chunks_mut(hidden).enumerate().for_each_init(
+                            || vec![0.0f32; hidden],
+                            |acc, (t, row)| {
+                                acc.iter_mut().for_each(|a| *a = 0.0);
+                                for slot in 0..k {
+                                    let base = (t * k + slot) * hidden;
+                                    for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
+                                        *a += *p;
+                                    }
+                                }
+                                for (o, a) in row.iter_mut().zip(acc.iter()) {
+                                    *o += a;
+                                }
+                            },
+                        );
+                    }
+                    let glue = t.elapsed().as_secs_f64() / REPS as f64;
+                    let rate = |s: f64| macs / s / 1e9;
+                    println!(
+                        "  t{threads}: quantize {:5.2} ms | xs_e gather {:5.2} ms | \
+                         glue(act+prod+acc) {:5.2} ms",
+                        q * 1e3,
+                        g * 1e3,
+                        glue * 1e3
+                    );
+                    println!(
+                        "  t{threads}: windows {:6.2} ms ({:6.1} GMAC/s, {:.2} GB/s) | \
+                         flat {:6.2} ms ({:6.1} GMAC/s, {:.2} GB/s) | glue share {:4.1}%",
+                        win * 1e3,
+                        rate(win),
+                        (gate_bytes + down_bytes) as f64 / win / 1e9,
+                        flat * 1e3,
+                        rate(flat),
+                        (gate_bytes + down_bytes) as f64 / flat / 1e9,
+                        100.0 * glue / flat
+                    );
+                });
         }
     }
 

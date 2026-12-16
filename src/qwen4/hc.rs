@@ -19,7 +19,9 @@
 //! never assumed.
 
 use crate::ops::{rmsnorm, silu};
+use crate::quant::{Q8Act, MULTI_ACT_MIN_TOKENS};
 use crate::qwen4::{Hc, Qwen4Config};
+use crate::tensor::ActGroup;
 use rayon::prelude::*;
 use std::cell::RefCell;
 
@@ -88,6 +90,12 @@ thread_local! {
     static LO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static GATE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static LOGITS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// Row-major chunk projection output (`dim * tokens`) of the int8 batch
+    /// path: the multi-activation kernels write it directly, so the chunk mix
+    /// never builds (and then walks) a `rows x tokens` transpose buffer.
+    static GATE_RM: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// Row-major transpose scratch shared by the chunk matmuls.
+    static MM: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The width of the flattened stream vector: `hc_count` hidden-sized streams.
@@ -512,11 +520,19 @@ fn mix_batch_into(
     );
     xn.clear();
     xn.resize(tokens * dim, 0.0);
-    for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
-        norm_streams_into(cfg, hc, x, row);
-    }
+    // Per token the four stream norms are independent, so splitting on the
+    // token cannot change a value; at chunk 256 the serial walk is 2.3 ms of
+    // the mix (the decode path's single-token split is different -- there the
+    // fork costs more than the work).
+    xn.par_chunks_exact_mut(dim)
+        .zip(streams.par_chunks_exact(dim))
+        .for_each(|(row, x)| norm_streams_into(cfg, hc, x, row));
 
     let lowrank = lowrank(cfg, hc);
+    let mut out = vec![0.0f32; tokens * hidden];
+    if mix_batch_quant_into(cfg, hc, tokens, lowrank, xn, &mut out) {
+        return out;
+    }
     // Reuse the per-thread projection buffers: the zero fill `vec![0.0; ..]`
     // costs 8 MiB of memset per mix at chunk 256 (the `up` gate alone), and
     // both matmuls overwrite every element they are handed.
@@ -532,7 +548,6 @@ fn mix_batch_into(
     hc.up
         .matmul(&lo[..tokens * lowrank], tokens, &mut gate[..tokens * dim]);
 
-    let mut out = vec![0.0f32; tokens * hidden];
     // The gated reduction is elementwise inside one token's row, so splitting
     // it by token cannot change a single value; it is a third of the mix at
     // chunk 256 (two sigmoids per stream element, scalar).
@@ -563,6 +578,161 @@ fn mix_batch_into(
     out
 }
 
+/// Tokens one reduce task owns: a `REDUCE_TOKENS`-wide run of a row-major gate
+/// row is one cache line at `tokens = 256`, so the reduce walk reads the gate
+/// exactly once.
+const REDUCE_TOKENS: usize = 16;
+
+/// The `SPILE_QUANT_ACT=1` chunk mix: both projections on the int8
+/// multi-activation kernels, with the chunk's activations quantized once (in
+/// parallel) and the gate consumed in the row-major order the kernels write.
+///
+/// Returns `false`, leaving `out` untouched, whenever the build or the shapes
+/// are outside that path, so the caller keeps its plain loop bit-for-bit.
+///
+/// Why this is cheaper than the per-window calls it replaces, at the shapes a
+/// 256-token prefill chunk hits (`down` 256x8192, `up` 8192x256, Q8_0):
+///
+/// * `Q8Act::quantize` is scalar and serial inside the window call (~26 us per
+///   8192-wide row = 6.6 ms per chunk of 256 rows). Quantizing the rows here
+///   spreads that over the pool, and the window entry that takes the acts
+///   costs no extra pass.
+/// * `up` has 8192 rows but only 256 columns, so `matmul_rows` writes an
+///   8 MiB row-major `tmp` and then transposes it token-major: the transpose
+///   walks the whole buffer once per token (256 strided passes over 8 MiB).
+///   The group entry writes the caller's row-major buffer directly.
+/// * the reduce then reads that row-major gate contiguously (one cache line
+///   per `(stream, element)`), pairing it with the token-major norm it already
+///   has, instead of chasing a transposed copy.
+fn mix_batch_quant_into(
+    cfg: &Qwen4Config,
+    hc: &Hc,
+    tokens: usize,
+    lowrank: usize,
+    xn: &[f32],
+    out: &mut [f32],
+) -> bool {
+    let hidden = cfg.hidden;
+    let hc_count = cfg.hc_count;
+    let dim = hc_dim(cfg);
+    let inv = 1.0 / hc_count as f32;
+    // `Q8Act` is a whole number of 32-value blocks, so a width that is not a
+    // multiple of the block would not round-trip through the kernels.
+    if tokens < MULTI_ACT_MIN_TOKENS
+        || !tokens.is_multiple_of(REDUCE_TOKENS)
+        || !dim.is_multiple_of(32)
+        || !lowrank.is_multiple_of(32)
+        || !hc.down_inject.wants_quant_act()
+        || !hc.up.wants_quant_act()
+    {
+        return false;
+    }
+    let acts: Vec<Q8Act> = (0..tokens)
+        .into_par_iter()
+        .map(|t| Q8Act::quantize(&xn[t * dim..(t + 1) * dim]))
+        .collect();
+
+    let mut lo = LO.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    scratch_len(&mut lo, tokens * lowrank);
+    let mut mm = MM.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    hc.down_inject.matmul_rows_scratch_acts(
+        0,
+        lowrank,
+        xn,
+        tokens,
+        &mut lo[..tokens * lowrank],
+        &mut mm,
+        &acts,
+    );
+    drop(acts);
+    for v in lo[..tokens * lowrank].iter_mut() {
+        *v = silu(*v * inv);
+    }
+    // One activation per chunk row of the low-rank code; the projection handed
+    // them back token-major, so each row is already contiguous.
+    let acts_lo: Vec<Q8Act> = (0..tokens)
+        .into_par_iter()
+        .map(|t| Q8Act::quantize(&lo[t * lowrank..(t + 1) * lowrank]))
+        .collect();
+
+    let order: Vec<usize> = (0..tokens).collect();
+    let groups = [ActGroup {
+        start: 0,
+        rows: dim,
+        order: &order,
+    }];
+    let mut gate = GATE_RM.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    scratch_len(&mut gate, tokens * dim);
+    let ok = hc
+        .up
+        .matmul_groups_acts_rowmajor(&groups, &acts_lo, &mut gate[..tokens * dim]);
+    if ok {
+        reduce_batch_rowmajor(
+            hidden,
+            hc_count,
+            inv,
+            tokens,
+            dim,
+            xn,
+            &gate[..tokens * dim],
+            out,
+        );
+    }
+    LO.with(|c| *c.borrow_mut() = lo);
+    GATE_RM.with(|c| *c.borrow_mut() = gate);
+    MM.with(|c| *c.borrow_mut() = mm);
+    ok
+}
+
+/// The gated reduction over the streams with the gate in **row-major** order
+/// (`gate[(s * hidden + i) * tokens + t]`).
+///
+/// Element `(t, i)` of the result is the same sum as [`mix_tail`]'s: the
+/// streams are visited in ascending `s` and `inv` scales the finished sum, so
+/// only the walk order over `(t, i)` differs and no sum is reordered.
+#[allow(clippy::too_many_arguments)]
+fn reduce_batch_rowmajor(
+    hidden: usize,
+    hc_count: usize,
+    inv: f32,
+    tokens: usize,
+    dim: usize,
+    xn: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+) {
+    let task = REDUCE_TOKENS * hidden;
+    let body = |t0: usize, o: &mut [f32]| {
+        let ntok = o.len() / hidden;
+        let mut acc = [0.0f32; REDUCE_TOKENS];
+        for i in 0..hidden {
+            for a in acc[..ntok].iter_mut() {
+                *a = 0.0;
+            }
+            for s in 0..hc_count {
+                let base = (s * hidden + i) * tokens + t0;
+                let g = &gate[base..base + ntok];
+                for (t, g) in g.iter().enumerate() {
+                    acc[t] += sigmoid(*g) * xn[(t0 + t) * dim + s * hidden + i];
+                }
+            }
+            // One store per output element, after every stream has landed in
+            // the accumulator -- the same order the token-major walk used.
+            for (t, a) in acc[..ntok].iter().enumerate() {
+                o[t * hidden + i] = a * inv;
+            }
+        }
+    };
+    if tokens > REDUCE_TOKENS {
+        out.par_chunks_exact_mut(task)
+            .enumerate()
+            .for_each(|(b, o)| body(b * REDUCE_TOKENS, o));
+    } else {
+        for (b, o) in out.chunks_exact_mut(task).enumerate() {
+            body(b * REDUCE_TOKENS, o);
+        }
+    }
+}
 /// [`apply`] for a chunk: `streams` and `sublayer_out` hold `tokens` rows, the
 /// result holds the `tokens` updated streams.
 pub fn apply_batch(
@@ -1064,6 +1234,195 @@ mod tests {
             hot.up.matvec(&lo, &mut gate);
         }
         per_call(t.elapsed(), n, "up (hot)", up_bytes);
+    }
+
+    /// The chunk path at prefill shapes: `tokens = 256` rows through
+    /// [`mix_batch`], then the same stages timed one at a time so a regression
+    /// names its stage. Run with `SPILE_QUANT_ACT=1` to measure the int8 path.
+    #[test]
+    #[ignore = "timing probe, run explicitly with --ignored"]
+    fn bench_hc_mix_batch() {
+        use std::time::Instant;
+        let c = cfg(4, 2048);
+        let lowrank = 256usize;
+        let tokens = 256usize;
+        let dim = hc_dim(&c);
+        let hidden = c.hidden;
+        let hc_count = c.hc_count;
+        let inv = 1.0 / hc_count as f32;
+        let reps = 10usize;
+        let h = bench_set(&c, lowrank, 11);
+        let streams: Vec<f32> = (0..tokens * dim)
+            .map(|i| ((i % 977) as f32 * 0.011).sin() * 0.3)
+            .collect();
+        let per_token = |t: std::time::Duration| t.as_secs_f64() * 1e3 / (reps * tokens) as f64;
+        let per_mix = |t: std::time::Duration| t.as_secs_f64() * 1e3 / reps as f64;
+        println!(
+            "chunk {tokens} tok, Q8_0 down {lowrank}x{dim}, up {dim}x{lowrank}, quant_act={}",
+            h.up.wants_quant_act()
+        );
+
+        for _ in 0..2 {
+            std::hint::black_box(mix_batch(&c, &h, &streams, tokens));
+        }
+        let t = Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(mix_batch(&c, &h, &streams, tokens));
+        }
+        let el = t.elapsed();
+        println!(
+            "  mix_batch        {:8.2} ms/mix  {:6.3} ms/token",
+            per_mix(el),
+            per_token(el)
+        );
+
+        let mut xn = vec![0.0; tokens * dim];
+        let t = Instant::now();
+        for _ in 0..reps {
+            for (row, x) in xn.chunks_exact_mut(dim).zip(streams.chunks_exact(dim)) {
+                norm_streams_into(&c, &h, x, row);
+            }
+        }
+        println!("  norm             {:8.2} ms/mix", per_mix(t.elapsed()));
+
+        let t = Instant::now();
+        let mut acts: Vec<Q8Act> = Vec::new();
+        for _ in 0..reps {
+            acts = (0..tokens)
+                .into_par_iter()
+                .map(|r| Q8Act::quantize(&xn[r * dim..(r + 1) * dim]))
+                .collect();
+        }
+        println!("  acts xn (par)    {:8.2} ms/mix", per_mix(t.elapsed()));
+
+        let mut lo = vec![0.0; tokens * lowrank];
+        let mut mm = Vec::new();
+        let t = Instant::now();
+        for _ in 0..reps {
+            h.down_inject
+                .matmul_rows_scratch_acts(0, lowrank, &xn, tokens, &mut lo, &mut mm, &acts);
+        }
+        println!("  down + acts      {:8.2} ms/mix", per_mix(t.elapsed()));
+        let t = Instant::now();
+        for _ in 0..reps {
+            h.down_inject.matmul_rows(0, lowrank, &xn, tokens, &mut lo);
+        }
+        println!("  down (window)    {:8.2} ms/mix", per_mix(t.elapsed()));
+
+        for v in lo.iter_mut() {
+            *v = silu(*v * inv);
+        }
+        let t = Instant::now();
+        let mut acts_lo: Vec<Q8Act> = Vec::new();
+        for _ in 0..reps {
+            acts_lo = (0..tokens)
+                .into_par_iter()
+                .map(|r| Q8Act::quantize(&lo[r * lowrank..(r + 1) * lowrank]))
+                .collect();
+        }
+        println!("  acts lo (par)    {:8.2} ms/mix", per_mix(t.elapsed()));
+
+        let order: Vec<usize> = (0..tokens).collect();
+        let groups = [ActGroup {
+            start: 0,
+            rows: dim,
+            order: &order,
+        }];
+        let mut gate_rm = vec![0.0; tokens * dim];
+        let t = Instant::now();
+        for _ in 0..reps {
+            assert!(h
+                .up
+                .matmul_groups_acts_rowmajor(&groups, &acts_lo, &mut gate_rm));
+        }
+        println!("  up rowmajor      {:8.2} ms/mix", per_mix(t.elapsed()));
+        let mut gate_tm = vec![0.0; tokens * dim];
+        let t = Instant::now();
+        for _ in 0..reps {
+            h.up.matmul(&lo, tokens, &mut gate_tm);
+        }
+        println!("  up (window)      {:8.2} ms/mix", per_mix(t.elapsed()));
+        // The plain token-major walk the chunk mix used to run.
+        let mut out = vec![0.0f32; tokens * hidden];
+        let t = Instant::now();
+        for _ in 0..reps {
+            out.par_chunks_exact_mut(hidden)
+                .enumerate()
+                .with_min_len(1)
+                .for_each(|(rt, o)| {
+                    let x = &xn[rt * dim..(rt + 1) * dim];
+                    let g = &gate_tm[rt * dim..(rt + 1) * dim];
+                    for (x, g) in x.chunks_exact(hidden).zip(g.chunks_exact(hidden)) {
+                        for (o, (x, g)) in o.iter_mut().zip(x.iter().zip(g)) {
+                            *o += sigmoid(*g) * x;
+                        }
+                    }
+                    for v in o.iter_mut() {
+                        *v *= inv;
+                    }
+                });
+        }
+        println!("  reduce (token)   {:8.2} ms/mix", per_mix(t.elapsed()));
+        let mut out2 = vec![0.0f32; tokens * hidden];
+        let t = Instant::now();
+        for _ in 0..reps {
+            for v in out2.iter_mut() {
+                *v = 0.0;
+            }
+            reduce_batch_rowmajor(hidden, hc_count, inv, tokens, dim, &xn, &gate_rm, &mut out2);
+        }
+        println!("  reduce (rowmaj)  {:8.2} ms/mix", per_mix(t.elapsed()));
+
+        // Bit-exactness: the stage-by-stage reference (the path this replaces)
+        // against the chunk entry that now runs the int8 batch path.
+        for v in out.iter_mut() {
+            *v = 0.0;
+        }
+        let mut ref_lo = vec![0.0; tokens * lowrank];
+        h.down_inject
+            .matmul_rows(0, lowrank, &xn, tokens, &mut ref_lo);
+        for v in ref_lo.iter_mut() {
+            *v = silu(*v * inv);
+        }
+        let mut ref_gate = vec![0.0f32; tokens * dim];
+        h.up.matmul(&ref_lo, tokens, &mut ref_gate);
+        {
+            let mut ref_out = vec![0.0f32; tokens * hidden];
+            ref_out
+                .par_chunks_exact_mut(hidden)
+                .enumerate()
+                .with_min_len(1)
+                .for_each(|(rt, o)| {
+                    let x = &xn[rt * dim..(rt + 1) * dim];
+                    let g = &ref_gate[rt * dim..(rt + 1) * dim];
+                    for (x, g) in x.chunks_exact(hidden).zip(g.chunks_exact(hidden)) {
+                        for (o, (x, g)) in o.iter_mut().zip(x.iter().zip(g)) {
+                            *o += sigmoid(*g) * x;
+                        }
+                    }
+                    for v in o.iter_mut() {
+                        *v *= inv;
+                    }
+                });
+            let fast = mix_batch(&c, &h, &streams, tokens);
+            let mut worst = 0.0f32;
+            let mut bad = 0usize;
+            for (a, b) in fast.iter().zip(&ref_out) {
+                let d = (a - b).abs();
+                worst = worst.max(d);
+                bad += usize::from(d != 0.0);
+            }
+            println!("  mix_batch vs windowed reference: max abs {worst:e}, nonzero {bad}");
+            out = ref_out;
+        }
+        let mut worst = 0.0f32;
+        let mut bad = 0usize;
+        for (a, b) in out.iter().zip(&out2) {
+            let d = (a - b).abs();
+            worst = worst.max(d);
+            bad += usize::from(d != 0.0);
+        }
+        println!("  reduce layouts: max abs {worst:e}, nonzero {bad}");
     }
 
     #[test]
