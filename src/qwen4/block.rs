@@ -1138,6 +1138,33 @@ fn prefill_core(
             let t_cmp = prof.then(Instant::now);
             let kind = cfg.layer_kind(i);
             let mut y = vec![0.0f32; n * hidden];
+            // Chunked prefill for a device-resident DeltaNet block: the input and
+            // output projections do not read the recurrent state, so they run
+            // over the whole chunk and only the conv / delta rule / gate stay
+            // sequential (inside the kernel, in token order). The rows are
+            // bit-identical to the per-token loop below, which stays in charge
+            // for every other device, and for a plan without the chunked
+            // kernels.
+            #[cfg(feature = "cuda")]
+            let chunked = if n > 1 && kind == LayerKind::Recurrent {
+                match (&mut st.layers[i], layer.linear.as_ref()) {
+                    (LayerState::Cuda(plan), Some(w)) => match plan.run_chunk(w, &x, n) {
+                        Some(rows) => {
+                            y = rows;
+                            true
+                        }
+                        None => {
+                            st.failed = true;
+                            return Vec::new();
+                        }
+                    },
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "cuda"))]
+            let chunked = false;
             // A chunk of CPU full-attention rows projects q/k/v/o once for the
             // whole chunk instead of once per token: the per-token call
             // re-reads the layer's weights (~20 MB) for every row, which is
@@ -1157,7 +1184,7 @@ fn prefill_core(
                     .as_ref()
                     .expect("an attention block has full-attention weights");
                 y = attention::forward_chunk(cfg, w, &x, n, base, cache);
-            } else {
+            } else if !chunked {
                 for j in 0..n {
                     let xj = &x[j * hidden..(j + 1) * hidden];
                     let pos = base + j;

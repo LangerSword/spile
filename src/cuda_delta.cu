@@ -1133,3 +1133,388 @@ extern "C" __global__ void spile_delta_gate2(float* __restrict__ out,
     const float inv = rsqrtf(spile_sum(tmp, i, a * a, (int)blockDim.x) / (float)D + eps);
     if (i < D) out[j] = a * inv * params[C * T + i] / (1.0f + expf(-proj[C + j]));
 }
+// ---- chunked prefill: the same kernels over a token block ------------------
+//
+// A prefill chunk used to run the single-token chain once per token, which on
+// the 3050 measured 357 us of wall for 165 us of device work: the graph
+// replay, the copies and the readback are all per token, and none of the
+// projections depends on the recurrent state. The kernels below are the
+// single-token kernels over a token block: `grid.y` is the token for the two
+// projections and the beta/alpha kernel (nothing crosses tokens there), and a
+// loop over the sub-batch's tokens for the conv and the delta rule (whose
+// state does carry across tokens, in exactly the order the per-token launches
+// ran them).
+//
+// Each body is the single-token body: same index math, same four accumulator
+// slots and j/j+32/j+64/j+96 element map, same shuffle tree, same
+// `(d*sc)*(q-32)` products. A sub-batch therefore produces bit-identical rows
+// to the same tokens run one at a time, which is what lets prefill keep its
+// token ids -- the arithmetic is not re-associated, only re-launched.
+
+// `grid.y` = token: every projection body walks `blockIdx.x` only, so shifting
+// the activation and the output row by the token index leaves the row walk,
+// its stride over the grid and its sum order untouched.
+#define SPILE_DELTA_NT_MV(name, body)                                          \
+    extern "C" __global__ void name(const unsigned char* __restrict__ w,       \
+                                    const float* __restrict__ x,               \
+                                    float* __restrict__ y, int cols,           \
+                                    long long row_bytes, int kind, int rows) {  \
+        body(w, x + (long long)blockIdx.y * cols,                              \
+             y + (long long)blockIdx.y * rows, cols, row_bytes, rows);          \
+    }
+
+// The packed kinds, at the same per-chunk specialization the per-token path
+// picks (`q8`/`q6` are bit-identical to `matvec_body<3>/<4>`).
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt0, matvec_body<0>)
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt1, matvec_body<1>)
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt2, matvec_body<2>)
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt3, matvec_body_q8)
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt4, matvec_body_q6)
+SPILE_DELTA_NT_MV(spile_delta_matvec_nt5, matvec_body<5>)
+// The repacked layouts and the fp16 transcode, over the same record strides
+// the per-token path passes.
+SPILE_DELTA_NT_MV(spile_delta_matvec_q8rp_nt, matvec_body_q8rp)
+SPILE_DELTA_NT_MV(spile_delta_matvec_q6rp_nt, matvec_body_q6rp)
+SPILE_DELTA_NT_MV(spile_delta_matvec_q6rp2_nt, matvec_body_q6rp2)
+SPILE_DELTA_NT_MV(spile_delta_matvec_q5rp_nt, matvec_body_q5rp)
+SPILE_DELTA_NT_MV(spile_delta_matvec_f16_nt, matvec_body_f16)
+
+// `grid.y` = token for the beta/alpha pair as well; `factors` holds `2 * v`
+// floats per token, so the shift is the token's own pair.
+#define SPILE_DELTA_BETA_NT(name, body)                                        \
+    extern "C" __global__ void name(const unsigned char* __restrict__ w,       \
+                                    const float* __restrict__ x,               \
+                                    const float* __restrict__ params,          \
+                                    float* __restrict__ factors, int cols,      \
+                                    long long row_bytes, int kind, int v) {     \
+        body(w, x + (long long)blockIdx.y * cols, params,                      \
+             factors + (long long)blockIdx.y * 2 * v, cols, row_bytes, v);      \
+    }
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt0, beta_body<0>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt1, beta_body<1>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt2, beta_body<2>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt3, beta_body<3>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt4, beta_body<4>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_nt5, beta_body<5>)
+SPILE_DELTA_BETA_NT(spile_delta_beta_f16_nt, beta_body_f16)
+
+// The short conv over `n` tokens in order. The history is the same per-channel
+// window the per-token kernel left behind between launches, now carried in the
+// registers and the same global slots across the loop body, so the sequence of
+// window states is identical.
+extern "C" __global__ void spile_delta_conv_nt(const float* __restrict__ proj,
+                                               const float* __restrict__ params,
+                                               float* __restrict__ history,
+                                               float* __restrict__ qkv,
+                                               int D, int K, int T, int C, float eps,
+                                               int n, int pstride, int qstride) {
+    __shared__ float tmp[256];
+    const int i = threadIdx.x;
+    const int g = blockIdx.x;
+    const int c = g * D + i;
+    const int b = c * (T - 1);
+    for (int tok = 0; tok < n; ++tok) {
+        const float* prow = proj + (long long)tok * pstride;
+        float a = 0.0f;
+        for (int t = 0; t < T - 1; ++t) {
+            a += params[c * T + t] * history[b + t];
+            if (t > 0) history[b + t - 1] = history[b + t];
+        }
+        a += prow[c] * params[c * T + T - 1];
+        history[b + T - 2] = prow[c];
+        float val = a / (1.0f + expf(-a));
+        const float norm = spile_sum(tmp, i, val * val, D);
+        if (g < 2 * K) val *= rsqrtf(norm + eps);
+        if (g < K) val *= rsqrtf((float)D);
+        qkv[(long long)tok * qstride + c] = val;
+    }
+}
+
+// The delta rule + the gated norm over `n` tokens in order: the state is the
+// one the per-token launches left resident, and each token's row walk, `p`/`e`
+// and readout are the fused kernel's, so the state after the loop is the state
+// after the same tokens one at a time.
+extern "C" __global__ void spile_delta_update_gate_nt(const float* __restrict__ qkv,
+                                                      float* __restrict__ state,
+                                                      const float* __restrict__ factors,
+                                                      const float* __restrict__ proj,
+                                                      const float* __restrict__ params,
+                                                      float* __restrict__ out,
+                                                      int D, int K, int V, int C, int T,
+                                                      float eps, int n, int qstride,
+                                                      int pstride, int ostride,
+                                                      int fstride) {
+    __shared__ float row[256];
+    __shared__ float tmp[256];
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarp = blockDim.x >> 5;
+    float* st = state + (long long)h * D * D;
+    const int i = threadIdx.x;
+    for (int tok = 0; tok < n; ++tok) {
+        // The gate below reads all of `row`; nothing in it may be overwritten
+        // by the next token's warps before every thread has read it.
+        __syncthreads();
+        const float* qt = qkv + (long long)tok * qstride;
+        const float* pt = proj + (long long)tok * pstride;
+        const float* ft = factors + (long long)tok * fstride;
+        const float decay = ft[V + h];
+        const float beta = ft[h];
+        const float* key = qt + K * D + (h % K) * D;
+        const float* qv = qt + (h % K) * D;
+        const float* vv = qt + 2 * K * D + h * D;
+        for (int r = warp; r < D; r += nwarp) {
+            float* rowp = st + (long long)r * D;
+            const float v = vv[r];
+            float p = 0.0f;
+            for (int c = lane; c < D; c += 32) p += (rowp[c] * decay) * key[c];
+            for (int off = 16; off > 0; off >>= 1) p += __shfl_down_sync(0xffffffffu, p, off);
+            p = __shfl_sync(0xffffffffu, p, 0);
+            const float e = (v - p) * beta;
+            float acc = 0.0f;
+            for (int c = lane; c < D; c += 32) {
+                const float old = rowp[c] * decay;
+                const float next = old + e * key[c];
+                rowp[c] = next;
+                acc += next * qv[c];
+            }
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+            const float total = __shfl_sync(0xffffffffu, acc, 0);
+            if (lane == 0) row[r] = total;
+        }
+        __syncthreads();
+        const float a = (i < D) ? row[i] : 0.0f;
+        const float inv = rsqrtf(spile_sum(tmp, i, a * a, (int)blockDim.x) / (float)D + eps);
+        if (i < D) {
+            const int j = h * D + i;
+            out[(long long)tok * ostride + j] =
+                a * inv * params[C * T + i] / (1.0f + expf(-pt[C + j]));
+        }
+    }
+}
+
+// ---- four tokens per weight row: the projection's real wall -----------------
+//
+// On the 3050 the chunked chain spends 254 of its 353 us/layer-token in the
+// input projection (and 61 in the output one): the record is 26 MB, the 3050's
+// L2 cannot hold it, so re-reading it per token is bandwidth and nothing else.
+// The dots of four tokens share one decode of the row -- the record is read
+// once, its four products per lane stay in registers, and each token's dot is
+// accumulated from them.
+//
+// Every per-(row, token) expression, its four accumulator slots and its
+// shuffle tree are the ones above, so a grouped launch is bit-identical to four
+// one-token launches (the `q6rp2` record only).
+template <int NT>
+__device__ __forceinline__ void matvec_body_q6rp2_t(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int hi_i = lane >> 4;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0[NT], s1[NT], s2[NT], s3[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            s0[t] = 0.0f;
+            s1[t] = 0.0f;
+            s2[t] = 0.0f;
+            s3[t] = 0.0f;
+        }
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            const unsigned char* bp = rowp + sb * 256;
+            const unsigned int qw = __ldg((const unsigned int*)(bp + 4 * lane));
+            const unsigned int hw = __ldg((const unsigned short*)(bp + 128) + lane);
+            const float4 p0 = __ldg((const float4*)(bp + 192) + hi_i);
+            const float4 p1 = __ldg((const float4*)(bp + 192) + 2 + hi_i);
+            const int a0 = (int)(qw & 0xffu), a1 = (int)((qw >> 8) & 0xffu);
+            const int a2 = (int)((qw >> 16) & 0xffu), a3 = (int)(qw >> 24);
+            const int hi0 = (int)(hw & 0xffu), hi1 = (int)(hw >> 8);
+            const float c0 = p0.x * (float)(((a0 & 15) | ((hi0 & 3) << 4)) - 32);
+            const float c1 = p0.y * (float)(((a1 & 15) | (((hi0 >> 2) & 3) << 4)) - 32);
+            const float c2 = p0.z * (float)(((a0 >> 4) | (((hi0 >> 4) & 3) << 4)) - 32);
+            const float c3 = p0.w * (float)(((a1 >> 4) | (((hi0 >> 6) & 3) << 4)) - 32);
+            const float c4 = p1.x * (float)(((a2 & 15) | ((hi1 & 3) << 4)) - 32);
+            const float c5 = p1.y * (float)(((a3 & 15) | (((hi1 >> 2) & 3) << 4)) - 32);
+            const float c6 = p1.z * (float)(((a2 >> 4) | (((hi1 >> 4) & 3) << 4)) - 32);
+            const float c7 = p1.w * (float)(((a3 >> 4) | (((hi1 >> 6) & 3) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                s0[t] += c0 * __ldg(xj);
+                s1[t] += c1 * __ldg(xj + 32);
+                s2[t] += c2 * __ldg(xj + 64);
+                s3[t] += c3 * __ldg(xj + 96);
+                s0[t] += c4 * __ldg(xj + 128);
+                s1[t] += c5 * __ldg(xj + 160);
+                s2[t] += c6 * __ldg(xj + 192);
+                s3[t] += c7 * __ldg(xj + 224);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sum = (s0[t] + s1[t]) + (s2[t] + s3[t]);
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) yt[(long long)t * rows + row] = sum;
+        }
+    }
+}
+
+// `grid.y` = group of NT tokens (the caller passes `n / NT` such groups).
+#define SPILE_DELTA_T4_SYM(name, body, nt)                                     \
+    extern "C" __global__ void name(const unsigned char* __restrict__ w,       \
+                                    const float* __restrict__ x,               \
+                                    float* __restrict__ y, int cols,           \
+                                    long long row_bytes, int kind, int rows) {  \
+        body<nt>(w, x, y, cols, row_bytes, rows);                              \
+    }
+SPILE_DELTA_T4_SYM(spile_delta_matvec_q6rp2_t4, matvec_body_q6rp2_t, 4)
+
+// The same four-tokens-per-row walk over the plain Q6_K repack (`q6rp`), whose
+// decode reads the row-tail `d` table and two 64-bit scale loads per
+// superblock. The eight products and their element map are copied from
+// `matvec_body_q6rp` verbatim, so a grouped launch is bit-identical to four
+// one-token launches of it.
+template <int NT>
+__device__ __forceinline__ void matvec_body_q6rp_t(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int nsb = cols >> 8;
+    const int hi_i = lane >> 4;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        const unsigned char* dtab = rowp + 208 * nsb;
+        float s0[NT], s1[NT], s2[NT], s3[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            s0[t] = 0.0f;
+            s1[t] = 0.0f;
+            s2[t] = 0.0f;
+            s3[t] = 0.0f;
+        }
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            const unsigned char* bp = rowp + sb * 208;
+            const float d =
+                spile_h2f_hw((unsigned int)__ldg((const unsigned short*)dtab + sb));
+            const unsigned int qw = __ldg((const unsigned int*)(bp + 4 * lane));
+            const unsigned int hw = __ldg((const unsigned short*)(bp + 128) + lane);
+            const uint2 sw = __ldg((const uint2*)(bp + 192) + hi_i);
+            const int a0 = (int)(qw & 0xffu), a1 = (int)((qw >> 8) & 0xffu);
+            const int a2 = (int)((qw >> 16) & 0xffu), a3 = (int)(qw >> 24);
+            const int hi0 = (int)(hw & 0xffu), hi1 = (int)(hw >> 8);
+            const float ca = d * (float)(int)(signed char)(sw.x & 0xffu);
+            const float cb = d * (float)(int)(signed char)((sw.x >> 8) & 0xffu);
+            const float cc = d * (float)(int)(signed char)((sw.x >> 16) & 0xffu);
+            const float cd = d * (float)(int)(signed char)((sw.x >> 24) & 0xffu);
+            const float ce = d * (float)(int)(signed char)(sw.y & 0xffu);
+            const float cf = d * (float)(int)(signed char)((sw.y >> 8) & 0xffu);
+            const float cg = d * (float)(int)(signed char)((sw.y >> 16) & 0xffu);
+            const float ch = d * (float)(int)(signed char)((sw.y >> 24) & 0xffu);
+            const float c0 = ca * (float)(((a0 & 15) | ((hi0 & 3) << 4)) - 32);
+            const float c1 = cb * (float)(((a1 & 15) | (((hi0 >> 2) & 3) << 4)) - 32);
+            const float c2 = cc * (float)(((a0 >> 4) | (((hi0 >> 4) & 3) << 4)) - 32);
+            const float c3 = cd * (float)(((a1 >> 4) | (((hi0 >> 6) & 3) << 4)) - 32);
+            const float c4 = ce * (float)(((a2 & 15) | ((hi1 & 3) << 4)) - 32);
+            const float c5 = cf * (float)(((a3 & 15) | (((hi1 >> 2) & 3) << 4)) - 32);
+            const float c6 = cg * (float)(((a2 >> 4) | (((hi1 >> 4) & 3) << 4)) - 32);
+            const float c7 = ch * (float)(((a3 >> 4) | (((hi1 >> 6) & 3) << 4)) - 32);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                s0[t] += c0 * __ldg(xj);
+                s1[t] += c1 * __ldg(xj + 32);
+                s2[t] += c2 * __ldg(xj + 64);
+                s3[t] += c3 * __ldg(xj + 96);
+                s0[t] += c4 * __ldg(xj + 128);
+                s1[t] += c5 * __ldg(xj + 160);
+                s2[t] += c6 * __ldg(xj + 192);
+                s3[t] += c7 * __ldg(xj + 224);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sum = (s0[t] + s1[t]) + (s2[t] + s3[t]);
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) yt[(long long)t * rows + row] = sum;
+        }
+    }
+}
+SPILE_DELTA_T4_SYM(spile_delta_matvec_q6rp_t4, matvec_body_q6rp_t, 4)
+
+// And over the Q8_0 repack: four products per chunk, one 4-byte quant load and
+// one 8-byte scale load per lane, as `matvec_body_q8rp` has them.
+template <int NT>
+__device__ __forceinline__ void matvec_body_q8rp_t(const unsigned char* __restrict__ w,
+                                                   const float* __restrict__ x,
+                                                   float* __restrict__ y, int cols,
+                                                   long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int row = blockIdx.x * warps + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * warps) {
+        const unsigned char* rowp = w + (long long)row * row_bytes;
+        float s0[NT], s1[NT], s2[NT], s3[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            s0[t] = 0.0f;
+            s1[t] = 0.0f;
+            s2[t] = 0.0f;
+            s3[t] = 0.0f;
+        }
+        int j = lane;
+        for (int q = 0; j + 96 < cols; j += 128, q += 136) {
+            const unsigned char* p0 = rowp + q;
+            const unsigned int qb = __ldg((const unsigned int*)(p0 + 8) + lane);
+            const uint2 scb = __ldg((const uint2*)p0);
+            const float c0 = spile_h2f_hw(scb.x & 0xffffu) *
+                             (float)(int)(signed char)(qb & 0xffu);
+            const float c1 = spile_h2f_hw(scb.x >> 16) *
+                             (float)(int)(signed char)((qb >> 8) & 0xffu);
+            const float c2 = spile_h2f_hw(scb.y & 0xffffu) *
+                             (float)(int)(signed char)((qb >> 16) & 0xffu);
+            const float c3 = spile_h2f_hw(scb.y >> 16) *
+                             (float)(int)(signed char)((qb >> 24) & 0xffu);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                s0[t] += c0 * __ldg(xj);
+                s1[t] += c1 * __ldg(xj + 32);
+                s2[t] += c2 * __ldg(xj + 64);
+                s3[t] += c3 * __ldg(xj + 96);
+            }
+        }
+        for (; j < cols; j += 32) {
+            const int b = j >> 5, qi = b >> 2, k = b & 3;
+            const unsigned char* p0 = rowp + qi * 136;
+            const float c0 =
+                spile_half_at(p0, 2 * k) * (float)(int)(signed char)p0[8 + 4 * (j & 31) + k];
+            // The packed kernel's tail adds the product without the activation;
+            // copied as-is so the two stay identical on that (unreached) path.
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) s0[t] += c0;
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sum = (s0[t] + s1[t]) + (s2[t] + s3[t]);
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+            if (lane == 0) yt[(long long)t * rows + row] = sum;
+        }
+    }
+}
+SPILE_DELTA_T4_SYM(spile_delta_matvec_q8rp_t4, matvec_body_q8rp_t, 4)

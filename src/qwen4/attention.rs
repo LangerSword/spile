@@ -77,6 +77,10 @@ thread_local! {
         key: (0, 0),
         freqs: Vec::new(),
     }) };
+    /// Transposed queries of one token's group: `hd * group` values, reused by
+    /// every attention call on this thread so a chunk costs no allocation per
+    /// layer and per token.
+    static QT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,14 +284,24 @@ struct Gqa {
     scale: f32,
 }
 
-/// Scratch for [`Gqa::core`]: `group * keys` scores laid out head-major, and one
-/// decoded cache row (`hd` wide) that every K and every V read converts into.
+/// Scratch for [`Gqa::core`]: `group * keys` scores laid out head-major, one
+/// decoded cache row (`hd` wide) that every K and every V read converts into,
+/// and the transposed queries (`hd * group`, lane-major) the K pass sums over.
 struct GqaBufs<'a> {
     scores: &'a mut [f32],
     row: &'a mut [f32],
+    /// `hd * group` values: `qt[d * group + j]` is query head `j`'s value at
+    /// dimension `d`, i.e. the group's queries transposed so the `group` lanes
+    /// of one dimension are contiguous.
+    qt: &'a mut [f32],
 }
 
 impl Gqa {
+    /// How many independent score chains the K pass runs at once. Each lane is
+    /// one query head of the group, so the width is a width of *unrelated* sums:
+    /// it costs nothing in accuracy and everything in throughput.
+    const LANES: usize = 8;
+
     /// Scores, softmax and value aggregation for one token, kv-head-outer:
     /// each selected K and V cache row is decoded **once per KV head** and the
     /// decoded slice is then reused by the `group` query heads that share it.
@@ -323,19 +337,48 @@ impl Gqa {
             // on zero, so there is nothing to do.
             return;
         }
-        let GqaBufs { scores, row } = bufs;
+        let GqaBufs { scores, row, qt } = bufs;
         for g in 0..kv_row / hd {
             let kbase = g * hd;
             let h0 = g * group;
             let qg = &q[h0 * hd..(h0 + group) * hd];
-            // K: decode each selected row once, then the group's dots on it.
-            // Across heads the dots are independent, so this also keeps
-            // several accumulate chains in flight instead of one.
-            for (i, &t) in keys.iter().enumerate() {
-                let krow = cache.k.read(t * kv_row + kbase, &mut row[..hd]);
-                for (j, qh) in qg.chunks_exact(hd).enumerate() {
-                    scores[j * n + i] = dot(qh, krow) * scale;
+            // Transpose the group's queries once per token: dimension `d`'s
+            // `group` values become contiguous, so the K pass below runs one
+            // `group`-lane accumulator through `d`.
+            let qt = &mut qt[..hd * group];
+            for (j, qh) in qg.chunks_exact(hd).enumerate() {
+                for (d, &v) in qh.iter().enumerate() {
+                    qt[d * group + j] = v;
                 }
+            }
+            // K: decode each selected row once, then the group's dots on it.
+            //
+            // The `group` dots that one K row feeds are independent sums, so
+            // they run as `group` accumulator lanes in lockstep over `d`. Lane
+            // `j` still adds `q[j][d] * k[d]` for `d = 0, 1, 2, ...` to an
+            // accumulator that starts at `0.0` and is scaled at the end -
+            // exactly the operations `dot` performs, in exactly `dot`'s order -
+            // so every score is bit-identical to the per-head chain. Only the
+            // instruction shape changes: one `LANES`-wide multiply-add replaces
+            // `LANES` dependent scalar chains. The real GQA ratio here is 8, so
+            // the usual case is a single block and one decode per K row.
+            let mut jb = 0;
+            while jb < group {
+                let m = (group - jb).min(Self::LANES);
+                for (i, &t) in keys.iter().enumerate() {
+                    let krow = cache.k.read(t * kv_row + kbase, &mut row[..hd]);
+                    let mut acc = [0.0f32; Self::LANES];
+                    for (d, &k) in krow.iter().enumerate() {
+                        let lane = &qt[d * group + jb..d * group + jb + m];
+                        for (a, &qv) in acc[..m].iter_mut().zip(lane) {
+                            *a += qv * k;
+                        }
+                    }
+                    for (j, &a) in acc[..m].iter().enumerate() {
+                        scores[(jb + j) * n + i] = a * scale;
+                    }
+                }
+                jb += m;
             }
             for head_scores in scores.chunks_exact_mut(n) {
                 softmax(head_scores);
@@ -610,6 +653,9 @@ pub fn forward(
     scores.clear();
     scores.resize(gqa.group * selected.len(), 0.0);
     let gates = if has_gate { &gate_buf[..] } else { &[][..] };
+    let mut qt = QT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    qt.clear();
+    qt.resize(gqa.group * hd, 0.0);
     gqa.core(
         cache,
         &q,
@@ -619,8 +665,10 @@ pub fn forward(
         &mut GqaBufs {
             scores: &mut scores,
             row: &mut k[..hd],
+            qt: &mut qt,
         },
     );
+    QT.with(|c| *c.borrow_mut() = qt);
 
     let mut y = vec![0.0f32; cfg.hidden];
     if let Some(t) = stage.take() {
@@ -851,9 +899,14 @@ pub fn forward_chunk(
             } else {
                 &[][..]
             };
-            // Per-job scratch: the group's score rows and one decoded cache row.
+            // Per-job scratch: the group's score rows, one decoded cache row and
+            // the transposed group queries (taken from the thread's own buffer,
+            // so a chunk allocates nothing per token).
             let mut scores = vec![0.0f32; gqa.group * sel.len()];
             let mut row = vec![0.0f32; hd];
+            let mut qt = QT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            qt.clear();
+            qt.resize(gqa.group * hd, 0.0);
             gqa.core(
                 cache_ro,
                 q,
@@ -863,8 +916,10 @@ pub fn forward_chunk(
                 &mut GqaBufs {
                     scores: &mut scores,
                     row: &mut row,
+                    qt: &mut qt,
                 },
             );
+            QT.with(|c| *c.borrow_mut() = qt);
         });
     SCRATCH.with(|c| {
         let mut s = c.borrow_mut();
@@ -1340,6 +1395,7 @@ mod tests {
                         let mut got = vec![0.0f32; q_row];
                         let mut scores = vec![0.0f32; group * keys.len()];
                         let mut row = vec![0.0f32; hd];
+                        let mut qt = vec![0.0f32; group * hd];
                         Gqa {
                             kv_row,
                             hd,
@@ -1355,6 +1411,7 @@ mod tests {
                             &mut GqaBufs {
                                 scores: &mut scores,
                                 row: &mut row,
+                                qt: &mut qt,
                             },
                         );
                         assert_eq!(got, want, "group {group} half {half} keys {keys:?}");

@@ -44,6 +44,16 @@ const SPLIT_BLOCK: u32 = 128;
 /// head (an arrive-counter tail) so it stays one node.
 const SPLIT_TILES_DEFAULT: u32 = 0;
 
+/// Tokens per chunked-prefill sub-batch: the unit the four kernels run over.
+///
+/// The scratch it costs is per resident delta block (`n * (hidden + conv_dim +
+/// qkv_rows + v*d + hidden + 2v)` floats), so 16 tokens is ~1.9 MB a layer at
+/// the real shape -- 57 MB across 30 layers -- while the launch count a chunk
+/// pays drops by `5 / (4 / 16)` i.e. 20x against the per-token chain. A chunk
+/// that is not a multiple of this runs its tail through the per-token path,
+/// which is token-for-token the same kernels.
+const CHUNK_TOKENS: usize = 16;
+
 /// The specialization for `kind`, or the runtime-kind kernel when this module
 /// has no variant for it.
 fn pick<'a>(
@@ -195,6 +205,25 @@ pub struct CudaDelta {
     /// driver refuses capture; `attempt` then launches the same kernels
     /// directly, with identical arguments and buffers.
     graph: Option<CudaGraph>,
+    /// The chunked-prefill kernels: the same bodies with `grid.y` = token (the
+    /// projections, the beta/alpha pair) or a token loop inside (the conv, the
+    /// delta rule). Absent on an image older than this one, in which case
+    /// [`run_chunk`](Self::run_chunk) keeps the per-token path.
+    matvec_nt: [Option<CudaFunction>; 6],
+    matvec_rp_nt: [Option<CudaFunction>; 4],
+    /// `spile_delta_matvec_{q6rp2,q6rp,q8rp}_t4`: the same repacked records with
+    /// four tokens per weight row, so a record's traffic is a quarter. The
+    /// chunked path prefers them whenever the projection is one of those.
+    matvec_t4: [Option<CudaFunction>; 3],
+    beta_nt: [Option<CudaFunction>; 6],
+    conv_nt: Option<CudaFunction>,
+    update_gate_nt: Option<CudaFunction>,
+    /// Chunk scratch: one sub-batch of [`CHUNK_TOKENS`] rows. Allocated on the
+    /// first chunked prefill, so a decode-only session never pays for it.
+    chunk: Option<ChunkScratch>,
+    /// Set when the scratch could not be allocated at all: a device that cannot
+    /// afford it keeps the per-token chain instead of failing the prefill.
+    chunk_off: bool,
     hidden: usize,
     d: usize,
     k: usize,
@@ -233,6 +262,20 @@ impl CudaDeltaState {
     }
 }
 
+/// The device buffers one chunked-prefill sub-batch needs, all
+/// [`CHUNK_TOKENS`] rows wide: the activations in, the input projection, the
+/// conv output, the delta readout, the per-token beta/alpha pair, and the rows
+/// out. Per token these are the fields the single-token chain already had;
+/// only the row count changes.
+struct ChunkScratch {
+    x: CudaSlice<f32>,
+    proj: CudaSlice<f32>,
+    qkv: CudaSlice<f32>,
+    value: CudaSlice<f32>,
+    y: CudaSlice<f32>,
+    factors: CudaSlice<f32>,
+}
+
 impl std::fmt::Debug for CudaDelta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CudaDelta")
@@ -250,6 +293,9 @@ impl std::fmt::Debug for CudaDelta {
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Graph capture failure is reported once, not once per layer.
 static GRAPH_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The first chunked-prefill decision is reported once, so a run says whether
+/// the chunked chain is actually in charge.
+static CHUNK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Host-side split of one `run`, gated by `SPILE_DELTA_HOST=1`.
 ///
@@ -302,6 +348,54 @@ mod hostprof {
             line.push_str(&format!("{name}={us:.2}us/token "));
         }
         eprintln!("{line}total={total:.2}us/token");
+    }
+}
+
+/// Device-stage split of one chunked sub-batch, gated by the same
+/// `SPILE_DELTA_HOST=1`. Each stage is drained before it is charged, so the
+/// numbers are the kernels themselves rather than a submission cost -- which is
+/// what says whether a chunked layer is launch-bound or work-bound. One line
+/// per chunk's worth of recurrent layers (30 calls), in us per layer-token.
+mod chunkprof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const UPLOAD: usize = 0;
+    pub const FACTORS: usize = 1;
+    pub const PROJ: usize = 2;
+    pub const CONV: usize = 3;
+    pub const DELTA: usize = 4;
+    pub const OUT: usize = 5;
+    pub const READ: usize = 6;
+    pub const SLOTS: usize = 7;
+    const NAMES: [&str; SLOTS] = ["upload", "factors", "proj", "conv", "delta", "out", "read"];
+    const LAYERS: u64 = 30;
+
+    static NS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn add(slot: usize, since: Instant) {
+        NS[slot].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    pub fn tick(tokens: u64) {
+        if !super::hostprof::on() {
+            return;
+        }
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if !n.is_multiple_of(LAYERS) {
+            return;
+        }
+        let per = (n * tokens) as f64;
+        let mut line = String::from("delta.chunk ");
+        let mut total = 0.0f64;
+        for (slot, name) in NAMES.iter().enumerate() {
+            let us = NS[slot].load(Relaxed) as f64 / 1e3 / per;
+            total += us;
+            line.push_str(&format!("{name}={us:.2} "));
+        }
+        eprintln!("{line}us/token-lane total={total:.2}");
     }
 }
 
@@ -809,6 +903,30 @@ impl CudaDelta {
         let matvec_q6rp = optional("spile_delta_matvec_q6rp");
         let matvec_q6rp2 = optional("spile_delta_matvec_q6rp2");
         let matvec_q5rp = optional("spile_delta_matvec_q5rp");
+        // Chunked-prefill kernels: the same bodies with the token on `grid.y` (or
+        // a token loop). All optional, so an image without them keeps the
+        // per-token chain.
+        let mut matvec_nt: [Option<CudaFunction>; 6] = Default::default();
+        for (k, slot) in matvec_nt.iter_mut().enumerate() {
+            *slot = optional(&format!("spile_delta_matvec_nt{k}"));
+        }
+        let matvec_rp_nt = [
+            optional("spile_delta_matvec_q8rp_nt"),
+            optional("spile_delta_matvec_q6rp_nt"),
+            optional("spile_delta_matvec_q6rp2_nt"),
+            optional("spile_delta_matvec_q5rp_nt"),
+        ];
+        let matvec_t4 = [
+            optional("spile_delta_matvec_q6rp2_t4"),
+            optional("spile_delta_matvec_q6rp_t4"),
+            optional("spile_delta_matvec_q8rp_t4"),
+        ];
+        let mut beta_nt: [Option<CudaFunction>; 6] = Default::default();
+        for (k, slot) in beta_nt.iter_mut().enumerate() {
+            *slot = optional(&format!("spile_delta_beta_nt{k}"));
+        }
+        let conv_nt = optional("spile_delta_conv_nt");
+        let update_gate_nt = optional("spile_delta_update_gate_nt");
         let rp_fn = |kind: i32| -> Option<CudaFunction> {
             match kind {
                 3 => matvec_q8rp.clone(),
@@ -1093,6 +1211,14 @@ impl CudaDelta {
             x_host,
             y_host,
             graph: None,
+            matvec_nt,
+            matvec_rp_nt,
+            matvec_t4,
+            beta_nt,
+            conv_nt,
+            update_gate_nt,
+            chunk: None,
+            chunk_off: false,
             hidden: c.hidden,
             d,
             k,
@@ -1161,6 +1287,414 @@ impl CudaDelta {
         hs.charge(hostprof::READBACK);
         hostprof::tick();
         y
+    }
+
+    /// Chunked prefill: `n` token rows of one delta block in a single pass.
+    ///
+    /// The per-token path pays the whole chain -- pinned upload, `n` graph
+    /// replays, `n` readbacks -- for every row, and at chunk 256 that overhead
+    /// (0.22 ms of the 0.37 ms a layer-token costs) is larger than the kernels
+    /// it encloses (0.13 ms). Only the conv, the delta rule and the gate depend
+    /// on the recurrent state, so the two projections -- which are half the
+    /// device time -- can run over a whole block of rows at once.
+    ///
+    /// [`CHUNK_TOKENS`] rows per launch: one upload, four launches, one
+    /// readback per sub-batch, then the same per-token chain for a tail that is
+    /// not a whole sub-batch. Every kernel is the single-token kernel's body
+    /// over the same indices (see `cuda_delta.cu`), so a chunk produces the
+    /// rows the token loop would, bit for bit.
+    ///
+    /// `None` on any CUDA error or a non-finite row, exactly like
+    /// [`run`](Self::run): the caller treats it as "fall back to the CPU".
+    pub fn run_chunk(&mut self, w: &LinearAttn, x: &[f32], n: usize) -> Option<Vec<f32>> {
+        if self.failed || n == 0 || x.len() != n * self.hidden {
+            return None;
+        }
+        if n == 1 || !self.chunk_ready() {
+            if !CHUNK_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "CUDA DeltaNet chunk off: n={n} conv_nt={} update_gate_nt={} proj={:?} \
+                     out={:?} beta={:?} scratch_off={}",
+                    self.conv_nt.is_some(),
+                    self.update_gate_nt.is_some(),
+                    self.chunk_mv(false).err(),
+                    self.chunk_mv(true).err(),
+                    self.beta_nt.iter().map(Option::is_some).collect::<Vec<_>>(),
+                    self.chunk_off,
+                );
+            }
+            return self.run(w, x);
+        }
+        // A driver-level panic must not take the generation loop down with it.
+        let attempt =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.attempt_chunk(w, x, n)));
+        match attempt {
+            Ok(Ok(y)) => Some(y),
+            Ok(Err(e)) => {
+                eprintln!("CUDA DeltaNet chunk failed: {e}");
+                self.failed = true;
+                None
+            }
+            Err(_) => {
+                eprintln!("CUDA DeltaNet chunk panicked");
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    /// Whether this block can run a prefill chunk in one pass: every kernel the
+    /// chunked chain needs is in the image and covers this block's placement.
+    pub fn chunk_ready(&self) -> bool {
+        if self.chunk_off || self.conv_nt.is_none() || self.update_gate_nt.is_none() {
+            return false;
+        }
+        if self.chunk_mv(false).is_err() || self.chunk_mv(true).is_err() {
+            return false;
+        }
+        // The beta/alpha pair is a kernel unless the projection type has no
+        // decode (then the per-token CPU matvec stays in charge and the chunked
+        // path computes it per row) or the fp16 transcode arm is on.
+        !(self.ba_w.is_none() && self.ba_wf16.is_some())
+            && (self.ba_w.is_none()
+                || usize::try_from(self.ba_kind)
+                    .ok()
+                    .and_then(|k| self.beta_nt.get(k))
+                    .is_some_and(Option::is_some))
+    }
+
+    /// The projection kernel the chunked path uses: the record layout the
+    /// per-token path chose at placement (repack, or the packed kind), with the
+    /// token on `grid.y`. The row-staged Q8_0 arms are the one thing it does not
+    /// cover -- they are a single-row shape tweak -- and the fp16 transcode arm
+    /// keeps the per-token chain.
+    fn chunk_mv(&self, out: bool) -> Result<CudaFunction, String> {
+        let (_, cols, _, kind) = self.matvec_shape(out);
+        if self.transcode && kind == 3 {
+            return Err(
+                "chunked prefill keeps the fp16 transcode arm on the per-token chain".into(),
+            );
+        }
+        let rp = if out { self.out_rp } else { self.qkv_rp };
+        let rp2 = if out { self.out_rp2 } else { self.qkv_rp2 };
+        let picked = if rp && kind == 4 {
+            if rp2 {
+                self.matvec_rp_nt[2].clone()
+            } else {
+                self.matvec_rp_nt[1].clone()
+            }
+        } else if rp && kind == 3 {
+            self.matvec_rp_nt[0].clone()
+        } else if rp && kind == 5 {
+            self.matvec_rp_nt[3].clone()
+        } else {
+            usize::try_from(kind)
+                .ok()
+                .and_then(|k| self.matvec_nt.get(k).cloned())
+                .flatten()
+        };
+        let _ = cols;
+        picked.ok_or_else(|| format!("no chunked projection kernel for kind {kind}"))
+    }
+
+    fn attempt_chunk(&mut self, w: &LinearAttn, x: &[f32], n: usize) -> Result<Vec<f32>, String> {
+        if !CHUNK_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "CUDA DeltaNet chunk on: n={n} sub={CHUNK_TOKENS} kinds={}/{} t4={:?}",
+                self.qkv_kind,
+                self.out_kind,
+                self.matvec_t4
+                    .iter()
+                    .map(Option::is_some)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if self.chunk.is_none() {
+            match self.alloc_chunk() {
+                Ok(c) => self.chunk = Some(c),
+                // The scratch is ~2 MB a layer and sits outside the placement
+                // budget, so a full device may refuse it. That is a slow
+                // prefill, not a failure: put the block back on the per-token
+                // chain for good.
+                Err(e) => {
+                    eprintln!("CUDA DeltaNet chunk scratch off ({e}); per-token chain");
+                    self.chunk_off = true;
+                    let mut out = Vec::with_capacity(n * self.hidden);
+                    for j in 0..n {
+                        let row = &x[j * self.hidden..(j + 1) * self.hidden];
+                        out.extend_from_slice(&self.attempt(w, row)?);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(n * self.hidden);
+        let mut done = 0;
+        while done + CHUNK_TOKENS <= n {
+            let rows = &x[done * self.hidden..(done + CHUNK_TOKENS) * self.hidden];
+            self.chunk_step(w, rows, &mut out)?;
+            done += CHUNK_TOKENS;
+        }
+        // A tail shorter than a sub-batch runs the per-token chain, which is the
+        // same kernels token for token.
+        while done < n {
+            let y = self.attempt(w, &x[done * self.hidden..(done + 1) * self.hidden])?;
+            out.extend_from_slice(&y);
+            done += 1;
+        }
+        Ok(out)
+    }
+
+    /// The scratch one sub-batch needs, sized by [`CHUNK_TOKENS`].
+    fn alloc_chunk(&self) -> Result<ChunkScratch, String> {
+        let n = CHUNK_TOKENS;
+        let z = |len: usize| {
+            self.stream
+                .alloc_zeros::<f32>(len)
+                .map_err(|e| format!("CUDA chunk buffer: {e}"))
+        };
+        Ok(ChunkScratch {
+            x: z(n * self.hidden)?,
+            proj: z(n * self.qkv_rows)?,
+            qkv: z(n * self.conv_dim)?,
+            value: z(n * self.v * self.d)?,
+            y: z(n * self.hidden)?,
+            factors: z(n * 2 * self.v)?,
+        })
+    }
+
+    /// One sub-batch: upload the rows, then the four kernels in order, then the
+    /// rows out. `factors` is per token, so it is one launch of the beta/alpha
+    /// kernel (`grid.y` = token) or, when the checkpoint's projection type has
+    /// no device decode, one CPU matvec per row as before.
+    fn chunk_step(&mut self, w: &LinearAttn, xs: &[f32], out: &mut Vec<f32>) -> Result<(), String> {
+        let m = CHUNK_TOKENS;
+        let stream = self.stream.clone();
+        let hidden = self.hidden;
+        // SPILE_DELTA_HOST: drain after each stage so the line says which kernel
+        // the sub-batch actually spends its time in.
+        let prof = hostprof::on();
+        let mut at = std::time::Instant::now();
+        macro_rules! mark {
+            ($slot:expr) => {
+                if prof {
+                    let _ = stream.synchronize();
+                    chunkprof::add($slot, at);
+                    at = std::time::Instant::now();
+                }
+            };
+        }
+        {
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            stream
+                .memcpy_htod(xs, &mut chunk.x)
+                .map_err(|e| format!("CUDA chunk upload: {e}"))?;
+        }
+        // 0. beta/alpha per row.
+        mark!(chunkprof::UPLOAD);
+        if let Some(k) = usize::try_from(self.ba_kind)
+            .ok()
+            .and_then(|k| self.beta_nt.get(k).cloned())
+            .flatten()
+            .filter(|_| self.ba_w.is_some())
+        {
+            let bw = self.ba_w.as_ref().ok_or("no beta_alpha weights")?;
+            let bs = self.ba_s.as_ref().ok_or("no a/dt_bias")?;
+            let v = self.v;
+            let cfg = LaunchConfig {
+                grid_dim: (v as u32, m as u32, 1),
+                block_dim: (BETA_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (cols, rb, kind, vv) = (hidden as i32, self.ba_row_bytes, self.ba_kind, v as i32);
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            let mut launch = stream.launch_builder(&k);
+            launch
+                .arg(bw)
+                .arg(&chunk.x)
+                .arg(bs)
+                .arg(&mut chunk.factors)
+                .arg(&cols)
+                .arg(&rb)
+                .arg(&kind)
+                .arg(&vv);
+            // SAFETY: `v` blocks per token, `2 * v` factor slots a row, and the
+            // weight buffer holds `2 * v` rows of `ba_row_bytes`.
+            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        } else if self.ba_w.is_none() {
+            // No device decode for that projection: the per-token CPU matvec.
+            let v = self.v;
+            let mut ba = vec![0.0f32; m * 2 * v];
+            for tok in 0..m {
+                let row = &xs[tok * hidden..(tok + 1) * hidden];
+                let f = &mut ba[tok * 2 * v..(tok + 1) * 2 * v];
+                w.beta_alpha.matvec(row, &mut f[..v * 2]);
+                for h in 0..v {
+                    f[h] = 1. / (1. + (-f[h]).exp());
+                    let z = f[v + h] + w.dt_bias[h];
+                    f[v + h] = (w.a[h] * if z > 20. { z } else { z.exp().ln_1p() }).exp();
+                }
+            }
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            stream
+                .memcpy_htod(&ba, &mut chunk.factors)
+                .map_err(|e| format!("CUDA chunk upload: {e}"))?;
+        }
+        // 1. the input projection over the sub-batch.
+        mark!(chunkprof::FACTORS);
+        self.launch_mv_nt(false, m)?;
+        // 2. the conv over the sub-batch, in order.
+        mark!(chunkprof::PROJ);
+        {
+            let (d, k, t, eps) = (self.d, self.k, self.t, self.eps);
+            let f = self.conv_nt.clone().ok_or("no chunked conv kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: ((2 * k + self.v) as u32, 1, 1),
+                block_dim: (d as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (dd, kk, tt, cc) = (d as i32, k as i32, t as i32, self.conv_dim as i32);
+            let n = m as i32;
+            let (pstride, qstride) = (self.qkv_rows as i32, self.conv_dim as i32);
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            let mut launch = stream.launch_builder(&f);
+            launch
+                .arg(&chunk.proj)
+                .arg(&self.params)
+                .arg(&mut self.history)
+                .arg(&mut chunk.qkv)
+                .arg(&dd)
+                .arg(&kk)
+                .arg(&tt)
+                .arg(&cc)
+                .arg(&eps)
+                .arg(&n)
+                .arg(&pstride)
+                .arg(&qstride);
+            // SAFETY: one block per D-wide slice of [q|k|v], the same geometry
+            // the per-token conv uses, with `n` rows of `pstride`/`qstride`.
+            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        }
+        // 3. the delta rule + the gated norm over the sub-batch, in order.
+        mark!(chunkprof::CONV);
+        {
+            let (d, k, v, t, eps) = (self.d, self.k, self.v, self.t, self.eps);
+            let f = self
+                .update_gate_nt
+                .clone()
+                .ok_or("no chunked delta kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (v as u32, 1, 1),
+                block_dim: (FUSED_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (dd, kk, vv, cc, tt) =
+                (d as i32, k as i32, v as i32, self.conv_dim as i32, t as i32);
+            let (n, fstride) = (m as i32, (2 * v) as i32);
+            let (qstride, pstride, ostride) =
+                (self.conv_dim as i32, self.qkv_rows as i32, (v * d) as i32);
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            let mut launch = stream.launch_builder(&f);
+            launch
+                .arg(&chunk.qkv)
+                .arg(&mut self.state)
+                .arg(&chunk.factors)
+                .arg(&chunk.proj)
+                .arg(&self.params)
+                .arg(&mut chunk.value)
+                .arg(&dd)
+                .arg(&kk)
+                .arg(&vv)
+                .arg(&cc)
+                .arg(&tt)
+                .arg(&eps)
+                .arg(&n)
+                .arg(&qstride)
+                .arg(&pstride)
+                .arg(&ostride)
+                .arg(&fstride);
+            // SAFETY: one block per value head, the fused launch's geometry and
+            // expression, over `n` rows of the sub-batch.
+            unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        }
+        // 4. the output projection over the sub-batch.
+        mark!(chunkprof::DELTA);
+        self.launch_mv_nt(true, m)?;
+        // 5. the rows out, one copy and one sync for the sub-batch.
+        mark!(chunkprof::OUT);
+        {
+            let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+            let mut host = vec![0.0f32; m * hidden];
+            stream
+                .memcpy_dtoh(&chunk.y, &mut host)
+                .map_err(|e| format!("CUDA chunk readback: {e}"))?;
+            stream
+                .synchronize()
+                .map_err(|e| format!("CUDA chunk readback: {e}"))?;
+            if !host.iter().all(|v| v.is_finite()) {
+                return Err("non-finite output".into());
+            }
+            out.extend_from_slice(&host);
+        }
+        mark!(chunkprof::READ);
+        let _ = at;
+        chunkprof::tick(m as u64);
+        Ok(())
+    }
+
+    /// One projection over the chunk scratch, `m` rows.
+    fn launch_mv_nt(&mut self, out: bool, m: usize) -> Result<(), String> {
+        let warps = (BLOCK / 32) as usize;
+        let (rows_total, cols, row_bytes, kind) = self.matvec_shape(out);
+        let rp2 = if out { self.out_rp2 } else { self.qkv_rp2 };
+        // Four tokens per weight row when the projection is one of the repacked
+        // records: the record's traffic is what a layer-token spends its time on
+        // here (254 of 353 us), and it divides by four.
+        let rp = if out { self.out_rp } else { self.qkv_rp };
+        let t4 = if rp && m.is_multiple_of(4) {
+            match (kind, rp2) {
+                (4, true) => self.matvec_t4[0].clone(),
+                (4, false) => self.matvec_t4[1].clone(),
+                (3, _) => self.matvec_t4[2].clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (f, per_block) = match t4 {
+            Some(f) => (f, 4),
+            None => (self.chunk_mv(out)?, 1),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (
+                rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,
+                (m / per_block) as u32,
+                1,
+            ),
+            block_dim: (BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (cols_i, rows_i) = (cols as i32, rows_total as i32);
+        let stream = self.stream.clone();
+        let chunk = self.chunk.as_mut().ok_or("no chunk scratch")?;
+        let (w, x, y) = if out {
+            (&self.out_w, &chunk.value, &mut chunk.y)
+        } else {
+            (&self.qkv_w, &chunk.x, &mut chunk.proj)
+        };
+        let mut launch = stream.launch_builder(&f);
+        launch
+            .arg(w)
+            .arg(x)
+            .arg(y)
+            .arg(&cols_i)
+            .arg(&row_bytes)
+            .arg(&kind)
+            .arg(&rows_i);
+        // SAFETY: the same signature and record stride as the per-token
+        // projection, with `m` rows in `grid.y` and one row per block-warp.
+        unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+        Ok(())
     }
 
     /// Capture the per-token launch chain once, after the buffers exist, and
@@ -2139,6 +2673,128 @@ mod tests {
             }
             println!("CUDA DeltaNet width {width}: 32 tokens, max relative error {worst:.3e}");
         }
+    }
+
+    /// A chunk of rows is the token loop's rows, bit for bit: the chunked path
+    /// batches the two projections and the beta/alpha pair and runs the conv and
+    /// the rule over the sub-batch inside one kernel, so this is the check that
+    /// none of that re-launching moved a float -- same output bits, and the same
+    /// conv window and delta state after the chunk. The row count is not a
+    /// multiple of the sub-batch, so the tail path runs too.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn chunk_matches_token_loop_bits() {
+        for width in [2, 128] {
+            let mut c = cfg();
+            c.ssm_state = width;
+            c.ssm_inner = 4 * width;
+            let mut w = weights(&c);
+            w.norm = vec![0.7; width];
+            let rows = w.conv1d.rows();
+            w.conv1d = qt(rows, 4, &[0.1, -0.2, 0.3, 1.0].repeat(rows));
+            let mut stepwise = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+            let mut chunked = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+            assert!(chunked.chunk_ready(), "{width}: chunked kernels missing");
+            let n = CHUNK_TOKENS + 9;
+            let mut x = vec![0.0f32; n * c.hidden];
+            for i in 0..n {
+                for j in 0..c.hidden {
+                    x[i * c.hidden + j] = (((i * 7 + j * 3) as f32) * 0.37).sin();
+                }
+            }
+            let mut expect = Vec::new();
+            for i in 0..n {
+                let row = &x[i * c.hidden..(i + 1) * c.hidden];
+                expect.extend_from_slice(&stepwise.run(&w, row).unwrap());
+            }
+            let got = chunked.run_chunk(&w, &x, n).unwrap();
+            assert_eq!(expect.len(), got.len());
+            for (k, (a, b)) in expect.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{width}: row element {k}: {a} vs {b}"
+                );
+            }
+            let (s1, s2) = (
+                stepwise.export_state().unwrap(),
+                chunked.export_state().unwrap(),
+            );
+            assert_eq!(s1.history, s2.history, "{width}: conv history");
+            assert_eq!(s1.state, s2.state, "{width}: delta state");
+            println!("CUDA DeltaNet chunk {width}: {n} rows bit-identical");
+        }
+    }
+
+    /// Q8_0 rows with a fixed 1.0 scale, so the values stay in range (the
+    /// repack tests' `kpacked` leaves the scale bytes random for this type).
+    fn q8one(rows: usize, cols: usize, seed: u32) -> Qt {
+        let mut s = seed;
+        let mut b = vec![0u8; rows * (cols / 32) * 34];
+        for blk in b.as_chunks_mut::<34>().0 {
+            blk[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            for x in &mut blk[2..] {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = (s >> 24) as u8;
+            }
+        }
+        Qt::from_parts(GgmlType::Q8_0, rows, cols, b).unwrap()
+    }
+
+    /// The four-tokens-per-row projection is the one-token kernel four times
+    /// over: the repacked record is decoded once per row and each token's dot
+    /// keeps its own four slots and shuffle tree. This runs both over the same
+    /// Q8_0 weights -- the checkpoint's record -- and asks for the same bits.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn q8rp_t4_bits_match_one_token() {
+        let mut c = cfg();
+        c.hidden = 256;
+        c.ssm_state = 64;
+        c.ssm_dt_rank = 4;
+        c.ssm_inner = 256;
+        let mut w = weights(&c);
+        w.norm = vec![1.0; c.ssm_state];
+        let rows = w.qkv_gate.rows();
+        w.qkv_gate = q8one(rows, c.hidden, 7);
+        w.out = q8one(c.hidden, w.out.cols(), 11);
+        w.beta_alpha = q8one(w.beta_alpha.rows(), c.hidden, 13);
+        let mut stepwise = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        let mut chunked = CudaDelta::new(&c, &w, 512 << 20).unwrap();
+        assert!(chunked.chunk_ready(), "chunked kernels missing");
+        assert!(
+            chunked.matvec_t4[2].is_some() && chunked.qkv_rp,
+            "the chunked path is not on the q6rp four-token kernel: rp={} rp2={} t4={:?} kind={}",
+            chunked.qkv_rp,
+            chunked.qkv_rp2,
+            chunked
+                .matvec_t4
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            chunked.qkv_kind,
+        );
+        let n = CHUNK_TOKENS;
+        let mut x = vec![0.0f32; n * c.hidden];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = (((i * 37) as f32) * 0.011).sin();
+        }
+        let mut expect = Vec::new();
+        for i in 0..n {
+            let row = &x[i * c.hidden..(i + 1) * c.hidden];
+            expect.extend_from_slice(&stepwise.run(&w, row).unwrap());
+        }
+        let got = chunked.run_chunk(&w, &x, n).unwrap();
+        for (k, (a, b)) in expect.iter().zip(&got).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "row element {k}: {a} vs {b}");
+        }
+        let (s1, s2) = (
+            stepwise.export_state().unwrap(),
+            chunked.export_state().unwrap(),
+        );
+        assert_eq!(s1.history, s2.history, "conv history");
+        assert_eq!(s1.state, s2.state, "delta state");
+        println!("CUDA DeltaNet q8rp t4: {n} rows bit-identical");
     }
 
     /// Parent probe with real checkpoint weights: blk1 from SPILE_PROBE_MODEL,

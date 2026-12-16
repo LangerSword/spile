@@ -6,8 +6,9 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::quant::{
-    dequantize, dot_row, dot_row_multi, dot_row_q8_act, dot_row_q8_act_multi_k, multi_act_kernel,
-    multi_f32_supported, multi_q8_act_supported, ActSel, GgmlType, Q8Act, MULTI_ACT_MIN_TOKENS,
+    dequantize, dot_row, dot_row_multi, dot_row_pair_q8_act_multi_k, dot_row_q8_act,
+    dot_row_q8_act_multi_k, multi_act_kernel, multi_act_rowpair_supported, multi_f32_supported,
+    multi_q8_act_supported, ActSel, GgmlType, MultiActKernel, Q8Act, MULTI_ACT_MIN_TOKENS,
 };
 
 /// `SPILE_QUANT_ACT=1` swaps the f32 activation dots for the int8
@@ -410,20 +411,36 @@ impl Qt {
             let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
                 .then(|| multi_act_kernel(ty))
                 .flatten();
+            if let Some(k) = kern {
+                let sel = ActSel {
+                    acts: &acts,
+                    order: None,
+                };
+                let step = if multi_act_rowpair_supported(k) { 2 } else { 1 };
+                if rows >= 256 || rows * tokens >= 4096 {
+                    tmp.par_chunks_mut(step * tokens)
+                        .enumerate()
+                        .for_each(|(p, slots)| {
+                            let first = p * step;
+                            dot_rows_multi_k(
+                                k,
+                                window,
+                                first,
+                                (rows - first).min(step),
+                                row_bytes,
+                                sel,
+                                slots,
+                                tokens,
+                            );
+                        });
+                } else {
+                    dot_rows_multi_k(k, window, 0, rows, row_bytes, sel, tmp, tokens);
+                }
+                transpose_token_major(tmp, tokens, rows, out);
+                return;
+            }
             let run = |r: usize, slot: &mut [f32]| {
                 let row = &window[r * row_bytes..(r + 1) * row_bytes];
-                if let Some(k) = kern {
-                    dot_row_q8_act_multi_k(
-                        k,
-                        row,
-                        ActSel {
-                            acts: &acts,
-                            order: None,
-                        },
-                        slot,
-                    );
-                    return;
-                }
                 for (t, o) in slot.iter_mut().enumerate() {
                     *o = dot_row_q8_act(ty, row, &acts[t])
                         .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
@@ -568,15 +585,37 @@ impl Qt {
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N over the window's tokens: the row is decoded once
         // and dotted against every activation, bit-exact with the loop below.
+        // Consecutive rows pair (one activation load feeds two weight rows).
         let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
             .then(|| multi_act_kernel(ty))
             .flatten();
+        if let Some(k) = kern {
+            let sel = ActSel { acts, order: None };
+            let step = if multi_act_rowpair_supported(k) { 2 } else { 1 };
+            if rows >= 256 || rows * tokens >= 4096 {
+                tmp.par_chunks_mut(step * tokens)
+                    .enumerate()
+                    .for_each(|(p, slots)| {
+                        let first = p * step;
+                        dot_rows_multi_k(
+                            k,
+                            window,
+                            first,
+                            (rows - first).min(step),
+                            row_bytes,
+                            sel,
+                            slots,
+                            tokens,
+                        );
+                    });
+            } else {
+                dot_rows_multi_k(k, window, 0, rows, row_bytes, sel, tmp, tokens);
+            }
+            transpose_token_major(tmp, tokens, rows, out);
+            return;
+        }
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
-            if let Some(k) = kern {
-                dot_row_q8_act_multi_k(k, row, ActSel { acts, order: None }, slot);
-                return;
-            }
             for (t, o) in slot.iter_mut().enumerate() {
                 *o = dot_row_q8_act(ty, row, &acts[t])
                     .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
@@ -644,23 +683,40 @@ impl Qt {
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N, activation looked up through `order` so a grouped
         // expert window dots its gathered rows in one pass over the weights.
+        // Consecutive rows pair (one activation load feeds two weight rows).
         let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
             .then(|| multi_act_kernel(ty))
             .flatten();
+        if let Some(k) = kern {
+            let sel = ActSel {
+                acts,
+                order: Some(order),
+            };
+            let step = if multi_act_rowpair_supported(k) { 2 } else { 1 };
+            if rows >= 256 || rows * tokens >= 4096 {
+                tmp.par_chunks_mut(step * tokens)
+                    .enumerate()
+                    .for_each(|(p, slots)| {
+                        let first = p * step;
+                        dot_rows_multi_k(
+                            k,
+                            window,
+                            first,
+                            (rows - first).min(step),
+                            row_bytes,
+                            sel,
+                            slots,
+                            tokens,
+                        );
+                    });
+            } else {
+                dot_rows_multi_k(k, window, 0, rows, row_bytes, sel, tmp, tokens);
+            }
+            transpose_token_major(tmp, tokens, rows, out);
+            return;
+        }
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
-            if let Some(k) = kern {
-                dot_row_q8_act_multi_k(
-                    k,
-                    row,
-                    ActSel {
-                        acts,
-                        order: Some(order),
-                    },
-                    slot,
-                );
-                return;
-            }
             for (t, o) in slot.iter_mut().enumerate() {
                 *o = dot_row_q8_act(ty, row, &acts[order[t]])
                     .unwrap_or_else(|| dot_row(ty, row, &xs[t * cols..(t + 1) * cols]));
@@ -772,18 +828,21 @@ impl Qt {
         jobs.par_iter_mut().with_min_len(1).for_each(|job| {
             let order = job.1;
             let n = order.len();
-            for (i, slot) in job.2.chunks_exact_mut(n).enumerate() {
-                let row = &data[(job.0 + i) * row_bytes..(job.0 + i + 1) * row_bytes];
-                dot_row_q8_act_multi_k(
-                    kern,
-                    row,
-                    ActSel {
-                        acts,
-                        order: Some(order),
-                    },
-                    slot,
-                );
-            }
+            // Rows within a job are consecutive, so they pair: one activation
+            // load feeds two weight rows (see [`dot_rows_multi_k`]).
+            dot_rows_multi_k(
+                kern,
+                data,
+                job.0,
+                job.2.len() / n,
+                row_bytes,
+                ActSel {
+                    acts,
+                    order: Some(order),
+                },
+                job.2,
+                n,
+            );
         });
         true
     }
@@ -791,6 +850,67 @@ impl Qt {
     /// Batched matvec over the whole tensor ([`Qt::matmul_rows`] from row 0).
     pub fn matmul(&self, xs: &[f32], tokens: usize, out: &mut [f32]) {
         self.matmul_rows(0, self.rows, xs, tokens, out);
+    }
+}
+
+/// Whether the row-pair kernels are armed. **Off by default**: measured on the
+/// Zen4 bench box, pairing two rows per activation tile is 25% slower on
+/// IQ3_XXS (`gate+up`, 16.4-17.4 vs 22-23 GMAC/s t1, 128-138 vs 182-185 t12)
+/// and 1-4% slower on IQ4_XS -- halving the activation tile from eight tokens
+/// to four costs more ILP than the shared activation load buys, so the per-row
+/// kernel keeps the window. `SPILE_ROW_PAIR=1` arms it for an A/B on another
+/// core (the pair kernels are bit-exact: `row_pair_kernels_match_single_row_bits`).
+fn row_pair_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SPILE_ROW_PAIR").as_deref() == Ok("1"))
+}
+
+/// Dot `nrows` consecutive rows of `window` (`first` is the row the window
+/// starts at) against the same activations, writing `tokens` floats per row
+/// into `slots`.
+///
+/// Consecutive rows go through [`dot_row_pair_q8_act_multi_k`] when the kernel
+/// has a two-row body -- each activation is then loaded once for two rows --
+/// with an odd trailing row on the single-row kernel. Every value is the one
+/// the single-row kernel writes, so the layout of the result is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn dot_rows_multi_k(
+    kern: MultiActKernel,
+    data: &[u8],
+    first: usize,
+    nrows: usize,
+    row_bytes: usize,
+    sel: ActSel<'_>,
+    slots: &mut [f32],
+    tokens: usize,
+) {
+    let mut i = 0;
+    if row_pair_on() && multi_act_rowpair_supported(kern) {
+        while i + 1 < nrows {
+            let r = first + i;
+            let (head, _) = slots[i * tokens..].split_at_mut(2 * tokens);
+            let (s0, s1) = head.split_at_mut(tokens);
+            dot_row_pair_q8_act_multi_k(
+                kern,
+                &data[r * row_bytes..(r + 1) * row_bytes],
+                &data[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                sel,
+                s0,
+                s1,
+            );
+            i += 2;
+        }
+    }
+    while i < nrows {
+        let r = first + i;
+        dot_row_q8_act_multi_k(
+            kern,
+            &data[r * row_bytes..(r + 1) * row_bytes],
+            sel,
+            &mut slots[i * tokens..(i + 1) * tokens],
+        );
+        i += 1;
     }
 }
 
@@ -1677,6 +1797,103 @@ mod tests {
             .build()
             .unwrap()
             .install(f);
+    }
+
+    /// The row-pair kernels against the single-row kernels they mirror: one
+    /// value per (row, token) must be bit-identical, for both rows of the pair
+    /// and for odd token counts that leave a sub-tile tail.
+    #[test]
+    fn row_pair_kernels_match_single_row_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx2") {
+                eprintln!("skipping: no AVX2 on this host");
+                return;
+            }
+            fn lcg(state: &mut u64) -> u64 {
+                *state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *state >> 11
+            }
+            let mut seed = 0xfeed_face_1234_5678_u64;
+            let mut checked = 0;
+            for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+                let (be, bb) = ty.block();
+                for blocks in [1usize, 2, 5] {
+                    let cols = blocks * be;
+                    let rows: Vec<Vec<u8>> = (0..2)
+                        .map(|_| {
+                            let mut r = vec![0u8; blocks * bb];
+                            for b in r.chunks_exact_mut(bb) {
+                                b[1] = (0x20 + (lcg(&mut seed) % 0x10)) as u8;
+                                for v in b[2..].iter_mut() {
+                                    *v = (lcg(&mut seed) & 0xFF) as u8;
+                                }
+                            }
+                            r
+                        })
+                        .collect();
+                    // Token counts below, at, and above the pair tile (4), plus
+                    // odd counts so the tail row and the tail tile both run.
+                    for ntok in [1usize, 3, 4, 5, 8, 9] {
+                        let xs: Vec<Vec<f32>> = (0..ntok)
+                            .map(|_| {
+                                (0..cols)
+                                    .map(|_| ((lcg(&mut seed) % 2001) as f32 - 1000.0) / 500.0)
+                                    .collect()
+                            })
+                            .collect();
+                        let acts: Vec<Q8Act> = xs.iter().map(|x| Q8Act::quantize(x)).collect();
+                        let order: Vec<usize> = (0..ntok).rev().collect();
+                        for ord in [None, Some(&order[..])] {
+                            let sel = ActSel {
+                                acts: &acts,
+                                order: ord,
+                            };
+                            let mut single0 = vec![0.0f32; ntok];
+                            let mut single1 = vec![0.0f32; ntok];
+                            assert!(crate::quant::dot_row_q8_act_multi(
+                                ty,
+                                &rows[0],
+                                sel,
+                                &mut single0
+                            ));
+                            assert!(crate::quant::dot_row_q8_act_multi(
+                                ty,
+                                &rows[1],
+                                sel,
+                                &mut single1
+                            ));
+                            let mut pair0 = vec![0.0f32; ntok];
+                            let mut pair1 = vec![0.0f32; ntok];
+                            let k = crate::quant::multi_act_kernel(ty).expect("kernel");
+                            assert!(
+                                crate::quant::multi_act_rowpair_supported(k),
+                                "{ty:?} has no row-pair body"
+                            );
+                            crate::quant::dot_row_pair_q8_act_multi_k(
+                                k, &rows[0], &rows[1], sel, &mut pair0, &mut pair1,
+                            );
+                            for t in 0..ntok {
+                                assert_eq!(
+                                    pair0[t].to_bits(),
+                                    single0[t].to_bits(),
+                                    "{ty:?} blocks={blocks} ntok={ntok} t={t}: row0 pair != single"
+                                );
+                                assert_eq!(
+                                    pair1[t].to_bits(),
+                                    single1[t].to_bits(),
+                                    "{ty:?} blocks={blocks} ntok={ntok} t={t}: row1 pair != single"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 0, "no row-pair kernel ran");
+        }
     }
 
     #[test]

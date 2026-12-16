@@ -2115,6 +2115,281 @@ unsafe fn multi_q8_act_iq4_xs(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     }
 }
 
+/// Whether [`dot_row_pair_q8_act_multi_k`] has a two-row kernel for the
+/// resolved kernel `k` (the IQ types only: their per-group decode leaves room
+/// for a second row's operand next to two tiles of accumulators).
+pub fn multi_act_rowpair_supported(k: MultiActKernel) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(k, MultiActKernel::Iq3Avx2 | MultiActKernel::Iq4Avx2)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = k;
+        false
+    }
+}
+
+/// Two weight rows against every activation in `sel` in one pass: each
+/// token's activation bytes and activation scale are loaded once and dotted
+/// against both rows, and the two rows' accumulator chains interleave so the
+/// gather/decode latency of one row overlaps the other's dot work.
+///
+/// `out0[t]` / `out1[t]` hold row 0's / row 1's dot with `sel.get(t)`. Each
+/// row keeps its own single accumulator per token and visits blocks and groups
+/// in the same ascending order as [`dot_row_q8_act_multi_k`], so both outputs
+/// are bit-identical to two single-row calls.
+///
+/// Falls back to two single-row calls for a kernel with no pair body.
+///
+/// # Panics (debug only)
+/// Debug builds assert the shapes the single-row entry would validate.
+pub fn dot_row_pair_q8_act_multi_k(
+    k: MultiActKernel,
+    row0: &[u8],
+    row1: &[u8],
+    sel: ActSel<'_>,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    #[cfg(debug_assertions)]
+    {
+        let (be, bb) = multi_act_kernel_block(k);
+        assert_eq!(out0.len(), out1.len(), "row pair needs equal token counts");
+        assert!(!out0.is_empty(), "multi dot needs at least one activation");
+        assert!(
+            row0.len().is_multiple_of(bb) && row0.len() / bb * be > 0,
+            "multi dot row is not a whole number of blocks"
+        );
+        assert_eq!(row0.len(), row1.len(), "row pair needs equal row widths");
+        for t in 0..out0.len() {
+            assert_eq!(
+                sel.get(t).len(),
+                row0.len() / bb * be,
+                "activation width does not match the weight row"
+            );
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        match k {
+            MultiActKernel::Iq3Avx2 => multi_q8_act_iq3_xxs_rowpair(row0, row1, sel, out0, out1),
+            MultiActKernel::Iq4Avx2 => multi_q8_act_iq4_xs_rowpair(row0, row1, sel, out0, out1),
+            other => {
+                dot_row_q8_act_multi_k(other, row0, sel, out0);
+                dot_row_q8_act_multi_k(other, row1, sel, out1);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (k, row0, row1, sel);
+        let _ = (out0, out1);
+    }
+}
+
+/// Tokens per tile in the row-pair kernels: half [`MULTI_TILE_IQ`], because a
+/// pair holds two rows' single-vector accumulators (`2 * tile` `__m256`) and
+/// the two decoded weight operands and their sign masks alongside them.
+pub const MULTI_TILE_IQ_PAIR: usize = 4;
+
+/// IQ3_XXS: two rows against `MULTI_TILE_IQ_PAIR` activations.
+/// Mirrors [`multi_q8_act_iq3_xxs`] per row: one `acc` per token per row, `hsum`
+/// once at the end, blocks and groups ascending. The difference is that a
+/// group's 32 activation bytes are loaded once for both rows, and one group
+/// (not a group pair) is decoded per step so both rows' lattice words and sign
+/// bytes fit in registers next to the two tiles of accumulators.
+///
+/// # Safety
+/// AVX2; every activation must match both rows' length, and both rows must be
+/// the same width.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_iq3_xxs_rowpair(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    use crate::iq_tables::IQ3XXS_GRID;
+    use std::arch::x86_64::*;
+    static SIGN: [u64; 256] = multi_iq3_sign_bytes();
+    let ones = _mm256_set1_epi16(1);
+    let grid = IQ3XXS_GRID.as_ptr() as *const i32;
+    let (b0, _) = r0.as_chunks::<98>();
+    let (b1, _) = r1.as_chunks::<98>();
+    let ntok = out0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE_IQ_PAIR).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ_PAIR];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ_PAIR];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE_IQ_PAIR];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE_IQ_PAIR];
+        for (b, (blk0, blk1)) in b0.iter().zip(b1.iter()).enumerate() {
+            let d0 = f16::from_bits(u16::from_le_bytes([blk0[0], blk0[1]])).to_f32();
+            let d1 = f16::from_bits(u16::from_le_bytes([blk1[0], blk1[1]])).to_f32();
+            let qp0 = blk0.as_ptr().add(2);
+            let qp1 = blk1.as_ptr().add(2);
+            let sp0 = blk0.as_ptr().add(66);
+            let sp1 = blk1.as_ptr().add(66);
+            for ib in 0..8usize {
+                let aux0 = u32::from_le_bytes(*sp0.add(4 * ib).cast::<[u8; 4]>());
+                let aux1 = u32::from_le_bytes(*sp1.add(4 * ib).cast::<[u8; 4]>());
+                let db0 = d0 * (0.5 + (aux0 >> 28) as f32) * 0.5;
+                let db1 = d1 * (0.5 + (aux1 >> 28) as f32) * 0.5;
+                let w0 = _mm256_i32gather_epi32::<4>(
+                    grid,
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(qp0.add(ib * 8) as *const __m128i)),
+                );
+                let w1 = _mm256_i32gather_epi32::<4>(
+                    grid,
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(qp1.add(ib * 8) as *const __m128i)),
+                );
+                let sg0 = iq3_sign_pair(SIGN.as_ptr(), aux0);
+                let sg1 = iq3_sign_pair(SIGN.as_ptr(), aux1);
+                let g = b * 8 + ib;
+                for (t, (a0, a1)) in acc0[..tile]
+                    .iter_mut()
+                    .zip(acc1[..tile].iter_mut())
+                    .enumerate()
+                {
+                    // One activation load for two rows: this is the reuse the
+                    // pair exists for.
+                    let x = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(w0, _mm256_sign_epi8(x, sg0));
+                    let s0 = _mm256_madd_epi16(p0, ones);
+                    let k0 = _mm256_set1_ps(db0 * *ad[t].add(g));
+                    *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                    let p1 = _mm256_maddubs_epi16(w1, _mm256_sign_epi8(x, sg1));
+                    let s1 = _mm256_madd_epi16(p1, ones);
+                    let k1 = _mm256_set1_ps(db1 * *ad[t].add(g));
+                    *a1 = _mm256_add_ps(*a1, _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
+                }
+            }
+        }
+        for t in 0..tile {
+            out0[lo + t] = hsum_ps(acc0[t]);
+            out1[lo + t] = hsum_ps(acc1[t]);
+        }
+        lo = hi;
+    }
+}
+
+/// The four 8-byte `psignb` masks of one IQ3_XXS group, packed from the aux
+/// word's four 7-bit sign codes.
+///
+/// # Safety
+/// `sign` must point at the 256-entry code table.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn iq3_sign_pair(sign: *const u64, aux: u32) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    _mm256_setr_epi64x(
+        *sign.add((aux & 127) as usize) as i64,
+        *sign.add(((aux >> 7) & 127) as usize) as i64,
+        *sign.add(((aux >> 14) & 127) as usize) as i64,
+        *sign.add(((aux >> 21) & 127) as usize) as i64,
+    )
+}
+
+/// IQ4_XS: two rows against `MULTI_TILE_IQ_PAIR` activations.
+/// Mirrors [`multi_q8_act_iq4_xs`] per row; a group's 32 codebook values are
+/// decoded once per row and dotted against one shared activation load, with
+/// blocks and groups ascending so each row's float chain is unchanged.
+///
+/// # Safety
+/// AVX2; every activation must match both rows' length, and both rows must be
+/// the same width.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_iq4_xs_rowpair(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    use crate::iq_tables::KVALUES_IQ4NL;
+    use std::arch::x86_64::*;
+    let mut kv = [0u8; 16];
+    for (k, v) in kv.iter_mut().zip(KVALUES_IQ4NL) {
+        *k = v as u8;
+    }
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(kv.as_ptr() as *const __m128i));
+    let low_mask = _mm256_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    let (b0, _) = r0.as_chunks::<136>();
+    let (b1, _) = r1.as_chunks::<136>();
+    let ntok = out0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE_IQ_PAIR).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_IQ_PAIR];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_IQ_PAIR];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE_IQ_PAIR];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE_IQ_PAIR];
+        for (b, (blk0, blk1)) in b0.iter().zip(b1.iter()).enumerate() {
+            let h0 = (
+                f16::from_bits(u16::from_le_bytes([blk0[0], blk0[1]])).to_f32(),
+                u16::from_le_bytes([blk0[2], blk0[3]]) as u32,
+                u32::from_le_bytes(blk0[4..8].try_into().unwrap()),
+                blk0.as_ptr().add(8),
+            );
+            let h1 = (
+                f16::from_bits(u16::from_le_bytes([blk1[0], blk1[1]])).to_f32(),
+                u16::from_le_bytes([blk1[2], blk1[3]]) as u32,
+                u32::from_le_bytes(blk1[4..8].try_into().unwrap()),
+                blk1.as_ptr().add(8),
+            );
+            for ib in 0..8usize {
+                let ls0 = ((h0.2 >> (4 * ib)) & 0xF) | (((h0.1 >> (2 * ib)) & 3) << 4);
+                let ls1 = ((h1.2 >> (4 * ib)) & 0xF) | (((h1.1 >> (2 * ib)) & 3) << 4);
+                let dl0 = h0.0 * (ls0 as i32 - 32) as f32;
+                let dl1 = h1.0 * (ls1 as i32 - 32) as f32;
+                let w0 = iq4_group_values(h0.3.add(ib * 16), table, low_mask);
+                let w1 = iq4_group_values(h1.3.add(ib * 16), table, low_mask);
+                let aw0 = _mm256_abs_epi8(w0);
+                let aw1 = _mm256_abs_epi8(w1);
+                let g = b * 8 + ib;
+                for (t, (a0, a1)) in acc0[..tile]
+                    .iter_mut()
+                    .zip(acc1[..tile].iter_mut())
+                    .enumerate()
+                {
+                    let x = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(aw0, _mm256_sign_epi8(x, w0));
+                    let s0 = _mm256_madd_epi16(p0, ones);
+                    let k0 = _mm256_set1_ps(dl0 * *ad[t].add(g));
+                    *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                    let p1 = _mm256_maddubs_epi16(aw1, _mm256_sign_epi8(x, w1));
+                    let s1 = _mm256_madd_epi16(p1, ones);
+                    let k1 = _mm256_set1_ps(dl1 * *ad[t].add(g));
+                    *a1 = _mm256_add_ps(*a1, _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
+                }
+            }
+        }
+        for t in 0..tile {
+            out0[lo + t] = hsum_ps(acc0[t]);
+            out1[lo + t] = hsum_ps(acc1[t]);
+        }
+        lo = hi;
+    }
+}
+
 /// Q8_0 weights against `MULTI_TILE` f32 activations.
 /// Mirrors [`dot_q8_0_avx2`]: one 8-lane `acc` per block, `hsum(acc) * d` added
 /// to the running total in block order.
