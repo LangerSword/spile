@@ -81,6 +81,40 @@ thread_local! {
     /// every attention call on this thread so a chunk costs no allocation per
     /// layer and per token.
     static QT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// Per-thread score/row buffers of the chunk core, so a chunk token's
+    /// attention call allocates nothing.
+    static CORE_BUF: RefCell<(Vec<f32>, Vec<f32>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Per-thread buffers of the chunked prefill path: the projection outputs,
+/// the gate split, the attention output and the row-major transpose scratch
+/// of the int8 batch kernels, plus the chunk's quantized activations.
+///
+/// These are laid out exactly as the fresh `vec![0.0; n]` each call used to
+/// build, so reusing them changes no value - only the page faults and zeroing
+/// of a fresh allocation per layer and per chunk.
+#[derive(Default)]
+struct ChunkScratch {
+    qboth: Vec<f32>,
+    kall: Vec<f32>,
+    vall: Vec<f32>,
+    idxk: Vec<f32>,
+    q_all: Vec<f32>,
+    gate_all: Vec<f32>,
+    out_all: Vec<f32>,
+    /// Row-major transpose scratch shared by the chunk's matmuls.
+    tmp: Vec<f32>,
+    /// `Q8Act::quantize` of every chunk row of the block input, computed once
+    /// and reused by the q/k/v/indexer-key projections (they dot the same
+    /// rows against the same activations).
+    acts: Vec<crate::quant::Q8Act>,
+    /// The same, for the output projection's input (`out_all`).
+    acts_o: Vec<crate::quant::Q8Act>,
+}
+
+thread_local! {
+    static CHUNK: RefCell<ChunkScratch> = RefCell::new(ChunkScratch::default());
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -656,6 +690,44 @@ fn apply_rope(x: &mut [f32], n_heads: usize, head_dim: usize, cos: &[f32], sin: 
     }
 }
 
+/// One chunk row's per-token attention prep: split `[query, gate]` per head out
+/// of the q projection row, run the query/key RMS norms and the partial rotary
+/// at `pos` - exactly [`forward`]'s statements, on this row alone.
+#[allow(clippy::too_many_arguments)]
+fn prep_queries_kv(
+    cfg: &Qwen4Config,
+    w: &FullAttn,
+    has_gate: bool,
+    pos: usize,
+    src: &[f32],
+    q: &mut [f32],
+    gate: &mut [f32],
+    k: &mut [f32],
+) {
+    let hd = cfg.head_dim;
+    if has_gate {
+        for ((qs, gs), s) in q
+            .chunks_exact_mut(hd)
+            .zip(gate.chunks_exact_mut(hd))
+            .zip(src.chunks_exact(2 * hd))
+        {
+            qs.copy_from_slice(&s[..hd]);
+            gs.copy_from_slice(&s[hd..]);
+        }
+    } else {
+        q.copy_from_slice(src);
+    }
+    let (cos, sin) = rope_tables(cfg.rope_dim, cfg.theta, pos);
+    for head in q.chunks_exact_mut(hd) {
+        rmsnorm_centered(head, &w.q_norm, cfg.eps);
+    }
+    apply_rope(q, cfg.n_heads, hd, &cos, &sin);
+    for head in k.chunks_exact_mut(hd) {
+        rmsnorm_centered(head, &w.k_norm, cfg.eps);
+    }
+    apply_rope(k, cfg.n_kv_heads, hd, &cos, &sin);
+}
+
 /// The reference's `Qwen4ExpTextQSAIndexer._select_tokens` for one query: the
 /// cached positions the sparse attention may see, ascending.
 ///
@@ -944,18 +1016,50 @@ pub fn forward_chunk(
 
     // 1. Projections: one pass per matrix over every chunk row. q emits
     //    [query, gate] per head when the tensor carries the gate rows.
+    //
+    //    The four block-input projections dot the same chunk rows against the
+    //    same activations, so the chunk's int8 activation quantization is
+    //    hoisted out of them (one `Q8Act::quantize` per row instead of one per
+    //    projection), and the row-major transpose scratch plus every output
+    //    buffer are reused from the thread's chunk pool. The kernels and the
+    //    values they see are unchanged, so every output stays bit-identical.
     let has_gate = w.q.rows() == 2 * q_row;
-    let mut qboth = vec![0.0f32; tokens * w.q.rows()];
-    w.q.matmul(xs, tokens, &mut qboth);
-    let mut kall = vec![0.0f32; tokens * kv_row];
-    w.k.matmul(xs, tokens, &mut kall);
-    let mut vall = vec![0.0f32; tokens * kv_row];
-    w.v.matmul(xs, tokens, &mut vall);
+    let ChunkScratch {
+        mut qboth,
+        mut kall,
+        mut vall,
+        mut idxk,
+        mut q_all,
+        mut gate_all,
+        mut out_all,
+        mut tmp,
+        mut acts,
+        mut acts_o,
+    } = CHUNK.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    qboth.clear();
+    qboth.resize(tokens * w.q.rows(), 0.0);
+    kall.clear();
+    kall.resize(tokens * kv_row, 0.0);
+    vall.clear();
+    vall.resize(tokens * kv_row, 0.0);
+    idxk.clear();
+    idxk.resize(tokens * idx_hd, 0.0);
+    acts.clear();
+    if w.q.wants_quant_act()
+        || w.k.wants_quant_act()
+        || w.v.wants_quant_act()
+        || (ratio != 0 && w.idx_k.wants_quant_act())
+    {
+        acts.extend(xs.chunks_exact(hidden).map(crate::quant::Q8Act::quantize));
+    }
+    w.q.matmul_rows_scratch_acts(0, w.q.rows(), xs, tokens, &mut qboth, &mut tmp, &acts);
+    w.k.matmul_rows_scratch_acts(0, kv_row, xs, tokens, &mut kall, &mut tmp, &acts);
+    w.v.matmul_rows_scratch_acts(0, kv_row, xs, tokens, &mut vall, &mut tmp, &acts);
     // The indexer pools a key row for every token it sees, so its projection
     // is batched too; the pending sum below still advances token by token.
-    let mut idxk = vec![0.0f32; tokens * idx_hd];
     if ratio != 0 {
-        w.idx_k.matmul(xs, tokens, &mut idxk);
+        w.idx_k
+            .matmul_rows_scratch_acts(0, idx_hd, xs, tokens, &mut idxk, &mut tmp, &acts);
     }
     if let Some(t) = stage.take() {
         crate::profile::slot_add(glue::ATTN_PROJ, per_token(t));
@@ -964,41 +1068,49 @@ pub fn forward_chunk(
 
     // 2. Split the gate off the query and run the per-head norms and the
     //    partial rotary - per token, because the rotary angle is the token's
-    //    position.
-    let mut q_all = vec![0.0f32; tokens * q_row];
-    let mut gate_all = if has_gate {
-        vec![0.0f32; tokens * q_row]
+    //    position. Chunk rows are independent here (each writes its own
+    //    query/gate/key row from its own projection rows), so the rows run on
+    //    different threads; a row's arithmetic is untouched.
+    q_all.clear();
+    q_all.resize(tokens * q_row, 0.0);
+    if has_gate {
+        gate_all.clear();
+        gate_all.resize(tokens * q_row, 0.0);
+        q_all
+            .par_chunks_mut(q_row)
+            .zip(gate_all.par_chunks_mut(q_row))
+            .zip(kall.par_chunks_mut(kv_row))
+            .enumerate()
+            .for_each(|(t, ((q, g), k))| {
+                prep_queries_kv(
+                    cfg,
+                    w,
+                    true,
+                    base + t,
+                    &qboth[t * 2 * q_row..(t + 1) * 2 * q_row],
+                    q,
+                    g,
+                    k,
+                );
+            });
     } else {
-        Vec::new()
-    };
-    for t in 0..tokens {
-        let q = &mut q_all[t * q_row..(t + 1) * q_row];
-        if has_gate {
-            let src = &qboth[t * 2 * q_row..(t + 1) * 2 * q_row];
-            let g = &mut gate_all[t * q_row..(t + 1) * q_row];
-            for ((qs, gs), src) in q
-                .chunks_exact_mut(hd)
-                .zip(g.chunks_exact_mut(hd))
-                .zip(src.chunks_exact(2 * hd))
-            {
-                qs.copy_from_slice(&src[..hd]);
-                gs.copy_from_slice(&src[hd..]);
-            }
-        } else {
-            q.copy_from_slice(&qboth[t * q_row..(t + 1) * q_row]);
-        }
-        let (cos, sin) = rope_tables(cfg.rope_dim, cfg.theta, base + t);
-        for head in q.chunks_exact_mut(hd) {
-            rmsnorm_centered(head, &w.q_norm, cfg.eps);
-        }
-        apply_rope(q, cfg.n_heads, hd, &cos, &sin);
-        let k = &mut kall[t * kv_row..(t + 1) * kv_row];
-        for head in k.chunks_exact_mut(hd) {
-            rmsnorm_centered(head, &w.k_norm, cfg.eps);
-        }
-        apply_rope(k, cfg.n_kv_heads, hd, &cos, &sin);
+        q_all
+            .par_chunks_mut(q_row)
+            .zip(kall.par_chunks_mut(kv_row))
+            .enumerate()
+            .for_each(|(t, (q, k))| {
+                prep_queries_kv(
+                    cfg,
+                    w,
+                    false,
+                    base + t,
+                    &qboth[t * q_row..(t + 1) * q_row],
+                    q,
+                    &mut [],
+                    k,
+                );
+            });
     }
-    drop(qboth);
     if let Some(t) = stage.take() {
         crate::profile::slot_add(glue::ATTN_NORM_ROPE, per_token(t));
     }
@@ -1016,14 +1128,13 @@ pub fn forward_chunk(
         ..
     } = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let mut selected: Vec<Vec<usize>> = Vec::with_capacity(tokens);
+    // The chunk's rows land at consecutive cache positions, so the key and
+    // value rows are stored in one pass; the per-element f32 -> f16 conversion
+    // and the slots written are the same row-by-row stores produced.
+    cache.k.put(base * kv_row, &kall);
+    cache.v.put(base * kv_row, &vall);
     for t in 0..tokens {
         let pos = base + t;
-        cache
-            .k
-            .put(pos * kv_row, &kall[t * kv_row..(t + 1) * kv_row]);
-        cache
-            .v
-            .put(pos * kv_row, &vall[t * kv_row..(t + 1) * kv_row]);
         cache.len += 1;
         q_idx.clear();
         if ratio != 0 {
@@ -1054,7 +1165,6 @@ pub fn forward_chunk(
         }
         selected.push(select_tokens(cfg, cache, &q_idx));
     }
-    drop(idxk);
     if let Some(t) = stage.take() {
         crate::profile::slot_add(glue::ATTN_IDX_WRITE, per_token(t));
     }
@@ -1075,7 +1185,8 @@ pub fn forward_chunk(
     // for bit - the only difference is that different rows now run on different
     // threads.
     let cache_ro: &AttnCache = &*cache;
-    let mut out_all = vec![0.0f32; tokens * q_row];
+    out_all.clear();
+    out_all.resize(tokens * q_row, 0.0);
     out_all
         .par_chunks_mut(q_row)
         .zip(selected.par_iter())
@@ -1090,8 +1201,11 @@ pub fn forward_chunk(
             // Per-job scratch: the group's score rows, one decoded cache row and
             // the transposed group queries (taken from the thread's own buffer,
             // so a chunk allocates nothing per token).
-            let mut scores = vec![0.0f32; gqa.group * sel.len()];
-            let mut row = vec![0.0f32; hd];
+            let (mut scores, mut row) = CORE_BUF.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            scores.clear();
+            scores.resize(gqa.group * sel.len(), 0.0);
+            row.clear();
+            row.resize(hd, 0.0);
             let mut qt = QT.with(|c| std::mem::take(&mut *c.borrow_mut()));
             qt.clear();
             qt.resize(gqa.group * hd, 0.0);
@@ -1108,6 +1222,7 @@ pub fn forward_chunk(
                 },
             );
             QT.with(|c| *c.borrow_mut() = qt);
+            CORE_BUF.with(|c| *c.borrow_mut() = (scores, row));
         });
     SCRATCH.with(|c| {
         let mut s = c.borrow_mut();
@@ -1122,8 +1237,30 @@ pub fn forward_chunk(
     stage = prof.then(std::time::Instant::now);
 
     // 5. The output projection, again one pass over the whole chunk.
+    acts_o.clear();
+    if w.o.wants_quant_act() {
+        acts_o.extend(
+            out_all
+                .chunks_exact(q_row)
+                .map(crate::quant::Q8Act::quantize),
+        );
+    }
     let mut y = vec![0.0f32; tokens * hidden];
-    w.o.matmul(&out_all, tokens, &mut y);
+    w.o.matmul_rows_scratch_acts(0, w.o.rows(), &out_all, tokens, &mut y, &mut tmp, &acts_o);
+    CHUNK.with(|c| {
+        *c.borrow_mut() = ChunkScratch {
+            qboth,
+            kall,
+            vall,
+            idxk,
+            q_all,
+            gate_all,
+            out_all,
+            tmp,
+            acts,
+            acts_o,
+        };
+    });
     if let Some(t) = stage.take() {
         crate::profile::slot_add(glue::ATTN_O, per_token(t));
     }
