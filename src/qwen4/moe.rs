@@ -1358,17 +1358,13 @@ impl Groups {
 /// fork-joins were never the cost -- the row decode is -- and the serve's
 /// chunk 64 keeps the per-window loop.
 ///
-/// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk and `=0` disables it;
-/// unset runs it only from [`FLAT_MIN_TOKENS`] up.
-const FLAT_MIN_TOKENS: usize = 256;
-
-/// Whether the flat pass runs for a chunk of `tokens` rows.
-fn flat_enabled(tokens: usize) -> bool {
-    match std::env::var("SPILE_MOE_FLAT").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => tokens >= FLAT_MIN_TOKENS,
-    }
+/// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk. It is **opt-in
+/// only**: with it as the default at chunk 256 the sampled token differed from
+/// the windowed path (last id 510 vs 71 across chunks 256+255, and 13 for a
+/// single 511-token chunk), so flat is not bit-exact there yet and the
+/// default stays the per-window loop.
+fn flat_enabled(_tokens: usize) -> bool {
+    matches!(std::env::var("SPILE_MOE_FLAT").as_deref(), Ok("1"))
 }
 
 /// The grouped routed pass as one parallel region per family.

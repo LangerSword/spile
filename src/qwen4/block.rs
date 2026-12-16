@@ -883,6 +883,36 @@ pub fn prefill_token(model: &Qwen4Model, token: u32, pos: usize, st: &mut ModelS
 /// otherwise.
 pub const PREFILL_CHUNK: usize = 64;
 
+/// The chunk length [`prefill_tokens`] uses when `SPILE_PREFILL_CHUNK` is
+/// unset on the int8-activation arm.
+///
+/// Grouping the routed experts only pays once an expert's group is wide enough
+/// to clear the `matmul_rows` int8-activation floor (`MIN_QUANT_ACT_ROWS`), so
+/// the quant-act arm wants a wider chunk: measured on the 3050 at 512-token
+/// prefill (RAYON 6, ids `18cddd26e7` at every setting) grouped chunk 64 is
+/// 17.13 tok/s, 128 is 17.78, 256 is 18.32 versus 16.27 for the per-token
+/// default. The f32 arm keeps [`PREFILL_CHUNK`].
+pub const PREFILL_CHUNK_QACT: usize = 256;
+
+/// The chunk length a prefill takes when `SPILE_PREFILL_CHUNK` is unset.
+fn default_chunk(qact: bool) -> usize {
+    if qact {
+        PREFILL_CHUNK_QACT
+    } else {
+        PREFILL_CHUNK
+    }
+}
+
+/// The default prefill chunk for `model`: the int8-activation arm uses the
+/// wider [`PREFILL_CHUNK_QACT`], the f32 arm [`PREFILL_CHUNK`].
+pub fn default_prefill_chunk(model: &Qwen4Model) -> usize {
+    let qact = model
+        .layers
+        .iter()
+        .any(|l| l.moe.gate_exps.wants_quant_act());
+    default_chunk(qact)
+}
+
 /// Advance the state over a whole prompt, chunk by chunk, and return the
 /// logits of the last token of `tokens` (empty when `tokens` is empty).
 ///
@@ -983,19 +1013,27 @@ fn prefill_core(
     if tokens.is_empty() {
         return Vec::new();
     }
+    let qact = model
+        .layers
+        .iter()
+        .any(|l| l.moe.gate_exps.wants_quant_act());
     let mode = match grouped {
         Some(true) => moe::Routed::Grouped,
         Some(false) => moe::Routed::PerToken,
-        // Default: do NOT group. Measured on the 3050 at chunk 64 (128-token
-        // prompt, 2 rounds, ids bit-identical): grouped 308 ms/token versus
-        // per-token 149 versus sequential 161. Grouping the picks by expert is
-        // 2.07x slower than looping the experts per token, and it is what made
-        // `SPILE_PREFILL_CHUNK` a 2x pessimization. `SPILE_PREFILL_GROUPED=1`
-        // still selects it for anyone rerunning the ablation.
-        None if std::env::var("SPILE_PREFILL_GROUPED").as_deref() == Ok("1") => {
-            moe::Routed::Grouped
-        }
-        None => moe::Routed::PerToken,
+        // Default: follow the arm, exactly like `moe::forward_chunk`. Grouped
+        // only pays under the int8 activation kernels (an expert group at
+        // chunk 64 holds ~2 tokens, so on the f32 path grouping turns the
+        // 0.96 MB expert window's rows into a per-chunk decode for two dots:
+        // measured 6.3 grouped vs 12.0 per-token at chunk 64 on the 3050,
+        // while `SPILE_QUANT_ACT=1` flips it to 17.13 grouped vs 16.27
+        // per-token and 18.32 at chunk 256). `SPILE_PREFILL_GROUPED=0/1`
+        // still overrides either way.
+        None => match std::env::var("SPILE_PREFILL_GROUPED").as_deref() {
+            Ok("0") => moe::Routed::PerToken,
+            Ok(_) => moe::Routed::Grouped,
+            Err(_) if qact => moe::Routed::Grouped,
+            Err(_) => moe::Routed::PerToken,
+        },
     };
     let cfg = &model.cfg;
     if st.failed {
@@ -1016,7 +1054,10 @@ fn prefill_core(
         model.layers.len().saturating_sub(cfg.n_nextn),
         "the state belongs to another model"
     );
-    let chunk = st.config.prefill_chunk.unwrap_or(PREFILL_CHUNK);
+    let chunk = st
+        .config
+        .prefill_chunk
+        .unwrap_or_else(|| default_chunk(qact));
     let hidden = cfg.hidden;
     let hc_dim = cfg.hc_count * hidden;
     let n_decoder = cfg.n_layers.saturating_sub(cfg.n_nextn);
@@ -1088,7 +1129,9 @@ fn prefill_core(
             }
 
             let t_mix = prof.then(Instant::now);
-            let x = hc::mix_batch(cfg, &layer.hc_attn, &streams, n);
+            // The norm of `streams` is what `apply_batch` below would compute
+            // again over the same (unchanged) streams, so hand it forward.
+            let (x, xn) = hc::mix_batch_with_norm(cfg, &layer.hc_attn, &streams, n);
             if let Some(t0) = t_mix {
                 sub[SUB_ATTN_MIX] += t0.elapsed().as_secs_f64();
             }
@@ -1161,13 +1204,13 @@ fn prefill_core(
                 }
             }
             let t_apply = prof.then(Instant::now);
-            streams = hc::apply_batch(cfg, &layer.hc_attn, &streams, &y, n);
+            streams = hc::apply_batch_with_norm(cfg, &layer.hc_attn, &streams, &y, n, &xn);
             if let Some(t0) = t_apply {
                 sub[SUB_ATTN_APPLY] += t0.elapsed().as_secs_f64();
             }
 
             let t_ffn = prof.then(Instant::now);
-            let x = hc::mix_batch(cfg, &layer.hc_ffn, &streams, n);
+            let (x, xn) = hc::mix_batch_with_norm(cfg, &layer.hc_ffn, &streams, n);
             if let Some(t0) = t_ffn {
                 sub[SUB_MOE_MIX] += t0.elapsed().as_secs_f64();
             }
@@ -1185,7 +1228,7 @@ fn prefill_core(
                 sub[SUB_MOE_COMPUTE] += t0.elapsed().as_secs_f64();
             }
             let t_apply = prof.then(Instant::now);
-            streams = hc::apply_batch(cfg, &layer.hc_ffn, &streams, &y, n);
+            streams = hc::apply_batch_with_norm(cfg, &layer.hc_ffn, &streams, &y, n, &xn);
             if let Some(t0) = t_apply {
                 sub[SUB_MOE_APPLY] += t0.elapsed().as_secs_f64();
             }

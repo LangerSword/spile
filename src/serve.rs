@@ -508,12 +508,14 @@ fn generate(
     // generation lock (and the whole server) for hours.
     let max_secs = config.serve_max_secs;
     let mut pos = start;
-    // Explicit chunk semantics: `SPILE_PREFILL_CHUNK` > 0 selects the batched
-    // prefill and is its chunk size; unset or 0 keeps the per-token loop. The
-    // chunk path is skipped for an MTP draft (it owns the last token itself,
-    // which would move the snapshot boundary).
-    let prefill_chunk = config.prefill_chunk;
-    let chunked = prefill_chunk.is_some() && prefill_end > start && st.draft_stats().is_none();
+    // Batched chunked prefill is the default for every prompt: the chunk is
+    // `SPILE_PREFILL_CHUNK` or the arm's default (`default_prefill_chunk`).
+    // The chunk path is skipped for an MTP draft (it owns the last token
+    // itself, which would move the snapshot boundary).
+    let prefill_chunk = config
+        .prefill_chunk
+        .unwrap_or_else(|| block::default_prefill_chunk(model));
+    let chunked = prefill_end > start && st.draft_stats().is_none();
     // Furthest position a prefix snapshot was taken at this request. Only a
     // successful store moves it, so a state the snapshot API cannot see (device
     // layers) is retried at the next interval instead of silently skipped.
@@ -525,10 +527,10 @@ fn generate(
         // step leaves the state exactly as one whole-prompt call would. The
         // step is the chunk size, narrowed to the checkpoint interval so a
         // snapshot is never more than one step stale.
-        let step = match (prefill_chunk, checkpoint) {
-            (Some(chunk), 0) => chunk,
-            (Some(chunk), n) => chunk.min(n).max(1),
-            (None, _) => usize::MAX,
+        let step = if checkpoint == 0 {
+            prefill_chunk
+        } else {
+            prefill_chunk.min(checkpoint).max(1)
         };
         while pos < prefill_end {
             if started.elapsed().as_secs_f64() > max_secs {

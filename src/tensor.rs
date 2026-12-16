@@ -1600,4 +1600,239 @@ mod tests {
             looped / one
         );
     }
+
+    // ---- real-window bench -------------------------------------------------
+    // The shapes the grouped MoE actually hands the kernels: a 512x2048 gate/up
+    // window and a 2048x512 down window at ~8 tokens per expert, through each of
+    // the three call shapes the engine uses. `multi_act_bench` in quant.rs
+    // measures one L1-hot matrix with 2048 columns; these numbers are what the
+    // e2e grouped prefill pays, so a gap can be attributed to shape, per-row
+    // overhead, call site, or memory.
+
+    /// Fill `data` with decodable, denormal-free blocks of `ty`.
+    fn bench_fill(data: &mut [u8], ty: GgmlType, seed: u64) {
+        let (_, bb) = ty.block();
+        let mut s = seed | 1;
+        let mut lcg = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let d = half::f16::from_f32(0.02).to_bits().to_le_bytes();
+        for b in data.chunks_exact_mut(bb) {
+            b[0] = d[0];
+            b[1] = d[1];
+            for v in b[2..].iter_mut() {
+                *v = (lcg() & 0xFF) as u8;
+            }
+        }
+    }
+
+    fn bench_acts(cols: usize, tokens: usize) -> (Vec<f32>, Vec<Q8Act>) {
+        let mut s = 0x9E37_79B9_u64;
+        let xs: Vec<f32> = (0..tokens * cols)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((s >> 40) as f32 / 512.0) - 512.0
+            })
+            .collect();
+        let acts = (0..tokens)
+            .map(|t| Q8Act::quantize(&xs[t * cols..(t + 1) * cols]))
+            .collect();
+        (xs, acts)
+    }
+
+    fn bench_pool<F: FnOnce() + Send>(threads: usize, f: F) {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(f);
+    }
+
+    #[test]
+    #[ignore = "timing probe, not a correctness gate"]
+    fn window_bench_real_shapes() {
+        use std::time::Instant;
+        let shapes = [
+            ("gate IQ3 512x2048 ", GgmlType::IQ3_XXS, 512usize, 2048usize),
+            ("down IQ4 2048x512 ", GgmlType::IQ4_XS, 2048, 512),
+            ("qkv  Q8   260x8192", GgmlType::Q8_0, 260, 8192),
+        ];
+        const REPS: usize = 20;
+        for (label, ty, rows, cols) in shapes {
+            let (be, bb) = ty.block();
+            let row_bytes = cols / be * bb;
+            let mut data = vec![0u8; row_bytes * rows];
+            bench_fill(&mut data, ty, 0x1234_5678);
+            let w = Qt::from_parts(ty, rows, cols, data).unwrap();
+            let data = w.data();
+            for tokens in [8usize, 16] {
+                let (xs, acts) = bench_acts(cols, tokens);
+                let order: Vec<usize> = (0..tokens).collect();
+                let groups = [ActGroup {
+                    start: 0,
+                    rows,
+                    order: &order,
+                }];
+                let macs = (cols * rows * tokens) as f64;
+                let mut out = vec![0.0f32; rows * tokens];
+                let mut scratch: Vec<f32> = Vec::new();
+                let mut ok = true;
+                print!(
+                    "{label} tok={tokens:>2} [{:>5.2} MB]:",
+                    data.len() as f64 / 1e6
+                );
+                for threads in [1usize, 6] {
+                    let mut line = String::new();
+                    // (i) per-row multi dot in a plain loop.
+
+                    let t = Instant::now();
+                    bench_pool(threads, || {
+                        for _ in 0..REPS {
+                            for r in 0..rows {
+                                let row = &data[r * row_bytes..(r + 1) * row_bytes];
+                                ok &= dot_row_q8_act_multi(
+                                    ty,
+                                    row,
+                                    ActSel {
+                                        acts: &acts,
+                                        order: None,
+                                    },
+                                    &mut out[r * tokens..(r + 1) * tokens],
+                                );
+                            }
+                        }
+                    });
+                    let e = t.elapsed().as_secs_f64() / REPS as f64;
+                    line.push_str(&format!(" row {:5.1}", macs / e / 1e9));
+                    // (ii) the per-window `matmul_rows_scratch_acts_ord` path.
+                    let t = Instant::now();
+                    bench_pool(threads, || {
+                        for _ in 0..REPS {
+                            w.matmul_rows_scratch_acts_ord(
+                                0,
+                                rows,
+                                &xs,
+                                &order,
+                                &mut out,
+                                &mut scratch,
+                                &acts,
+                            );
+                        }
+                    });
+                    let e = t.elapsed().as_secs_f64() / REPS as f64;
+                    line.push_str(&format!(" ord {:5.1}", macs / e / 1e9));
+                    // (iii) the flat grouped path over one window.
+                    let mut ran = true;
+                    let t = Instant::now();
+                    bench_pool(threads, || {
+                        for _ in 0..REPS {
+                            ran &= w.matmul_groups_acts_rowmajor(&groups, &acts, &mut out);
+                        }
+                    });
+                    let e = t.elapsed().as_secs_f64() / REPS as f64;
+                    if ran {
+                        line.push_str(&format!(" grp {:5.1}", macs / e / 1e9));
+                    }
+                    print!("  t{threads}:{line} |");
+                }
+                println!();
+                let _ = ok;
+            }
+        }
+    }
+
+    /// One 256-token chunk's worth of routed windows: 256 experts, 8 members
+    /// each, 512x2048 `gate`/`up` and 2048x512 `down` — the tensors therefore
+    /// total ~244 MB, so every pass streams them from DRAM instead of sitting in
+    /// L2 like the single-window probe. This is the shape the e2e grouped
+    /// prefill actually pays, so its GMAC/s is directly comparable to the
+    /// 13.1 GMAC/s single-thread figure measured on the 3050 box.
+    ///
+    /// ```text
+    /// SPILE_QUANT_ACT=1 cargo test --release --lib grouped_stream_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "timing probe, not a correctness gate"]
+    fn grouped_stream_bench() {
+        use std::time::Instant;
+        const EXPERTS: usize = 256;
+        const MEMBERS: usize = 8;
+        const F: usize = 512;
+        const HIDDEN: usize = 2048;
+        const TOKENS: usize = EXPERTS * MEMBERS;
+        const REPS: usize = 3;
+        let (xs, acts) = bench_acts(HIDDEN, TOKENS);
+        // `down` reads the activated expert rows: `F` wide, one per member.
+        let down_acts: Vec<Q8Act> = (0..TOKENS)
+            .map(|t| Q8Act::quantize(&xs[t * HIDDEN..t * HIDDEN + F]))
+            .collect();
+        // Every expert owns the same 8 member rows.
+        let order: Vec<usize> = (0..MEMBERS).collect();
+        let gate_groups: Vec<ActGroup<'_>> = (0..EXPERTS)
+            .map(|e| ActGroup {
+                start: e * F,
+                rows: F,
+                order: &order,
+            })
+            .collect();
+        let down_groups: Vec<ActGroup<'_>> = (0..EXPERTS)
+            .map(|e| ActGroup {
+                start: e * HIDDEN,
+                rows: HIDDEN,
+                order: &order,
+            })
+            .collect();
+        let build = |ty: GgmlType, rows: usize, cols: usize, seed: u64| {
+            let (be, bb) = ty.block();
+            let row_bytes = cols / be * bb;
+            let mut data = vec![0u8; row_bytes * rows];
+            bench_fill(&mut data, ty, seed);
+            let q = Qt::from_parts(ty, rows, cols, data).unwrap();
+            (q, row_bytes * rows)
+        };
+        let (gate, gate_bytes) = build(GgmlType::IQ3_XXS, EXPERTS * F, HIDDEN, 0xA5A5);
+        let (down, down_bytes) = build(GgmlType::IQ4_XS, EXPERTS * HIDDEN, F, 0x5A5A);
+        println!(
+            "gate {:.0} MB (IQ3 {}x{}) + down {:.0} MB (IQ4 {}x{}) = {:.0} MB streamed per pass",
+            gate_bytes as f64 / 1e6,
+            EXPERTS * F,
+            HIDDEN,
+            down_bytes as f64 / 1e6,
+            EXPERTS * HIDDEN,
+            F,
+            (gate_bytes + down_bytes) as f64 / 1e6
+        );
+        let macs_per_token = MEMBERS as f64 * (2.0 * (F * HIDDEN) as f64 + (HIDDEN * F) as f64);
+        let mut out_gate = vec![0.0f32; F * TOKENS];
+        let mut out_down = vec![0.0f32; HIDDEN * TOKENS];
+        for threads in [1usize, 6, 12] {
+            let (og, od) = (&mut out_gate, &mut out_down);
+            bench_pool(threads, || {
+                for (label, t, groups, ga, o) in [
+                    ("gate+up", &gate, &gate_groups, &acts, &mut og[..]),
+                    ("down", &down, &down_groups, &down_acts, &mut od[..]),
+                ] {
+                    let t0 = Instant::now();
+                    for _ in 0..REPS {
+                        assert!(t.matmul_groups_acts_rowmajor(groups, ga, o));
+                    }
+                    let e = t0.elapsed().as_secs_f64() / REPS as f64;
+                    let macs = MEMBERS as f64 * (t.cols() * t.rows()) as f64;
+                    println!(
+                        "  t{threads:<2} {label:>7}: {:6.1} GMAC/s  ({:.2} ms/token)  {:.2} GB/s streamed",
+                        macs / e / 1e9,
+                        e * 1e3 / TOKENS as f64,
+                        (t.data().len() as f64) / e / 1e9
+                    );
+                }
+            });
+        }
+        println!(
+            "  routed work per token = {:.3} GMAC/gate+up+down set",
+            macs_per_token / 1e9
+        );
+    }
 }
