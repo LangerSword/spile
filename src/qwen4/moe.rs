@@ -944,10 +944,203 @@ pub fn forward_cached_ex(
 /// Router logits for a chunk: `logits[t * n_experts + e]`.
 ///
 /// One matmul over the chunk reads `gate_inp` once instead of once per token.
+/// For the F32 router of the real checkpoint [`route_f32_tiled`] replaces that
+/// matmul with a register-tiled pass over the same dots (see there).
 pub fn route_logits(cfg: &Qwen4Config, w: &Moe, xs: &[f32], tokens: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; tokens * cfg.n_experts];
-    w.gate_inp.matmul(xs, tokens, &mut out);
+    if !route_f32_tiled(&w.gate_inp, xs, tokens, &mut out) {
+        w.gate_inp.matmul(xs, tokens, &mut out);
+    }
     out
+}
+
+/// Tokens packed into one router cache block. The block is `tokens x cols`
+/// floats (32 x 2048 = 256 KiB), so it stays in L2 while every expert row is
+/// dotted against it -- the row loop then re-reads activations from L2 instead
+/// of streaming the whole chunk once per row.
+const ROUTE_BLOCK_TOKENS: usize = 32;
+
+/// One `2 rows x 4 tokens` router tile: `o{0,1}[t] += dot(w{0,1}, x_t)`.
+///
+/// Both rows are dotted against the same four activation vectors, so an
+/// activation word is loaded once for two rows. The arithmetic per output is
+/// unchanged: `acc[k] += w[8j + k] * x[8j + k]` for `j` ascending, then the
+/// eight accumulators are summed in lane order -- exactly the chain
+/// `dot_row_scalar` runs for F32. Rust does not contract mul+add, so the
+/// separate `_mm256_mul_ps` / `_mm256_add_ps` pair keeps the bits the scalar
+/// loop produces; this is a layout change only, and `route_tiled_is_bit_exact`
+/// pins it.
+///
+/// # Safety
+/// `w0`, `w1`, `x` and the two outputs must be valid for `cols` floats (and
+/// `4 * stride` for `x`); `target_feature avx2` must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn route_tile_2x4(
+    w0: *const f32,
+    w1: *const f32,
+    x: *const f32,
+    stride: usize,
+    cols: usize,
+    o0: *mut f32,
+    o1: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let (mut a00, mut a01, mut a02, mut a03) = (
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+    );
+    let (mut a10, mut a11, mut a12, mut a13) = (
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+        _mm256_setzero_ps(),
+    );
+    for j in 0..cols / 8 {
+        let off = j * 8;
+        let v0 = _mm256_loadu_ps(w0.add(off));
+        let v1 = _mm256_loadu_ps(w1.add(off));
+        let x0 = _mm256_loadu_ps(x.add(off));
+        let x1 = _mm256_loadu_ps(x.add(stride + off));
+        let x2 = _mm256_loadu_ps(x.add(2 * stride + off));
+        let x3 = _mm256_loadu_ps(x.add(3 * stride + off));
+        a00 = _mm256_add_ps(a00, _mm256_mul_ps(v0, x0));
+        a10 = _mm256_add_ps(a10, _mm256_mul_ps(v1, x0));
+        a01 = _mm256_add_ps(a01, _mm256_mul_ps(v0, x1));
+        a11 = _mm256_add_ps(a11, _mm256_mul_ps(v1, x1));
+        a02 = _mm256_add_ps(a02, _mm256_mul_ps(v0, x2));
+        a12 = _mm256_add_ps(a12, _mm256_mul_ps(v1, x2));
+        a03 = _mm256_add_ps(a03, _mm256_mul_ps(v0, x3));
+        a13 = _mm256_add_ps(a13, _mm256_mul_ps(v1, x3));
+    }
+    let mut b0 = [0f32; 8];
+    let mut b1 = [0f32; 8];
+    for (t, (v0, v1)) in [a00, a01, a02, a03]
+        .iter()
+        .zip([a10, a11, a12, a13].iter())
+        .enumerate()
+    {
+        _mm256_storeu_ps(b0.as_mut_ptr(), *v0);
+        _mm256_storeu_ps(b1.as_mut_ptr(), *v1);
+        *o0.add(t) = b0.iter().sum();
+        *o1.add(t) = b1.iter().sum();
+    }
+}
+
+/// The router weight base, shared read-only across the blocked row workers.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct RouteWeights(*const f32);
+
+#[cfg(target_arch = "x86_64")]
+unsafe impl Send for RouteWeights {}
+#[cfg(target_arch = "x86_64")]
+unsafe impl Sync for RouteWeights {}
+
+#[cfg(target_arch = "x86_64")]
+impl RouteWeights {
+    /// Row `r` of the router weights. Taking a method keeps the closure from
+    /// capturing the bare pointer, which is not `Sync`.
+    fn row(&self, r: usize, cols: usize) -> *const f32 {
+        // SAFETY: the caller only asks for rows inside `rows`.
+        unsafe { self.0.add(r * cols) }
+    }
+}
+
+/// Whether the tiled router is armed. `SPILE_ROUTE_TILED=0` restores the
+/// plain `matmul` for an A/B on one binary; the default is on.
+#[cfg(target_arch = "x86_64")]
+fn route_tiled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SPILE_ROUTE_TILED").as_deref() != Ok("0"))
+}
+
+/// Whether the tiled router kernel can run here: F32 rows, AVX2, and strides
+/// that the 8-lane chain and the `2 x 4` tile can both use.
+#[cfg(target_arch = "x86_64")]
+fn route_tiled_ok(w: &Qt, tokens: usize) -> bool {
+    w.ty() == GgmlType::F32
+        && w.rows().is_multiple_of(2)
+        && w.cols().is_multiple_of(8)
+        && tokens >= 8
+        && (w.data().as_ptr() as usize).is_multiple_of(4)
+        && std::is_x86_feature_detected!("avx2")
+}
+
+/// [`route_logits`] through [`route_tile_2x4`], writing `out[t * rows + r]`.
+///
+/// Returns `false` when the fast path does not apply (not F32, no AVX2, odd
+/// geometry), leaving `out` for the caller's matmul.
+fn route_f32_tiled(w: &Qt, xs: &[f32], tokens: usize, out: &mut [f32]) -> bool {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (w, xs, tokens, out);
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !route_tiled_ok(w, tokens) || !route_tiled_on() {
+            return false;
+        }
+        let rows = w.rows();
+        let cols = w.cols();
+        let wbase = RouteWeights(w.data().as_ptr() as *const f32);
+        // Row-major scratch: a worker owns whole rows of it, and the token
+        // blocking below writes a 32-token window into every row.
+        let mut tmp = vec![0f32; rows * tokens];
+        let mut block = vec![0f32; ROUTE_BLOCK_TOKENS * cols];
+        let mut t0 = 0;
+        while t0 < tokens {
+            let nt = (tokens - t0).min(ROUTE_BLOCK_TOKENS);
+            block[..nt * cols].copy_from_slice(&xs[t0 * cols..(t0 + nt) * cols]);
+            tmp.par_chunks_mut(2 * tokens)
+                .enumerate()
+                .for_each(|(p, chunk)| {
+                    let r0 = p * 2;
+                    let (row0, row1) = chunk.split_at_mut(tokens);
+                    let out0 = row0.as_mut_ptr().wrapping_add(t0);
+                    let out1 = row1.as_mut_ptr().wrapping_add(t0);
+                    // SAFETY: `block` is fully overwritten for `nt` rows above
+                    // and held across this parallel loop; each worker reads it
+                    // only, and writes its own two rows.
+                    unsafe {
+                        let w0 = wbase.row(r0, cols);
+                        let w1 = wbase.row(r0 + 1, cols);
+                        let mut t = 0;
+                        while t + 4 <= nt {
+                            route_tile_2x4(
+                                w0,
+                                w1,
+                                block.as_ptr().add(t * cols),
+                                cols,
+                                cols,
+                                out0.add(t),
+                                out1.add(t),
+                            );
+                            t += 4;
+                        }
+                        for t in t..nt {
+                            let x = &block[t * cols..(t + 1) * cols];
+                            let stride = cols * 4;
+                            let b0 = std::slice::from_raw_parts(w0 as *const u8, stride);
+                            let b1 = std::slice::from_raw_parts(w1 as *const u8, stride);
+                            *out0.add(t) = dot_row(GgmlType::F32, b0, x);
+                            *out1.add(t) = dot_row(GgmlType::F32, b1, x);
+                        }
+                    }
+                });
+            t0 += nt;
+        }
+        // Transpose into the token-major layout the router readers use.
+        out.par_chunks_mut(rows).enumerate().for_each(|(t, dst)| {
+            for (r, o) in dst.iter_mut().enumerate() {
+                *o = tmp[r * tokens + t];
+            }
+        });
+        !out.is_empty()
+    }
 }
 
 /// The top-k pick for one router-logit row, renormalised like [`route`].
@@ -1732,6 +1925,43 @@ mod tests {
     /// Deterministic filler, so hand-built tensors are never all zeros by accident.
     fn ramp(n: usize, step: f32) -> Vec<f32> {
         (0..n).map(|i| ((i % 7) as f32 - 3.0) * step).collect()
+    }
+
+    /// The tiled F32 router must reproduce the per-token matvec bit for bit.
+    ///
+    /// The tile changes which loads are shared, not the arithmetic: each output
+    /// keeps the eight-accumulator `acc[k] += w[8j+k] * x[8j+k]` chain and the
+    /// lane-order sum, so the logits -- and every top-k pick made from them --
+    /// are the ones the per-token loop produces. `cols = 40` keeps the 8-lane
+    /// chain aligned, and `tokens = 9` runs the 2x4 tile, both 4-token
+    /// sub-tiles and a one-token tail.
+    #[test]
+    fn tiled_router_is_bit_exact() {
+        let (rows, cols, tokens) = (16, 40, 9);
+        let w = qt(rows, cols, &ramp(rows * cols, 0.013));
+        let xs: Vec<f32> = (0..tokens * cols)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.017)
+            .collect();
+        let mut want = vec![0f32; tokens * rows];
+        for t in 0..tokens {
+            w.matvec(
+                &xs[t * cols..(t + 1) * cols],
+                &mut want[t * rows..(t + 1) * rows],
+            );
+        }
+        let mut got = vec![0f32; tokens * rows];
+        assert!(
+            route_f32_tiled(&w, &xs, tokens, &mut got),
+            "tiled router declined an F32 window it should take"
+        );
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "router logit {i} (token {}) differs: {a} vs {b}",
+                i / rows
+            );
+        }
     }
 
     fn close(out: &[f32], expect: &[f32]) {
