@@ -1651,6 +1651,237 @@ __device__ __forceinline__ void matvec_body_q8rp_gr(const unsigned char* __restr
         body<nt, rws>(w, x, y, cols, row_bytes, rows);                         \
     }
 SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q8rp_g8r2, matvec_body_q8rp_gr, 8, 2)
+
+// The same weight-stationary walk over the plain Q6_K repack (`q6rp`), which is
+// what the checkpoint actually stores the delta qkv projection in
+// (blk.N.attn_qkv_gate, 12288x2048 Q6_K): eight tokens against one decode of
+// each 208-byte superblock, two rows per warp. The decode, the element map and
+// the per-slot add order are `matvec_body_q6rp_t`'s copied verbatim -- the
+// `d * (float)sc` product is one fp32 multiply per sub-block as there, and each
+// of `s0..s3` sees its elements in the same increasing order for every token
+// and every row -- so a grouped launch is bit-identical to eight one-token
+// launches of `matvec_body_q6rp`.
+template <int NT, int ROWS>
+__device__ __forceinline__ void matvec_body_q6rp_gr(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int span = warps * ROWS;
+    const int nsb = cols >> 8;
+    const int hi_i = lane >> 4;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int r0 = (blockIdx.x * warps + (threadIdx.x >> 5)) * ROWS; r0 + ROWS <= rows;
+         r0 += gridDim.x * span) {
+        const unsigned char* rowp[ROWS];
+        const unsigned char* dtab[ROWS];
+        float s0[ROWS][NT], s1[ROWS][NT], s2[ROWS][NT], s3[ROWS][NT];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            rowp[r] = w + (long long)(r0 + r) * row_bytes;
+            dtab[r] = rowp[r] + 208 * nsb;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                s0[r][t] = 0.0f;
+                s1[r][t] = 0.0f;
+                s2[r][t] = 0.0f;
+                s3[r][t] = 0.0f;
+            }
+        }
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            // Both rows' superblocks decoded before the first product: three
+            // independent loads a row, all in flight at once.
+            float c[ROWS][8];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const unsigned char* bp = rowp[r] + sb * 208;
+                const float d =
+                    spile_h2f_hw((unsigned int)__ldg((const unsigned short*)dtab[r] + sb));
+                const unsigned int qw = __ldg((const unsigned int*)(bp + 4 * lane));
+                const unsigned int hw = __ldg((const unsigned short*)(bp + 128) + lane);
+                const uint2 sw = __ldg((const uint2*)(bp + 192) + hi_i);
+                const int a0 = (int)(qw & 0xffu), a1 = (int)((qw >> 8) & 0xffu);
+                const int a2 = (int)((qw >> 16) & 0xffu), a3 = (int)(qw >> 24);
+                const int hi0 = (int)(hw & 0xffu), hi1 = (int)(hw >> 8);
+                const float ca = d * (float)(int)(signed char)(sw.x & 0xffu);
+                const float cb = d * (float)(int)(signed char)((sw.x >> 8) & 0xffu);
+                const float cc = d * (float)(int)(signed char)((sw.x >> 16) & 0xffu);
+                const float cd = d * (float)(int)(signed char)((sw.x >> 24) & 0xffu);
+                const float ce = d * (float)(int)(signed char)(sw.y & 0xffu);
+                const float cf = d * (float)(int)(signed char)((sw.y >> 8) & 0xffu);
+                const float cg = d * (float)(int)(signed char)((sw.y >> 16) & 0xffu);
+                const float ch = d * (float)(int)(signed char)((sw.y >> 24) & 0xffu);
+                c[r][0] = ca * (float)(((a0 & 15) | ((hi0 & 3) << 4)) - 32);
+                c[r][1] = cb * (float)(((a1 & 15) | (((hi0 >> 2) & 3) << 4)) - 32);
+                c[r][2] = cc * (float)(((a0 >> 4) | (((hi0 >> 4) & 3) << 4)) - 32);
+                c[r][3] = cd * (float)(((a1 >> 4) | (((hi0 >> 6) & 3) << 4)) - 32);
+                c[r][4] = ce * (float)(((a2 & 15) | ((hi1 & 3) << 4)) - 32);
+                c[r][5] = cf * (float)(((a3 & 15) | (((hi1 >> 2) & 3) << 4)) - 32);
+                c[r][6] = cg * (float)(((a2 >> 4) | (((hi1 >> 4) & 3) << 4)) - 32);
+                c[r][7] = ch * (float)(((a3 >> 4) | (((hi1 >> 6) & 3) << 4)) - 32);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                const float x0 = __ldg(xj);
+                const float x1 = __ldg(xj + 32);
+                const float x2 = __ldg(xj + 64);
+                const float x3 = __ldg(xj + 96);
+                const float x4 = __ldg(xj + 128);
+                const float x5 = __ldg(xj + 160);
+                const float x6 = __ldg(xj + 192);
+                const float x7 = __ldg(xj + 224);
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    s0[r][t] += c[r][0] * x0;
+                    s1[r][t] += c[r][1] * x1;
+                    s2[r][t] += c[r][2] * x2;
+                    s3[r][t] += c[r][3] * x3;
+                    s0[r][t] += c[r][4] * x4;
+                    s1[r][t] += c[r][5] * x5;
+                    s2[r][t] += c[r][6] * x6;
+                    s3[r][t] += c[r][7] * x7;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float sum = (s0[r][t] + s1[r][t]) + (s2[r][t] + s3[r][t]);
+                for (int off = 16; off > 0; off >>= 1)
+                    sum += __shfl_down_sync(0xffffffffu, sum, off);
+                if (lane == 0) yt[(long long)t * rows + (r0 + r)] = sum;
+            }
+        }
+    }
+}
+SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q6rp_g8r2, matvec_body_q6rp_gr, 8, 2)
+
+// And over the Q5_K repack, which is the kind 26 of the 30 delta qkv
+// projections are stored in (blk.N.attn_qkv_gate, 12288x2048 Q5_K): eight
+// tokens against one decode of each 176-byte superblock, two rows per warp. The
+// decode -- three uniform scale loads, the `qhb` high-bit table, the two
+// paired-byte chunk loads -- and the `(d*sc*q - dmin*mn) * x` product are
+// `matvec_body_q5rp`'s copied verbatim, in the same per-slot order, so a
+// grouped launch is bit-identical to eight one-token launches of it.
+template <int NT, int ROWS>
+__device__ __forceinline__ void matvec_body_q5rp_gr(const unsigned char* __restrict__ w,
+                                                    const float* __restrict__ x,
+                                                    float* __restrict__ y, int cols,
+                                                    long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int span = warps * ROWS;
+    const float* xt = x + (long long)blockIdx.y * NT * cols;
+    float* yt = y + (long long)blockIdx.y * NT * rows;
+    for (int r0 = (blockIdx.x * warps + (threadIdx.x >> 5)) * ROWS; r0 + ROWS <= rows;
+         r0 += gridDim.x * span) {
+        const unsigned char* rowp[ROWS];
+        float s0[ROWS][NT], s1[ROWS][NT], s2[ROWS][NT], s3[ROWS][NT];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            rowp[r] = w + (long long)(r0 + r) * row_bytes;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                s0[r][t] = 0.0f;
+                s1[r][t] = 0.0f;
+                s2[r][t] = 0.0f;
+                s3[r][t] = 0.0f;
+            }
+        }
+        int j = lane;
+        for (int sb = 0; j + 224 < cols; j += 256, ++sb) {
+            float c[ROWS][8];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const unsigned char* bp = rowp[r] + sb * 176;
+                const unsigned char* sc = bp + 4;
+                const unsigned int dd = __ldg((const unsigned int*)bp);
+                const float d = spile_h2f_hw(dd & 0xffffu);
+                const float dmin = spile_h2f_hw(dd >> 16);
+                const unsigned int w0 = __ldg((const unsigned int*)(sc));
+                const unsigned int w1 = __ldg((const unsigned int*)(sc + 4));
+                const unsigned int w2 = __ldg((const unsigned int*)(sc + 8));
+                const int a0 = (int)(w0 & 0xffu), a1 = (int)((w0 >> 8) & 0xffu);
+                const int a2 = (int)((w0 >> 16) & 0xffu), a3 = (int)(w0 >> 24);
+                const int b0 = (int)(w1 & 0xffu), b1 = (int)((w1 >> 8) & 0xffu);
+                const int b2 = (int)((w1 >> 16) & 0xffu), b3 = (int)(w1 >> 24);
+                const int c0 = (int)(w2 & 0xffu), c1 = (int)((w2 >> 8) & 0xffu);
+                const int c2 = (int)((w2 >> 16) & 0xffu), c3 = (int)(w2 >> 24);
+                const int sc00 = a0 & 63, sc01 = a1 & 63, sc02 = a2 & 63, sc03 = a3 & 63;
+                const int mn00 = b0 & 63, mn01 = b1 & 63, mn02 = b2 & 63, mn03 = b3 & 63;
+                const int sc10 = (c0 & 15) | ((a0 >> 6) << 4);
+                const int mn10 = (c0 >> 4) | ((b0 >> 6) << 4);
+                const int sc11 = (c1 & 15) | ((a1 >> 6) << 4);
+                const int mn11 = (c1 >> 4) | ((b1 >> 6) << 4);
+                const int sc12 = (c2 & 15) | ((a2 >> 6) << 4);
+                const int mn12 = (c2 >> 4) | ((b2 >> 6) << 4);
+                const int sc13 = (c3 & 15) | ((a3 >> 6) << 4);
+                const int mn13 = (c3 >> 4) | ((b3 >> 6) << 4);
+                const int qhb = (int)__ldg(bp + 16 + lane);
+                const int scv[8] = {sc00, sc01, sc02, sc03, sc10, sc11, sc12, sc13};
+                const int mnv[8] = {mn00, mn01, mn02, mn03, mn10, mn11, mn12, mn13};
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const unsigned int pr =
+                        __ldg((const unsigned short*)(bp + 48 + 64 * h) + lane);
+                    const int qb0 = (int)(pr & 0xffu), qb1 = (int)(pr >> 8);
+                    const int j0 = 4 * h;
+                    const int q0 = (qb0 & 15) + 16 * ((qhb >> j0) & 1);
+                    const int q1 = (qb0 >> 4) + 16 * ((qhb >> (j0 + 1)) & 1);
+                    const int q2 = (qb1 & 15) + 16 * ((qhb >> (j0 + 2)) & 1);
+                    const int q3 = (qb1 >> 4) + 16 * ((qhb >> (j0 + 3)) & 1);
+                    c[r][4 * h] =
+                        d * (float)scv[4 * h] * (float)q0 - dmin * (float)mnv[4 * h];
+                    c[r][4 * h + 1] =
+                        d * (float)scv[4 * h + 1] * (float)q1 - dmin * (float)mnv[4 * h + 1];
+                    c[r][4 * h + 2] =
+                        d * (float)scv[4 * h + 2] * (float)q2 - dmin * (float)mnv[4 * h + 2];
+                    c[r][4 * h + 3] =
+                        d * (float)scv[4 * h + 3] * (float)q3 - dmin * (float)mnv[4 * h + 3];
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xj = xt + (long long)t * cols + j;
+                const float x0 = __ldg(xj);
+                const float x1 = __ldg(xj + 32);
+                const float x2 = __ldg(xj + 64);
+                const float x3 = __ldg(xj + 96);
+                const float x4 = __ldg(xj + 128);
+                const float x5 = __ldg(xj + 160);
+                const float x6 = __ldg(xj + 192);
+                const float x7 = __ldg(xj + 224);
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    s0[r][t] += c[r][0] * x0;
+                    s1[r][t] += c[r][1] * x1;
+                    s2[r][t] += c[r][2] * x2;
+                    s3[r][t] += c[r][3] * x3;
+                    s0[r][t] += c[r][4] * x4;
+                    s1[r][t] += c[r][5] * x5;
+                    s2[r][t] += c[r][6] * x6;
+                    s3[r][t] += c[r][7] * x7;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float sum = (s0[r][t] + s1[r][t]) + (s2[r][t] + s3[r][t]);
+                for (int off = 16; off > 0; off >>= 1)
+                    sum += __shfl_down_sync(0xffffffffu, sum, off);
+                if (lane == 0) yt[(long long)t * rows + (r0 + r)] = sum;
+            }
+        }
+    }
+}
+SPILE_DELTA_GEMM_SYM(spile_delta_matvec_q5rp_g8r2, matvec_body_q5rp_gr, 8, 2)
 // One weight row per warp instead of two: the same per-slot add order and the
 // same record traffic (a row is decoded once per token group either way), half
 // the live accumulators (4*NT*ROWS falls 64 -> 32), so twice as many blocks fit

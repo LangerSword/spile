@@ -28,7 +28,9 @@
 
 use crate::cache::ExpertCache;
 use crate::config::Config;
-use crate::qwen4::{attention, deltanet, hc, moe, ple, Hc, LayerKind, Qwen4Config, Qwen4Model};
+use crate::qwen4::{
+    attention, deltanet, hc, moe, ple, Hc, LayerKind, Qwen4Config, Qwen4Layer, Qwen4Model,
+};
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -138,7 +140,118 @@ pub fn take_times() -> [f64; 3] {
             per_ms(out[0] - accounted).max(0.0)
         );
     }
+    let advised = PREFETCHED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if advised > 0 {
+        let issues = PREFETCH_ISSUES.swap(0, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "  readahead: {:.1} MiB advised over {issues} layer windows",
+            advised as f64 / (1u64 << 20) as f64
+        );
+    }
     out
+}
+
+/// Bytes of tensor windows the readahead thread has advised, and how many
+/// windows that was, for the `SPILE_PROFILE` readout.
+static PREFETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFETCH_ISSUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether next-layer readahead is on: `SPILE_PREFETCH=0` (or `off`) disables.
+fn prefetch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SPILE_PREFETCH").ok().as_deref(),
+            Some("0") | Some("off")
+        )
+    })
+}
+
+/// Next-layer expert-weight readahead for chunked prefill.
+///
+/// A prefill streams every layer's expert tensors front to back once per chunk.
+/// On the serving box the checkpoint (26 GiB) is larger than RAM (15.7 GB, no
+/// swap), so the next layer's rows are partly still on the device when its turn
+/// comes and arrive as major faults in the middle of the routed matvecs -- the
+/// same binary swings 43.4 to 91.6 ms per chunk-layer with page-cache state.
+/// Issuing `MADV_WILLNEED` for layer `i + 1` while layer `i` computes turns that
+/// into a read the kernel runs concurrently with the math.
+///
+/// One worker thread fed plain byte ranges: the prefill loop sends three ranges
+/// per layer and never waits, and the advice changes page-cache policy only,
+/// never the bytes a kernel reads, so a prefetched prefill stays bit-identical.
+struct ReadAhead {
+    tx: Option<std::sync::mpsc::Sender<Vec<crate::tensor::MappedRange>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReadAhead {
+    /// Start the worker, or a `ReadAhead` that does nothing when `on` is false.
+    fn new(on: bool) -> Self {
+        if !on {
+            return Self {
+                tx: None,
+                worker: None,
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::tensor::MappedRange>>();
+        let spawned = std::thread::Builder::new()
+            .name("spile-readahead".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                // Ends when the prefill drops the sender.
+                for ranges in rx {
+                    let mut bytes = 0usize;
+                    for r in &ranges {
+                        bytes += r.willneed();
+                    }
+                    PREFETCHED.fetch_add(bytes as u64, Relaxed);
+                    PREFETCH_ISSUES.fetch_add(1, Relaxed);
+                }
+            });
+        match spawned {
+            Ok(worker) => Self {
+                tx: Some(tx),
+                worker: Some(worker),
+            },
+            // A thread we cannot start is not a prefill failure: the layers
+            // fault their pages in exactly as they would without the hint.
+            Err(_) => Self {
+                tx: None,
+                worker: None,
+            },
+        }
+    }
+
+    /// Start the read for `layer`'s routed experts. Never blocks the caller.
+    fn issue(&self, layer: &Qwen4Layer) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let ranges: Vec<_> = [
+            &layer.moe.gate_exps,
+            &layer.moe.up_exps,
+            &layer.moe.down_exps,
+        ]
+        .into_iter()
+        .filter_map(|q| q.mapped_range())
+        .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        let _ = tx.send(ranges);
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        // Close the channel first: the worker drains what it has and exits, so
+        // the join cannot hang on a queue that is still open.
+        self.tx = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Per-layer carry-over of one sequence: a growing KV cache for every
@@ -1069,6 +1182,15 @@ fn prefill_core(
 
     let mut logits = Vec::new();
     let mut history = st.tokens.clone();
+    // One readahead thread for this prefill; dropped (and joined) on return.
+    // A copied model has no mapping to advise, so it skips the thread.
+    let readahead = ReadAhead::new(
+        prefetch_on()
+            && model
+                .layers
+                .first()
+                .is_some_and(|l| l.moe.gate_exps.mapped_range().is_some()),
+    );
     // Sub-phase accumulation for `SPILE_PROFILE`. The sequential `step` fills
     // these per token; the chunked path had no readout at all, which is why its
     // slowdown was never attributed to a phase.
@@ -1108,6 +1230,19 @@ fn prefill_core(
         // Every block, in order: the chunk rows of a layer are all final before
         // the next layer reads them.
         for (i, layer) in model.layers.iter().enumerate().take(n_decoder) {
+            // Start the next layer's expert read while this one computes. The
+            // last layer of a chunk wraps to layer 0, so the next chunk's first
+            // layer is already in flight instead of stalling at the top.
+            let next = if i + 1 < n_decoder {
+                Some(i + 1)
+            } else if ci + 1 < chunks {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                readahead.issue(&model.layers[next]);
+            }
             let t_attn = prof.then(Instant::now);
             if cfg.ple_layers.contains(&(i as u32)) {
                 for j in 0..n {

@@ -253,6 +253,15 @@ pub struct CudaDelta {
     /// 26.7 MB and the per-token walk re-reads it -- and `gemm_on` lets one
     /// binary measure both (`SPILE_DELTA_GEMM=0`).
     matvec_gemm: Option<CudaFunction>,
+    /// `spile_delta_matvec_q6rp_g8r2`: the same weight-stationary walk over the
+    /// Q6_K repack. The delta qkv projection is Q6_K in the checkpoint
+    /// (`blk.N.attn_qkv_gate`, 12288x2048), so this -- not the Q8_0 arm -- is
+    /// what the in-situ projection needs; without it the chunked path fell back
+    /// to `q6rp_nt`, one full 20.6 MB record read per token.
+    matvec_gemm_q6: Option<CudaFunction>,
+    /// `spile_delta_matvec_q5rp_g8r2`: the same walk over the Q5_K repack, the
+    /// kind 26 of the 30 delta qkv projections actually carry.
+    matvec_gemm_q5: Option<CudaFunction>,
     gemm_on: bool,
     beta_nt: [Option<CudaFunction>; 6],
     conv_nt: Option<CudaFunction>,
@@ -347,6 +356,11 @@ static GRAPH_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The first chunked-prefill decision is reported once, so a run says whether
 /// the chunked chain is actually in charge.
 static CHUNK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One line per projection arm per process: which kernel the chunked prefill's
+/// projection actually reached, at what shape. Printed once each so a serving
+/// log names the arm without spamming.
+static GEMM_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROJ_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Host-side split of one `run`, gated by `SPILE_DELTA_HOST=1`.
 ///
@@ -973,6 +987,8 @@ impl CudaDelta {
             optional("spile_delta_matvec_q8rp_t4"),
         ];
         let matvec_gemm = optional("spile_delta_matvec_q8rp_g8r2");
+        let matvec_gemm_q6 = optional("spile_delta_matvec_q6rp_g8r2");
+        let matvec_gemm_q5 = optional("spile_delta_matvec_q5rp_g8r2");
         let mut beta_nt: [Option<CudaFunction>; 6] = Default::default();
         for (k, slot) in beta_nt.iter_mut().enumerate() {
             *slot = optional(&format!("spile_delta_beta_nt{k}"));
@@ -1268,6 +1284,8 @@ impl CudaDelta {
             matvec_rp_nt,
             matvec_t4,
             matvec_gemm,
+            matvec_gemm_q6,
+            matvec_gemm_q5,
             // The weight-stationary projection is the default; SPILE_DELTA_GEMM=0
             // keeps the four-token arm so one binary can measure both.
             gemm_on: std::env::var("SPILE_DELTA_GEMM").map_or(true, |v| v != "0"),
@@ -1731,12 +1749,30 @@ impl CudaDelta {
         // count that is whole warp tiles.
         if self.gemm_on
             && rp
-            && kind == 3
             && cols.is_multiple_of(256)
             && m.is_multiple_of(GEMM_TOKENS)
             && rows_total.is_multiple_of(warps * GEMM_ROWS)
         {
-            if let Some(f) = self.matvec_gemm.clone() {
+            // One weight-stationary arm per record kind the chunked prefill
+            // actually sees: Q8_0 (ssm_out) and Q6_K (the qkv projection, which
+            // is Q6_K in the checkpoint). Before the Q6_K arm existed the qkv
+            // gate above only matched `kind == 3`, so the tall projection fell
+            // through to the per-token `q6rp_nt` walk and re-read 20.6 MB of
+            // record for every row of the sub-batch (242 us a layer-token).
+            let (arm, arm_name) = match kind {
+                3 => (self.matvec_gemm.clone(), "q8rp_g8r2"),
+                4 => (self.matvec_gemm_q6.clone(), "q6rp_g8r2"),
+                5 => (self.matvec_gemm_q5.clone(), "q5rp_g8r2"),
+                _ => (None, ""),
+            };
+            if let Some(f) = arm {
+                if !GEMM_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "CUDA DeltaNet proj arm: gemm {arm_name} m={m} rows={rows_total} \
+                         cols={cols} kind={kind} rp={rp} rp2={rp2} row_bytes={row_bytes} \
+                         out={out}"
+                    );
+                }
                 return self.launch_gemm(f, out, m, cols, row_bytes);
             }
         }
@@ -1754,6 +1790,14 @@ impl CudaDelta {
             Some(f) => (f, 4),
             None => (self.chunk_mv(out)?, 1),
         };
+        if !PROJ_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "CUDA DeltaNet proj arm: {} m={m} rows={rows_total} cols={cols} kind={kind} \
+                 rp={rp} rp2={rp2} gemm_on={} block={BLOCK} warps={warps}",
+                if per_block == 4 { "rp_t4" } else { "rp_nt" },
+                self.gemm_on,
+            );
+        }
         let cfg = LaunchConfig {
             grid_dim: (
                 rows_total.div_ceil(warps).min(MAX_GRID as usize) as u32,

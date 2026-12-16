@@ -144,6 +144,48 @@ impl Storage {
     }
 }
 
+/// The byte window of a mapped tensor, movable to another thread so the read
+/// can be started while the current layer computes.
+///
+/// Only the page-cache advice uses it: the bytes a kernel reads are the same
+/// with or without a readahead, so a prefetched run stays bit-identical.
+#[derive(Clone)]
+pub struct MappedRange {
+    map: Arc<Mmap>,
+    start: usize,
+    len: usize,
+}
+
+impl MappedRange {
+    /// Bytes covered by the window.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Ask the kernel to start pulling the window into the page cache now
+    /// (`MADV_WILLNEED`), returning the bytes the advice covered.
+    ///
+    /// On a file mapping this queues readahead rather than waiting for it, so
+    /// the caller can overlap the read with compute. Best effort: a kernel that
+    /// rejects the advice returns 0 and the pages fault in as they would have.
+    pub fn willneed(&self) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        match self
+            .map
+            .advise_range(memmap2::Advice::WillNeed, self.start, self.len)
+        {
+            Ok(()) => self.len,
+            Err(_) => 0,
+        }
+    }
+}
+
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -243,6 +285,20 @@ impl Qt {
 
     pub fn data(&self) -> &[u8] {
         self.data.as_slice()
+    }
+
+    /// The tensor's window into the model mapping, for starting a read ahead of
+    /// the layer that will read it. `None` for a copied tensor, which is
+    /// already resident and needs no readahead.
+    pub fn mapped_range(&self) -> Option<MappedRange> {
+        match &self.data {
+            Storage::Owned(_) => None,
+            Storage::Mapped { map, start, len } => Some(MappedRange {
+                map: map.clone(),
+                start: *start,
+                len: *len,
+            }),
+        }
     }
 
     /// Dequantize one row into `out` (`out.len() == cols`).
