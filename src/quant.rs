@@ -1667,7 +1667,10 @@ impl<'a> ActSel<'a> {
 pub fn multi_q8_act_supported(ty: GgmlType) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        matches!(ty, GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS) && avx2_available()
+        matches!(
+            ty,
+            GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q6_K | GgmlType::Q5_K
+        ) && avx2_available()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1707,6 +1710,10 @@ pub enum MultiActKernel {
     Iq3Avx2,
     #[cfg(target_arch = "x86_64")]
     Iq4Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Q6KAvx2,
+    #[cfg(target_arch = "x86_64")]
+    Q5KAvx2,
     /// Placeholder so the enum exists on non-x86 targets.
     #[cfg(not(target_arch = "x86_64"))]
     None,
@@ -1729,6 +1736,8 @@ pub fn multi_act_kernel(ty: GgmlType) -> Option<MultiActKernel> {
             GgmlType::Q8_0 => MultiActKernel::Q8Avx2,
             GgmlType::IQ3_XXS => MultiActKernel::Iq3Avx2,
             GgmlType::IQ4_XS => MultiActKernel::Iq4Avx2,
+            GgmlType::Q6_K => MultiActKernel::Q6KAvx2,
+            GgmlType::Q5_K => MultiActKernel::Q5KAvx2,
             _ => return None,
         })
     }
@@ -1774,6 +1783,8 @@ pub fn dot_row_q8_act_multi_k(k: MultiActKernel, row: &[u8], sel: ActSel<'_>, ou
             MultiActKernel::Q8Avx2 => multi_q8_act_q8_0(row, sel, out),
             MultiActKernel::Iq3Avx2 => multi_q8_act_iq3_xxs(row, sel, out),
             MultiActKernel::Iq4Avx2 => multi_q8_act_iq4_xs(row, sel, out),
+            MultiActKernel::Q6KAvx2 => multi_q8_act_q6_k(row, sel, out),
+            MultiActKernel::Q5KAvx2 => multi_q8_act_q5_k(row, sel, out),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1792,6 +1803,8 @@ fn multi_act_kernel_block(k: MultiActKernel) -> (usize, usize) {
             MultiActKernel::Q8Avx512 | MultiActKernel::Q8Avx2 => GgmlType::Q8_0.block(),
             MultiActKernel::Iq3Avx512 | MultiActKernel::Iq3Avx2 => GgmlType::IQ3_XXS.block(),
             MultiActKernel::Iq4Avx512 | MultiActKernel::Iq4Avx2 => GgmlType::IQ4_XS.block(),
+            MultiActKernel::Q6KAvx2 => GgmlType::Q6_K.block(),
+            MultiActKernel::Q5KAvx2 => GgmlType::Q5_K.block(),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -2110,6 +2123,183 @@ unsafe fn multi_q8_act_iq4_xs(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
         }
         for (o, a) in out[lo..lo + tile].iter_mut().zip(acc[..tile].iter()) {
             *o = hsum_ps(*a);
+        }
+        lo = hi;
+    }
+}
+
+/// Q6_K weights against `MULTI_TILE` Q8_0 activations.
+///
+/// Mirrors [`q8_act_dot_q6_k`] block for block: the block's `ql`/`qh`/`sc`
+/// bytes are decoded once per tile (the per-token kernel decodes them again for
+/// every token), then each token adds its own group terms to its own
+/// `acc0`/`acc1` (even/odd 16-value group of a 32-value group), and the tile
+/// ends with one `hsum(acc0 + acc1)`. Per token the values and the order of the
+/// float operations are the ones the per-token kernel runs, so every output is
+/// bit-identical to `dot_row_q8_act`.
+///
+/// # Safety
+/// AVX2; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q6_k(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let high2 = _mm256_set1_epi8(0x30);
+    let c32 = _mm256_set1_epi8(32);
+    let (blocks, _) = row.as_chunks::<210>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[208], block[209]])).to_f32();
+            let ql = block.as_ptr();
+            let qh = block.as_ptr().add(128);
+            let sc = block.as_ptr().add(192);
+            for n in 0..2usize {
+                let hw = _mm256_loadu_si256(qh.add(n * 32).cast::<__m256i>());
+                let h = [
+                    _mm256_and_si256(_mm256_slli_epi16(hw, 4), high2),
+                    _mm256_and_si256(_mm256_slli_epi16(hw, 2), high2),
+                    _mm256_and_si256(hw, high2),
+                    _mm256_and_si256(_mm256_srli_epi16(hw, 2), high2),
+                ];
+                for (q, hv) in h.iter().enumerate() {
+                    let lw = _mm256_loadu_si256(ql.add(n * 64 + (q & 1) * 32).cast::<__m256i>());
+                    let nib = if q < 2 {
+                        _mm256_and_si256(lw, low4)
+                    } else {
+                        _mm256_and_si256(_mm256_srli_epi16(lw, 4), low4)
+                    };
+                    let qu = _mm256_or_si256(nib, *hv);
+                    let qs = _mm256_sub_epi8(qu, c32);
+                    let base = n * 8 + 2 * q;
+                    // `d * sc` is constant for the group: the per-token kernel
+                    // multiplies it by the token's own group scale `ad[g]`,
+                    // which is exactly this product's second factor.
+                    let k0 = d * (*sc.add(base) as i8) as f32;
+                    let k1 = d * (*sc.add(base + 1) as i8) as f32;
+                    let kv = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(k0)),
+                        _mm_set1_ps(k1),
+                        1,
+                    );
+                    let g = b * 8 + n * 4 + q;
+                    for t in 0..tile {
+                        let x = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                        let pairs =
+                            _mm256_maddubs_epi16(_mm256_abs_epi8(qs), _mm256_sign_epi8(x, qs));
+                        let s = _mm256_madd_epi16(pairs, ones);
+                        let k = _mm256_mul_ps(kv, _mm256_set1_ps(*ad[t].add(g)));
+                        let term = _mm256_mul_ps(_mm256_cvtepi32_ps(s), k);
+                        if q & 1 == 0 {
+                            acc0[t] = _mm256_add_ps(acc0[t], term);
+                        } else {
+                            acc1[t] = _mm256_add_ps(acc1[t], term);
+                        }
+                    }
+                }
+            }
+        }
+        for (t, o) in out[lo..hi].iter_mut().enumerate() {
+            *o = hsum_ps(_mm256_add_ps(acc0[t], acc1[t]));
+        }
+        lo = hi;
+    }
+}
+
+/// Q5_K weights against `MULTI_TILE` Q8_0 activations.
+///
+/// Mirrors [`q8_act_dot_q5_k`]: the high-bit plane, the two six-bit scale/min
+/// pairs and the low nibbles of a 64-value group are decoded once per tile, and
+/// every token adds `term = sq*(d*sc*ad[g]) - sx*(dmin*m*ad[g])` to its own
+/// `acc0`/`acc1` (subblock parity), with one `hsum(acc0 + acc1)` per tile. The
+/// per-token integer sums, their lane placement and the float order are the
+/// per-token kernel's, so the values are bit-identical to `dot_row_q8_act`.
+///
+/// # Safety
+/// AVX2; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q5_k(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let c16 = _mm256_set1_epi8(16);
+    let (blocks, _) = row.as_chunks::<176>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+            let scales = &block[4..16];
+            let qh = block.as_ptr().add(16);
+            let qs = block.as_ptr().add(48);
+            let hw = _mm256_loadu_si256(qh.cast::<__m256i>());
+            for g in 0..4usize {
+                let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+                let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+                let ql = _mm256_loadu_si256(qs.add(g * 32).cast::<__m256i>());
+                let bit0 = _mm256_set1_epi8((1u8 << (2 * g)) as i8);
+                let bit1 = _mm256_set1_epi8((2u8 << (2 * g)) as i8);
+                let hi0 =
+                    _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit0), bit0), c16);
+                let hi1 =
+                    _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit1), bit1), c16);
+                let q0 = _mm256_or_si256(_mm256_and_si256(ql, low4), hi0);
+                let q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql, 4), low4), hi1);
+                for (qi, q) in [q0, q1].into_iter().enumerate() {
+                    let gi = b * 8 + 2 * g + qi;
+                    let (sc, m) = if qi == 0 { (sc0, m0) } else { (sc1, m1) };
+                    let kq0 = d * sc as f32;
+                    let km0 = dmin * m as f32;
+                    for t in 0..tile {
+                        let adg = *ad[t].add(gi);
+                        let x = _mm256_loadu_si256(aq[t].add(gi * 32) as *const __m256i);
+                        let sq = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                        let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones);
+                        let kq = _mm256_set1_ps(kq0 * adg);
+                        let km = _mm256_set1_ps(km0 * adg);
+                        let term = _mm256_sub_ps(
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(sq), kq),
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(sx), km),
+                        );
+                        if qi == 0 {
+                            acc0[t] = _mm256_add_ps(acc0[t], term);
+                        } else {
+                            acc1[t] = _mm256_add_ps(acc1[t], term);
+                        }
+                    }
+                }
+            }
+        }
+        for (t, o) in out[lo..hi].iter_mut().enumerate() {
+            *o = hsum_ps(_mm256_add_ps(acc0[t], acc1[t]));
         }
         lo = hi;
     }
@@ -5004,7 +5194,13 @@ mod tests {
 
         let mut seed = 0x5eed_1234_5678_9abc_u64;
         let mut checked = 0;
-        for ty in [GgmlType::Q8_0, GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q6_K,
+            GgmlType::Q5_K,
+        ] {
             for blocks in [1usize, 3, 7] {
                 let cols = blocks * ty.block().0;
                 let r = row(&mut seed, ty, blocks);

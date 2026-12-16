@@ -2140,4 +2140,121 @@ mod tests {
             macs_per_token / 1e9
         );
     }
+
+    /// The attention qkv/o projection shape exactly as `attention.rs` calls it:
+    /// a checkpoint tensor (`Q6_K`/`Q5_K`/`Q8_0` in the real file) of `rows x
+    /// 2048` dotted against a 256-token prefill chunk through
+    /// [`Qt::matmul_rows_scratch_acts`]. That call is 89% of `attn.full`, so its
+    /// GMAC/s is the number the e2e prefill pays.
+    ///
+    /// Reports the same work three ways, so a gap is attributable:
+    ///
+    /// * `_acts` -- the caller's path (row-major scratch + token-major
+    ///   transpose),
+    /// * `rowmajor` -- the flat grouped kernel over one 12288-row group, which
+    ///   writes the scratch layout and skips the transpose,
+    /// * `transpose` -- the transpose alone, plus `bits` (a per-element
+    ///   comparison of the first rows against `dot_row_q8_act`, which is the
+    ///   single-token kernel both paths must reproduce).
+    ///
+    /// ```text
+    /// SPILE_QUANT_ACT=1 cargo test --release --lib attn_proj_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "timing probe, not a correctness gate"]
+    fn attn_proj_bench() {
+        use std::time::Instant;
+        const ROWS: usize = 12288;
+        const COLS: usize = 2048;
+        const TOKENS: usize = 256;
+        const REPEAT: usize = 2;
+        let (xs, acts) = bench_acts(COLS, TOKENS);
+        let order: Vec<usize> = (0..TOKENS).collect();
+        for ty in [GgmlType::Q6_K, GgmlType::Q5_K, GgmlType::Q8_0] {
+            let (be, bb) = ty.block();
+            let (row_bytes, bytes) = (COLS / be * bb, COLS / be * bb * ROWS);
+            let mut data = vec![0u8; bytes];
+            bench_fill(&mut data, ty, 0x1234_5678);
+            let t = Qt::from_parts(ty, ROWS, COLS, data).unwrap();
+            let mut out = vec![0.0f32; TOKENS * ROWS];
+            let mut scratch: Vec<f32> = Vec::new();
+            let macs = (ROWS * COLS * TOKENS) as f64;
+            // Bit gate: the path under test must equal the single-token kernel.
+            t.matmul_rows_scratch_acts(0, ROWS, &xs, TOKENS, &mut out, &mut scratch, &acts);
+            for r in 0..3usize {
+                let row = &t.data()[r * row_bytes..(r + 1) * row_bytes];
+                for (tk, act) in acts.iter().enumerate().take(9) {
+                    let want = crate::quant::dot_row_q8_act(ty, row, act)
+                        .unwrap_or_else(|| dot_row(ty, row, &xs[tk * COLS..(tk + 1) * COLS]));
+                    assert_eq!(
+                        out[tk * ROWS + r].to_bits(),
+                        want.to_bits(),
+                        "{ty:?} row {r} token {tk}: acts path != single-token kernel"
+                    );
+                }
+            }
+            let mut best = (f64::MAX, f64::MAX, f64::MAX, f64::MAX, f64::MAX);
+            bench_pool(6, || {
+                use rayon::prelude::*;
+                for _ in 0..REPEAT {
+                    let t0 = Instant::now();
+                    t.matmul_rows_scratch_acts(0, ROWS, &xs, TOKENS, &mut out, &mut scratch, &acts);
+                    let acts_s = t0.elapsed().as_secs_f64();
+                    let t0 = Instant::now();
+                    assert!(t.matmul_groups_acts_rowmajor(
+                        &[ActGroup {
+                            start: 0,
+                            rows: ROWS,
+                            order: &order
+                        }],
+                        &acts,
+                        &mut scratch[..ROWS * TOKENS]
+                    ));
+                    let flat_s = t0.elapsed().as_secs_f64();
+                    let t0 = Instant::now();
+                    transpose_token_major(&scratch[..ROWS * TOKENS], TOKENS, ROWS, &mut out);
+                    let tr_s = t0.elapsed().as_secs_f64();
+                    // The pre-fix call shape: one `dot_row_q8_act` per
+                    // (row, token), which re-decodes the row for every token.
+                    let t0 = Instant::now();
+                    scratch
+                        .par_chunks_mut(TOKENS)
+                        .enumerate()
+                        .for_each(|(r, slot)| {
+                            let row = &t.data()[r * row_bytes..(r + 1) * row_bytes];
+                            for (tk, o) in slot.iter_mut().enumerate() {
+                                *o = crate::quant::dot_row_q8_act(ty, row, &acts[tk])
+                                    .expect("integer kernel");
+                            }
+                        });
+                    let per_token_s = t0.elapsed().as_secs_f64();
+                    let t0 = Instant::now();
+                    t.matmul_rows_scratch_acts(0, ROWS, &xs, TOKENS, &mut out, &mut scratch, &acts);
+                    transpose_token_major(&scratch[..ROWS * TOKENS], TOKENS, ROWS, &mut out);
+                    let acts2_s = t0.elapsed().as_secs_f64();
+                    best = (
+                        best.0.min(acts_s),
+                        best.1.min(flat_s),
+                        best.2.min(tr_s),
+                        best.3.min(acts2_s),
+                        best.4.min(per_token_s),
+                    );
+                }
+            });
+            let g = |s: f64| macs / s / 1e9;
+            println!(
+                "{ty:?} {ROWS}x{COLS}x{TOKENS} t6: pertoken {:6.1} GMAC/s ({:6.1} ms) | \
+                 acts {:6.1} GMAC/s ({:5.1} ms) | rowmajor {:6.1} GMAC/s | \
+                 transpose {:5.2} ms | acts+memset2 {:6.1} GMAC/s | x{:.2}",
+                g(best.4),
+                best.4 * 1e3,
+                g(best.0),
+                best.0 * 1e3,
+                g(best.1),
+                best.2 * 1e3,
+                g(best.3),
+                best.4 / best.0
+            );
+        }
+    }
 }
