@@ -20,6 +20,7 @@
 
 use crate::ops::{rmsnorm, silu};
 use crate::qwen4::{Hc, Qwen4Config};
+use rayon::prelude::*;
 use std::cell::RefCell;
 
 /// Host-glue timers, gated by `SPILE_PROFILE` (or `SPILE_GLUE_PROFILE`).
@@ -516,16 +517,26 @@ fn mix_batch_into(
     }
 
     let lowrank = lowrank(cfg, hc);
-    let mut lo = vec![0.0; tokens * lowrank];
-    hc.down_inject.matmul_rows(0, lowrank, xn, tokens, &mut lo);
-    for v in lo.iter_mut() {
+    // Reuse the per-thread projection buffers: the zero fill `vec![0.0; ..]`
+    // costs 8 MiB of memset per mix at chunk 256 (the `up` gate alone), and
+    // both matmuls overwrite every element they are handed.
+    let mut lo = LO.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    scratch_len(&mut lo, tokens * lowrank);
+    hc.down_inject
+        .matmul_rows(0, lowrank, xn, tokens, &mut lo[..tokens * lowrank]);
+    for v in lo[..tokens * lowrank].iter_mut() {
         *v = silu(*v * inv);
     }
-    let mut gate = vec![0.0; tokens * dim];
-    hc.up.matmul(&lo, tokens, &mut gate);
+    let mut gate = GATE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    scratch_len(&mut gate, tokens * dim);
+    hc.up
+        .matmul(&lo[..tokens * lowrank], tokens, &mut gate[..tokens * dim]);
 
-    let mut out = vec![0.0; tokens * hidden];
-    for (t, o) in out.chunks_exact_mut(hidden).enumerate() {
+    let mut out = vec![0.0f32; tokens * hidden];
+    // The gated reduction is elementwise inside one token's row, so splitting
+    // it by token cannot change a single value; it is a third of the mix at
+    // chunk 256 (two sigmoids per stream element, scalar).
+    let reduce = |t: usize, o: &mut [f32]| {
         let x = &xn[t * dim..(t + 1) * dim];
         let g = &gate[t * dim..(t + 1) * dim];
         for (x, g) in x.chunks_exact(hidden).zip(g.chunks_exact(hidden)) {
@@ -536,7 +547,19 @@ fn mix_batch_into(
         for v in o.iter_mut() {
             *v *= inv;
         }
+    };
+    if tokens >= 2 {
+        out.par_chunks_exact_mut(hidden)
+            .enumerate()
+            .with_min_len(1)
+            .for_each(|(t, o)| reduce(t, o));
+    } else {
+        for (t, o) in out.chunks_exact_mut(hidden).enumerate() {
+            reduce(t, o);
+        }
     }
+    LO.with(|c| *c.borrow_mut() = lo);
+    GATE.with(|c| *c.borrow_mut() = gate);
     out
 }
 

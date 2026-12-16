@@ -6,8 +6,8 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::quant::{
-    dequantize, dot_row, dot_row_multi, dot_row_q8_act, dot_row_q8_act_multi, multi_f32_supported,
-    multi_q8_act_supported, ActSel, GgmlType, Q8Act, MULTI_ACT_MIN_TOKENS,
+    dequantize, dot_row, dot_row_multi, dot_row_q8_act, dot_row_q8_act_multi_k, multi_act_kernel,
+    multi_f32_supported, multi_q8_act_supported, ActSel, GgmlType, Q8Act, MULTI_ACT_MIN_TOKENS,
 };
 
 /// `SPILE_QUANT_ACT=1` swaps the f32 activation dots for the int8
@@ -404,20 +404,24 @@ impl Qt {
                 .collect();
             // Decode-once/dot-N: one row's blocks are decoded once and dotted
             // against the whole chunk (bit-exact with the per-token loop).
-            let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
+            // Resolve the kernel once per window: the per-row safe entry would
+            // re-run two validation loops and read SPILE_MULTI_AVX512 from the
+            // environment for every row of the window.
+            let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
+                .then(|| multi_act_kernel(ty))
+                .flatten();
             let run = |r: usize, slot: &mut [f32]| {
                 let row = &window[r * row_bytes..(r + 1) * row_bytes];
-                if multi
-                    && dot_row_q8_act_multi(
-                        ty,
+                if let Some(k) = kern {
+                    dot_row_q8_act_multi_k(
+                        k,
                         row,
                         ActSel {
                             acts: &acts,
                             order: None,
                         },
                         slot,
-                    )
-                {
+                    );
                     return;
                 }
                 for (t, o) in slot.iter_mut().enumerate() {
@@ -564,10 +568,13 @@ impl Qt {
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N over the window's tokens: the row is decoded once
         // and dotted against every activation, bit-exact with the loop below.
-        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
+        let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
+            .then(|| multi_act_kernel(ty))
+            .flatten();
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
-            if multi && dot_row_q8_act_multi(ty, row, ActSel { acts, order: None }, slot) {
+            if let Some(k) = kern {
+                dot_row_q8_act_multi_k(k, row, ActSel { acts, order: None }, slot);
                 return;
             }
             for (t, o) in slot.iter_mut().enumerate() {
@@ -637,20 +644,21 @@ impl Qt {
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N, activation looked up through `order` so a grouped
         // expert window dots its gathered rows in one pass over the weights.
-        let multi = tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty);
+        let kern = (tokens >= MULTI_ACT_MIN_TOKENS && multi_q8_act_supported(ty))
+            .then(|| multi_act_kernel(ty))
+            .flatten();
         let run = |r: usize, slot: &mut [f32]| {
             let row = &window[r * row_bytes..(r + 1) * row_bytes];
-            if multi
-                && dot_row_q8_act_multi(
-                    ty,
+            if let Some(k) = kern {
+                dot_row_q8_act_multi_k(
+                    k,
                     row,
                     ActSel {
                         acts,
                         order: Some(order),
                     },
                     slot,
-                )
-            {
+                );
                 return;
             }
             for (t, o) in slot.iter_mut().enumerate() {
@@ -673,7 +681,22 @@ impl Qt {
     /// Rows of one window per rayon job in [`Qt::matmul_groups_acts_rowmajor`]:
     /// an expert that drew two tokens still splits into dozens of independent
     /// dots, so the flat pass has thousands of jobs instead of one per expert.
-    const GROUP_ROWS: usize = 32;
+    /// `SPILE_GROUP_ROWS` overrides [`GROUP_ROWS_DEFAULT`] for job-shape probes.
+    #[inline]
+    fn group_rows() -> usize {
+        use std::sync::OnceLock;
+        static N: OnceLock<usize> = OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("SPILE_GROUP_ROWS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(Self::GROUP_ROWS_DEFAULT)
+        })
+    }
+
+    /// Default rows per job when no override is set.
+    const GROUP_ROWS_DEFAULT: usize = 32;
 
     /// Many expert windows of this tensor as ONE parallel pass.
     ///
@@ -704,6 +727,10 @@ impl Qt {
         if !multi_q8_act_supported(ty) {
             return false;
         }
+        // Resolve once: every job below dots thousands of rows through it.
+        let Some(kern) = multi_act_kernel(ty) else {
+            return false;
+        };
         let (block_elems, block_bytes) = ty.block();
         let blocks_per_row = self.cols / block_elems;
         let row_bytes = blocks_per_row * block_bytes;
@@ -732,8 +759,9 @@ impl Qt {
             rest = tail;
             let mut cur: &mut [f32] = mine;
             let mut a = 0;
+            let step = Self::group_rows();
             while a < g.rows {
-                let b = Self::GROUP_ROWS.min(g.rows - a);
+                let b = step.min(g.rows - a);
                 let (blk, left) = std::mem::take(&mut cur).split_at_mut(b * n);
                 cur = left;
                 jobs.push((g.start + a, g.order, blk));
@@ -746,8 +774,8 @@ impl Qt {
             let n = order.len();
             for (i, slot) in job.2.chunks_exact_mut(n).enumerate() {
                 let row = &data[(job.0 + i) * row_bytes..(job.0 + i + 1) * row_bytes];
-                let ok = dot_row_q8_act_multi(
-                    ty,
+                dot_row_q8_act_multi_k(
+                    kern,
                     row,
                     ActSel {
                         acts,
@@ -755,7 +783,6 @@ impl Qt {
                     },
                     slot,
                 );
-                assert!(ok, "grouped multi-activation kernel declined a window");
             }
         });
         true
@@ -1279,6 +1306,7 @@ pub(crate) mod lattice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quant::dot_row_q8_act_multi;
     use crate::quant::GgmlType;
     use half::f16;
 

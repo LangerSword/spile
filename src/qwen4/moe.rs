@@ -1359,10 +1359,13 @@ impl Groups {
 /// chunk 64 keeps the per-window loop.
 ///
 /// `SPILE_MOE_FLAT=1` forces the flat pass at any chunk. It is **opt-in
-/// only**: with it as the default at chunk 256 the sampled token differed from
-/// the windowed path (last id 510 vs 71 across chunks 256+255, and 13 for a
-/// single 511-token chunk), so flat is not bit-exact there yet and the
-/// default stays the per-window loop.
+/// only**: the pass is bit-exact to the per-window loop (the chunk-256 divergence
+/// that last kept it off was `grouped_flat` reading
+/// [`Qt::matmul_groups_acts_rowmajor`]'s row-major blocks as if they were
+/// member-major -- see `flat_pass_is_bit_exact_to_the_windowed_reference`), but
+/// it still loses at chunk 64 on memory traffic, so the default stays the
+/// per-window loop until the flat pass is shown faster at the serve's chunk on
+/// the target box.
 fn flat_enabled(_tokens: usize) -> bool {
     matches!(std::env::var("SPILE_MOE_FLAT").as_deref(), Ok("1"))
 }
@@ -1377,9 +1380,15 @@ fn flat_enabled(_tokens: usize) -> bool {
 /// order, so the chunk's rows are bit-identical to [`grouped_windows`] (and
 /// therefore to the per-token path).
 ///
-/// Buffers are member-major (`member * width`), which is what the flat kernel
-/// writes and what `down` reads, so the only layout change against the
-/// per-window loop is the missing transposes -- no value moves.
+/// The one layout difference against the per-window loop is the missing
+/// transpose, and it is not free: the flat kernel keeps each group's block
+/// **row-major** (`[row r][member j]` at `r * n + j`, the buffer it would
+/// transpose out of), while the per-window call hands back token-major
+/// (`[member][row]`). So a member's `f` activated values sit at a stride of
+/// the group's member count inside its block, not contiguously, and both the
+/// `down` activation quantization and the routed scatter read them with that
+/// stride. The dots are untouched -- same rows, same activations, same order --
+/// so the values match the windowed path bit for bit.
 fn grouped_flat(
     cfg: &Qwen4Config,
     w: &Moe,
@@ -1396,13 +1405,33 @@ fn grouped_flat(
     if total == 0 {
         return;
     }
+    // The experts that drew at least one token, in kernel order, with the
+    // member count each block holds. `matmul_groups_acts_rowmajor` skips an
+    // empty group without consuming output, so the blocks are laid out in
+    // exactly this order.
+    let live: Vec<(usize, usize)> = (0..cfg.n_experts)
+        .map(|e| (e, groups.start[e + 1] - groups.start[e]))
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    // Block offset of each expert's `f * n` gate/up block and `hidden * n`
+    // down block inside the flat output buffers.
+    let (mut gbase, mut dbase) = (vec![0usize; cfg.n_experts], vec![0usize; cfg.n_experts]);
+    let (mut goff, mut doff) = (0usize, 0usize);
+    for &(e, n) in &live {
+        gbase[e] = goff;
+        goff += f * n;
+        dbase[e] = doff;
+        doff += hidden * n;
+    }
+    debug_assert_eq!((goff, doff), (f * total, hidden * total));
+
     // `gate`/`up` windows: the expert's `f` rows against its token list.
-    let windows: Vec<ActGroup<'_>> = (0..cfg.n_experts)
-        .filter(|&e| groups.start[e + 1] > groups.start[e])
-        .map(|e| ActGroup {
+    let windows: Vec<ActGroup<'_>> = live
+        .iter()
+        .map(|&(e, n)| ActGroup {
             start: e * f,
             rows: f,
-            order: &groups.token[groups.start[e]..groups.start[e + 1]],
+            order: &groups.token[groups.start[e]..groups.start[e] + n],
         })
         .collect();
 
@@ -1418,24 +1447,50 @@ fn grouped_flat(
             .matmul_groups_acts_rowmajor(&windows, xs_acts, &mut up),
         "up_exps has no multi-activation kernel"
     );
+    // `silu(gate) * up` is elementwise and both buffers share the block layout,
+    // so the fused activation stays in place -- the same product the per-window
+    // loop forms on its token-major `act`.
     gate.par_iter_mut()
         .zip(up.par_iter())
         .for_each(|(g, u)| *g = silu(*g) * *u);
+    drop(up);
+
+    // Member index -> its expert, so a member's column in its expert's block is
+    // `member - groups.start[expert]`. Members are contiguous per expert, so
+    // walking `live` in order names them by index.
+    let member_expert: Vec<usize> = live
+        .iter()
+        .flat_map(|&(e, n)| std::iter::repeat_n(e, n))
+        .collect();
+    debug_assert_eq!(member_expert.len(), total);
 
     // `down` windows: the expert's `hidden` rows against its members' activated
-    // rows, each quantized once (the per-window loop quantizes the same rows
-    // inside each window's own call).
-    let members: Vec<usize> = (0..total).collect();
+    // rows, each gathered out of its strided block column and quantized once
+    // (the per-window loop quantizes the same rows token-major inside each
+    // window's own call).
     let down_acts: Vec<Q8Act> = (0..total)
         .into_par_iter()
-        .map(|i| Q8Act::quantize(&gate[i * f..(i + 1) * f]))
+        .map_init(
+            || vec![0.0f32; f],
+            |act, i| {
+                let e = member_expert[i];
+                let n = groups.start[e + 1] - groups.start[e];
+                let base = gbase[e] + (i - groups.start[e]);
+                for (r, v) in act.iter_mut().enumerate() {
+                    *v = gate[base + r * n];
+                }
+                Q8Act::quantize(act)
+            },
+        )
         .collect();
-    let dwindows: Vec<ActGroup<'_>> = (0..cfg.n_experts)
-        .filter(|&e| groups.start[e + 1] > groups.start[e])
-        .map(|e| ActGroup {
+
+    let members: Vec<usize> = (0..total).collect();
+    let dwindows: Vec<ActGroup<'_>> = live
+        .iter()
+        .map(|&(e, n)| ActGroup {
             start: e * hidden,
             rows: hidden,
-            order: &members[groups.start[e]..groups.start[e + 1]],
+            order: &members[groups.start[e]..groups.start[e] + n],
         })
         .collect();
     let mut down = vec![0.0f32; hidden * total];
@@ -1445,8 +1500,9 @@ fn grouped_flat(
         "down_exps has no multi-activation kernel"
     );
 
-    // `prod[(t * k + slot) * hidden]` = weight * the member's down output, so
-    // every token can be summed in route order below.
+    // `prod[(t * k + slot) * hidden]` = weight * the member's down output, read
+    // out of the block's strided column, so every token can be summed in route
+    // order below.
     let mut prod = vec![0.0f32; tokens * k * hidden];
     prod.par_chunks_mut(hidden)
         .enumerate()
@@ -1455,10 +1511,12 @@ fn grouped_flat(
                 Some(&i) if i != u32::MAX => i as usize,
                 _ => return,
             };
+            let e = member_expert[i];
+            let n = groups.start[e + 1] - groups.start[e];
+            let base = dbase[e] + (i - groups.start[e]);
             let weight = groups.weight[i];
-            let d = &down[i * hidden..(i + 1) * hidden];
-            for (a, v) in p.iter_mut().zip(d) {
-                *a = weight * v;
+            for (r, a) in p.iter_mut().enumerate() {
+                *a = weight * down[base + r * n];
             }
         });
 
@@ -2077,6 +2135,146 @@ mod tests {
                         "{ty:?} budget {budget} element {i}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `grouped_windows`' hoisted per-expert loop, spelled out against the raw
+    /// row bytes: one integer dot per `(row, member)`, gate/up against the
+    /// chunk's activation for that member's token, `down` against the member's
+    /// own quantized `silu(gate) * up` row, and the routed sum in route order.
+    ///
+    /// This is the documented windowed semantics (token-major per expert,
+    /// contiguous member rows) without any env knob, so it pins the flat pass's
+    /// block layout even when `SPILE_QUANT_ACT` is off -- that flag is what
+    /// makes `grouped_windows` take the same integer branch.
+    fn windowed_reference(
+        c: &Qwen4Config,
+        w: &Moe,
+        xs: &[f32],
+        tokens: usize,
+        picks: &[Vec<(usize, f32)>],
+        groups: &Groups,
+    ) -> Vec<f32> {
+        let (hidden, f) = (c.hidden, c.ffn_expert);
+        let k = c.n_experts_used.min(c.n_experts);
+        let nx = GgmlType::Q8_0.n_bytes_for(hidden).unwrap();
+        let nf = GgmlType::Q8_0.n_bytes_for(f).unwrap();
+        let dot = |data: &[u8], row: usize, nb: usize, act: &Q8Act| -> f32 {
+            dot_row_q8_act(GgmlType::Q8_0, &data[row * nb..(row + 1) * nb], act)
+                .expect("Q8_0 has an integer activation kernel")
+        };
+        let xs_acts: Vec<Q8Act> = (0..tokens)
+            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+            .collect();
+        let mut prod = vec![0.0f32; tokens * k * hidden];
+        for e in 0..c.n_experts {
+            let (lo, hi) = (groups.start[e], groups.start[e + 1]);
+            for i in lo..hi {
+                let token = groups.token[i];
+                let act = &xs_acts[token];
+                let mut actv = vec![0.0f32; f];
+                for (r, v) in actv.iter_mut().enumerate() {
+                    let g = dot(w.gate_exps.data(), e * f + r, nx, act);
+                    let u = dot(w.up_exps.data(), e * f + r, nx, act);
+                    *v = silu(g) * u;
+                }
+                let actq = Q8Act::quantize(&actv);
+                let base = (token * k + groups.slot[i] as usize) * hidden;
+                let weight = groups.weight[i];
+                for r in 0..hidden {
+                    prod[base + r] = weight * dot(w.down_exps.data(), e * hidden + r, nf, &actq);
+                }
+            }
+        }
+        let mut out = vec![0.0f32; tokens * hidden];
+        let mut acc = vec![0.0f32; hidden];
+        for (t, row) in out.chunks_exact_mut(hidden).enumerate() {
+            acc.iter_mut().for_each(|a| *a = 0.0);
+            for slot in 0..picks[t].len().min(k) {
+                let base = (t * k + slot) * hidden;
+                for (a, p) in acc.iter_mut().zip(&prod[base..base + hidden]) {
+                    *a += p;
+                }
+            }
+            for (o, a) in row.iter_mut().zip(acc.iter()) {
+                *o += a;
+            }
+        }
+        out
+    }
+
+    /// The flat pass must be bit-exact to the windowed one on a realistic
+    /// multi-expert chunk.
+    ///
+    /// `grouped_flat` reads `matmul_groups_acts_rowmajor`'s output blocks
+    /// directly, and those are row-major *inside each group's block*
+    /// (`[row r][member j]` at `r * n + j`), while the per-window loop reads
+    /// the token-major transpose. Consuming a block as if it were member-major
+    /// permutes every member's activation and no assertion fires -- that is how
+    /// flat drifted from the windowed path at chunk 256+ while still producing
+    /// finite numbers -- so this test pins the layout: 40 tokens routed to
+    /// three of eight experts (about fifteen members per expert, so `n` is
+    /// neither 1 nor `ffn_expert`) against a per-window reference, bit for bit.
+    #[test]
+    fn flat_pass_is_bit_exact_to_the_windowed_reference() {
+        if !multi_q8_act_supported(GgmlType::Q8_0) {
+            return;
+        }
+        // Q8_0 rows are whole 32-value blocks: 128 = 4 blocks, 96 = 3.
+        let (hidden, f, n_experts, n_used, tokens) = (128, 96, 8, 3, 40);
+        let c = cfg(hidden, n_experts, n_used, f, f);
+        let w = moe_of(GgmlType::Q8_0, hidden, n_experts, f);
+        let xs: Vec<f32> = (0..tokens)
+            .flat_map(|t| ramp(hidden, 0.1 + (t % 5) as f32 * 0.037))
+            .collect();
+        // Overlapping picks (experts repeat across tokens, no token picks the
+        // same expert twice) with distinct weights.
+        let picks: Vec<Vec<(usize, f32)>> = (0..tokens)
+            .map(|t| {
+                (0..n_used)
+                    .map(|s| ((t * 3 + s * 5 + t / 7) % n_experts, 0.5 / (s as f32 + 1.0)))
+                    .collect()
+            })
+            .collect();
+        let groups = Groups::build(&picks, n_experts, n_used);
+        assert!(
+            groups.token.len() > 2 * n_experts,
+            "the chunk must draw multi-member groups, got {} members",
+            groups.token.len()
+        );
+
+        let xs_acts: Vec<Q8Act> = (0..tokens)
+            .map(|t| Q8Act::quantize(&xs[t * hidden..(t + 1) * hidden]))
+            .collect();
+        let mut flat = vec![0.0f32; tokens * hidden];
+        grouped_flat(&c, &w, tokens, &picks, &groups, &xs_acts, &mut flat);
+        assert!(
+            flat.iter().any(|v| *v != 0.0),
+            "the chunk must produce a non-zero routed branch"
+        );
+
+        let want = windowed_reference(&c, &w, &xs, tokens, &picks, &groups);
+        for (i, (a, b)) in flat.iter().zip(&want).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "element {i}: flat {a} vs windowed {b}"
+            );
+        }
+
+        // ... and against `grouped_windows` itself where it takes the same
+        // integer branch (it branches on `SPILE_QUANT_ACT`, which this test
+        // cannot set for a runner that already read it).
+        if w.gate_exps.wants_quant_act() && w.down_exps.wants_quant_act() {
+            let mut windows = vec![0.0f32; tokens * hidden];
+            grouped_windows(&c, &w, &xs, tokens, &picks, &groups, &mut windows);
+            for (i, (a, b)) in flat.iter().zip(&windows).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "element {i}: flat {a} vs windows {b}"
+                );
             }
         }
     }

@@ -1689,11 +1689,126 @@ pub fn multi_f32_supported(ty: GgmlType) -> bool {
     }
 }
 
+/// A resolved multi-activation row kernel: the type/lane decision made once, so
+/// a window that dots thousands of rows does not re-resolve it per row (the
+/// AVX-512 choice reads `SPILE_MULTI_AVX512`, and `std::env::var` allocates and
+/// takes the environment lock -- measurable when paid once per row).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MultiActKernel {
+    #[cfg(target_arch = "x86_64")]
+    Q8Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Iq4Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Iq3Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Q8Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Iq3Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Iq4Avx2,
+    /// Placeholder so the enum exists on non-x86 targets.
+    #[cfg(not(target_arch = "x86_64"))]
+    None,
+}
+
+/// Resolve the multi-activation kernel for `ty` on this host, once per window.
+/// `None` = no kernel, keep the per-token loop.
+pub fn multi_act_kernel(ty: GgmlType) -> Option<MultiActKernel> {
+    if !multi_q8_act_supported(ty) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let wide = multi_avx512_q8_act(ty);
+        let forced = multi_avx512_forced();
+        Some(match ty {
+            GgmlType::Q8_0 if wide => MultiActKernel::Q8Avx512,
+            GgmlType::IQ4_XS if wide => MultiActKernel::Iq4Avx512,
+            GgmlType::IQ3_XXS if forced => MultiActKernel::Iq3Avx512,
+            GgmlType::Q8_0 => MultiActKernel::Q8Avx2,
+            GgmlType::IQ3_XXS => MultiActKernel::Iq3Avx2,
+            GgmlType::IQ4_XS => MultiActKernel::Iq4Avx2,
+            _ => return None,
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ty;
+        None
+    }
+}
+
+/// [`dot_row_q8_act_multi`] with the kernel already resolved and no per-row
+/// shape validation (the caller's window asserts cover it).
+///
+/// The dots and their float order are the kernel's own, so a value written here
+/// is bit-identical to the safe entry.
+///
+/// # Panics (debug only)
+/// Debug builds assert the shapes the safe entry would have returned `false`
+/// for; release builds trust the caller.
+pub fn dot_row_q8_act_multi_k(k: MultiActKernel, row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    #[cfg(debug_assertions)]
+    {
+        let (be, bb) = multi_act_kernel_block(k);
+        assert!(!out.is_empty(), "multi dot needs at least one activation");
+        assert!(
+            row.len().is_multiple_of(bb) && row.len() / bb * be > 0,
+            "multi dot row is not a whole number of blocks"
+        );
+        for t in 0..out.len() {
+            assert_eq!(
+                sel.get(t).len(),
+                row.len() / bb * be,
+                "activation width does not match the weight row"
+            );
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        match k {
+            MultiActKernel::Q8Avx512 => multi_q8_act_q8_0_avx512(row, sel, out),
+            MultiActKernel::Iq4Avx512 => multi_q8_act_iq4_xs_avx512(row, sel, out),
+            MultiActKernel::Iq3Avx512 => multi_q8_act_iq3_xxs_avx512(row, sel, out),
+            MultiActKernel::Q8Avx2 => multi_q8_act_q8_0(row, sel, out),
+            MultiActKernel::Iq3Avx2 => multi_q8_act_iq3_xxs(row, sel, out),
+            MultiActKernel::Iq4Avx2 => multi_q8_act_iq4_xs(row, sel, out),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (k, row, sel, out);
+    }
+}
+
+/// Block (elements, bytes) of the type a resolved kernel encodes: Q8_0 = 34,
+/// IQ3_XXS = 98, IQ4_XS = 50. Only used to keep the debug asserts honest.
+#[cfg(debug_assertions)]
+fn multi_act_kernel_block(k: MultiActKernel) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match k {
+            MultiActKernel::Q8Avx512 | MultiActKernel::Q8Avx2 => GgmlType::Q8_0.block(),
+            MultiActKernel::Iq3Avx512 | MultiActKernel::Iq3Avx2 => GgmlType::IQ3_XXS.block(),
+            MultiActKernel::Iq4Avx512 | MultiActKernel::Iq4Avx2 => GgmlType::IQ4_XS.block(),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = k;
+        (0, 1)
+    }
+}
+
 /// Dot one weight row of type `ty` against every activation in `sel`,
 /// writing `out[t]` in the activations' order.
 ///
 /// Returns `false` (leaving `out` untouched) when the type has no multi kernel
 /// or the shapes disagree, so a caller keeps its per-token loop as fallback.
+/// A caller that dots many rows of one window should resolve the kernel once
+/// with [`multi_act_kernel`] and then call [`dot_row_q8_act_multi_k`], which is
+/// this function minus the per-row validation and env resolution.
 pub fn dot_row_q8_act_multi(ty: GgmlType, row: &[u8], sel: ActSel<'_>, out: &mut [f32]) -> bool {
     let (be, bb) = ty.block();
     let ntok = out.len();
@@ -1709,22 +1824,10 @@ pub fn dot_row_q8_act_multi(ty: GgmlType, row: &[u8], sel: ActSel<'_>, out: &mut
             return false;
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let wide = multi_avx512_q8_act(ty);
-        let forced = multi_avx512_forced();
-        match ty {
-            GgmlType::Q8_0 if wide => multi_q8_act_q8_0_avx512(row, sel, out),
-            GgmlType::IQ4_XS if wide => multi_q8_act_iq4_xs_avx512(row, sel, out),
-            GgmlType::IQ3_XXS if forced => multi_q8_act_iq3_xxs_avx512(row, sel, out),
-            GgmlType::Q8_0 => multi_q8_act_q8_0(row, sel, out),
-            GgmlType::IQ3_XXS => multi_q8_act_iq3_xxs(row, sel, out),
-            GgmlType::IQ4_XS => multi_q8_act_iq4_xs(row, sel, out),
-            _ => return false,
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (sel, out);
+    let Some(k) = multi_act_kernel(ty) else {
+        return false;
+    };
+    dot_row_q8_act_multi_k(k, row, sel, out);
     true
 }
 
@@ -2319,7 +2422,13 @@ fn multi_avx512_enabled() -> bool {
 /// the ones the tables below leave off because they measured slower here.
 #[cfg(target_arch = "x86_64")]
 fn multi_avx512_forced() -> bool {
-    multi_avx512_enabled() && std::env::var("SPILE_MULTI_AVX512").is_ok_and(|v| v == "all")
+    // Cached: this is asked once per weight row by the safe multi entry, and
+    // `std::env::var` allocates under the environment lock.
+    use std::sync::OnceLock;
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        multi_avx512_enabled() && std::env::var("SPILE_MULTI_AVX512").is_ok_and(|v| v == "all")
+    })
 }
 
 /// Which types take the 512-bit q8-activation kernel.
