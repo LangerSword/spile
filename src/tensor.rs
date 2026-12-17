@@ -1000,6 +1000,13 @@ impl Qt {
 fn row_pair_on() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
+    // Off by default: the pair bodies are bit-exact (`row_pair_kernels_match_
+    // single_row_bits`), but measured on the target box at 6 threads over the
+    // attn projection shape (12288x2048x256, shared act set) they *lose* --
+    // Q8_0 127.2 -> 113.1, Q6_K 124.0 -> 97.7, Q5_K 81.7 -> 74.3 GMAC/s -- so
+    // the shape is not activation-traffic-bound there and the halved token
+    // tile's doubled weight decode costs more than the saved activation loads
+    // (see evidence.md, wave 49 lane B). `SPILE_ROW_PAIR=1` re-enables them.
     *ON.get_or_init(|| std::env::var("SPILE_ROW_PAIR").as_deref() == Ok("1"))
 }
 
@@ -1997,7 +2004,13 @@ mod tests {
             }
             let mut seed = 0xfeed_face_1234_5678_u64;
             let mut checked = 0;
-            for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+            for ty in [
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ4_XS,
+                GgmlType::Q8_0,
+                GgmlType::Q6_K,
+                GgmlType::Q5_K,
+            ] {
                 let (be, bb) = ty.block();
                 for blocks in [1usize, 2, 5] {
                     let cols = blocks * be;

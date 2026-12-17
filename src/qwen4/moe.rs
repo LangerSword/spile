@@ -27,6 +27,12 @@ use crate::profile;
 // relaxed `Instant::now()` pair per stage, behind a cached env probe; the
 // totals print from an `atexit` hook, so `serve` and `qwen4` both get a line
 // without touching `main.rs`.
+//
+// Read `sum` against `wall` *and* against the arm counts: the flat arm stamps
+// every stage, the per-window arm (`grouped_windows`) stamps none, so a bank
+// that mixes them looks half unstamped and hides the arm that is actually slow.
+// A 255-row tail chunk doing exactly that is what [`FLAT_MIN_TOKENS`] now
+// covers: 18.4 ms per chunk-layer, 40 layers of a 512-token prefill.
 // ---------------------------------------------------------------------------
 
 mod sprof {
@@ -52,10 +58,22 @@ mod sprof {
     pub const DOWN: usize = 7;
     /// The per-token weighted read + route-order accumulate onto `out`.
     pub const SCATTER: usize = 8;
-    pub const N: usize = 9;
+    /// Wall clock of the whole `grouped_flat` call (bank 0 only). `routed`'s
+    /// `wall` minus this and the four caller stages says how much of a
+    /// chunk-layer ran outside the flat pass at all.
+    pub const FLAT: usize = 9;
+    /// `members` / `dwindows` construction between the `act_q` and `down` stamps.
+    pub const DPREP: usize = 10;
+    /// `flat_buffers_put` (moving the three projection buffers back into the
+    /// thread-local).
+    pub const PUT: usize = 11;
+    /// `flat_enabled` probe + the kernel-support checks in `grouped_routed`.
+    pub const PREP: usize = 12;
+    pub const N: usize = 13;
 
     pub static NAMES: [&str; N] = [
-        "groups", "cache", "xs_q", "layout", "gate", "up", "act_q", "down", "scatter",
+        "groups", "cache", "xs_q", "layout", "gate", "up", "act_q", "down", "scatter", "flat",
+        "dprep", "put", "prep",
     ];
     /// Two banks of the same stages, because the routed pass has two shapes and
     /// averaging them together is what made the wave-45 readout ambiguous: `0`
@@ -73,6 +91,11 @@ mod sprof {
     pub static CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     /// Wall-clock nanoseconds around the whole routed call, per bank.
     pub static WALL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// Fastest and slowest single routed call, per bank: an average that hides
+    /// a one-off cost (first-touch of a buffer, a page-fault storm) reads as
+    /// steady overhead without these.
+    pub static WALL_MIN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+    pub static WALL_MAX: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static ON: OnceLock<bool> = OnceLock::new();
 
     pub fn on() -> bool {
@@ -89,11 +112,26 @@ mod sprof {
         })
     }
 
+    /// Fresh `Instant` when the profile is on; `None` (a branch, no clock read)
+    /// when it is off, so every call site stays free in a normal build.
     pub fn stamp() -> Option<Instant> {
         if on() {
             Some(Instant::now())
         } else {
             None
+        }
+    }
+
+    /// How many of bank 0's calls ran the flat pass (`0`) and the per-window
+    /// loop (`1`). The two are not the same shape: the flat arm stamps every
+    /// stage, the window arm stamps none, so "sum against wall" is only
+    /// readable next to this split -- a 255-row tail chunk used to fall back to
+    /// the window arm and made the whole bank look half unstamped.
+    pub static ARMS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    pub fn arm(flat: bool) {
+        if on() {
+            ARMS[usize::from(!flat)].fetch_add(1, Relaxed);
         }
     }
 
@@ -113,8 +151,11 @@ mod sprof {
     /// printout can show what the stamps do not cover.
     pub fn wall(bank: usize, t0: Option<Instant>) {
         if let Some(t0) = t0 {
-            WALL[bank].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            let ns = t0.elapsed().as_nanos() as u64;
+            WALL[bank].fetch_add(ns, Relaxed);
             CALLS[bank].fetch_add(1, Relaxed);
+            WALL_MIN[bank].fetch_min(ns, Relaxed);
+            WALL_MAX[bank].fetch_max(ns, Relaxed);
         }
     }
 
@@ -128,12 +169,27 @@ mod sprof {
             let mut total = 0f64;
             for (i, name) in NAMES.iter().enumerate() {
                 let ms = NS[bank][i].load(Relaxed) as f64 / 1e6 / calls as f64;
-                total += ms;
+                // `flat` brackets `layout`/`gate`/`up`/`act_q`/`dprep`/`down`/
+                // `scatter`/`put`, so counting it too would double the sum.
+                if i != FLAT {
+                    total += ms;
+                }
                 line.push_str(&format!("{name} {ms:.2} | "));
             }
             let wall = WALL[bank].load(Relaxed) as f64 / 1e6 / calls as f64;
+            let arms = if bank == 0 {
+                format!(
+                    " ({} flat / {} windows calls)",
+                    ARMS[0].load(Relaxed),
+                    ARMS[1].load(Relaxed)
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "moe sub-stage profile [{label}]: {calls} calls, ms per call: {line}sum {total:.2} | wall {wall:.2} | unstamped {:.2}",
+                "moe sub-stage profile [{label}]: {calls} calls{arms}, ms per call: {line}sum {total:.2} | wall {wall:.2} (min {:.2} max {:.2}) | unstamped {:.2}",
+                WALL_MIN[bank].load(Relaxed) as f64 / 1e6,
+                WALL_MAX[bank].load(Relaxed) as f64 / 1e6,
                 (wall - total).max(0.0)
             );
         }
@@ -1604,6 +1660,7 @@ fn grouped_routed(
 
     // The flat pass needs an integer activation kernel for all three families;
     // anything else keeps the per-window loop (which decides per window).
+    let t = stamp();
     let flat = flat_enabled(tokens)
         && w.gate_exps.wants_quant_act()
         && w.up_exps.wants_quant_act()
@@ -1611,6 +1668,8 @@ fn grouped_routed(
         && multi_q8_act_supported(w.gate_exps.ty())
         && multi_q8_act_supported(w.up_exps.ty())
         && multi_q8_act_supported(w.down_exps.ty());
+    lap(t, sprof::PREP);
+    sprof::arm(flat);
     if flat {
         // Under `SPILE_QUANT_ACT` every expert dots the *same* gathered rows
         // for gate and up, so the chunk's activation quantization is done once
@@ -1627,7 +1686,8 @@ fn grouped_routed(
     }
     // The wall clock of the whole routed pass, the same span `moe.routed`
     // wraps in `block`: `sum` (the stamps) against `wall` is what says whether
-    // the stamps cover the pass or the number is hiding unattributed work.
+    // the stamps cover the pass or the number is hiding unattributed work --
+    // read next to the arm counts, because the per-window arm stamps nothing.
     wall(0, t_all);
 }
 
@@ -1734,7 +1794,20 @@ fn flat_enabled(tokens: usize) -> bool {
 }
 
 /// Chunk rows from which the flat pass beats the per-window loop.
-const FLAT_MIN_TOKENS: usize = 256;
+///
+/// Both arms are bit-identical, so this is purely a throughput choice, and it
+/// must not jump a cliff just under the default chunk: a 512-token prefill
+/// hands `prefill_tokens` 511 rows, so its second chunk is 255 and every layer
+/// of that chunk used to fall back to the per-window loop. Measured on the
+/// 3050 (qact, `SPILE_MOE_PROFILE` wall per chunk-layer): 93.1 ms flat at 256
+/// rows versus 111.5 ms windows at 255, i.e. 18.4 ms per chunk-layer and
+/// `moe.routed` 14.5 against 16.0 ms/token for a 512-token prefill (interleaved
+/// old/new e2e: 16.49 -> 13.84, 15.23 -> 13.96). The crossover sits between 64
+/// rows, where the flat pass is ~50% slower (see [`flat_enabled`]), and 128
+/// rows, where it wins (51.7 against 59.3 ms per chunk-layer; 192 is 63.6
+/// against 74.5). 128 therefore covers every partial tail chunk of a chunk-256
+/// prefill while a short prompt keeps the per-window loop.
+const FLAT_MIN_TOKENS: usize = 128;
 
 /// The grouped routed pass as one parallel region per family.
 ///
@@ -1772,6 +1845,7 @@ fn grouped_flat(
     if total == 0 {
         return;
     }
+    let t_flat = stamp();
     // The experts that drew at least one token, in kernel order, with the
     // member count each block holds. `matmul_groups_acts_rowmajor` skips an
     // empty group without consuming output, so the blocks are laid out in
@@ -1856,6 +1930,7 @@ fn grouped_flat(
         .collect();
     lap(t, sprof::ACT_Q);
 
+    let t = stamp();
     let members: Vec<usize> = (0..total).collect();
     let dwindows: Vec<ActGroup<'_>> = live
         .iter()
@@ -1865,6 +1940,7 @@ fn grouped_flat(
             order: &members[groups.start[e]..groups.start[e] + n],
         })
         .collect();
+    lap(t, sprof::DPREP);
     let t = stamp();
     down.resize(hidden * total + hidden, 0.0);
     // The trailing row stands in for a pick that named an expert the model does
@@ -1912,7 +1988,10 @@ fn grouped_flat(
         },
     );
     lap(t, sprof::SCATTER);
+    let t = stamp();
     flat_buffers_put(gate, up, down);
+    lap(t, sprof::PUT);
+    lap(t_flat, sprof::FLAT);
 }
 
 /// The flat pass' three projection buffers, reused across layer-chunks.

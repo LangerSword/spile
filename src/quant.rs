@@ -2311,7 +2311,15 @@ unsafe fn multi_q8_act_q5_k(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
 pub fn multi_act_rowpair_supported(k: MultiActKernel) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        matches!(k, MultiActKernel::Iq3Avx2 | MultiActKernel::Iq4Avx2)
+        matches!(
+            k,
+            MultiActKernel::Iq3Avx2
+                | MultiActKernel::Iq4Avx2
+                | MultiActKernel::Q8Avx2
+                | MultiActKernel::Q8Avx512
+                | MultiActKernel::Q6KAvx2
+                | MultiActKernel::Q5KAvx2
+        )
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -2365,6 +2373,10 @@ pub fn dot_row_pair_q8_act_multi_k(
         match k {
             MultiActKernel::Iq3Avx2 => multi_q8_act_iq3_xxs_rowpair(row0, row1, sel, out0, out1),
             MultiActKernel::Iq4Avx2 => multi_q8_act_iq4_xs_rowpair(row0, row1, sel, out0, out1),
+            MultiActKernel::Q8Avx512 => multi_q8_act_q8_0_pair_avx512(row0, row1, sel, out0, out1),
+            MultiActKernel::Q8Avx2 => multi_q8_act_q8_0_pair(row0, row1, sel, out0, out1),
+            MultiActKernel::Q6KAvx2 => multi_q8_act_q6_k_pair(row0, row1, sel, out0, out1),
+            MultiActKernel::Q5KAvx2 => multi_q8_act_q5_k_pair(row0, row1, sel, out0, out1),
             other => {
                 dot_row_q8_act_multi_k(other, row0, sel, out0);
                 dot_row_q8_act_multi_k(other, row1, sel, out1);
@@ -2575,6 +2587,466 @@ unsafe fn multi_q8_act_iq4_xs_rowpair(
         for t in 0..tile {
             out0[lo + t] = hsum_ps(acc0[t]);
             out1[lo + t] = hsum_ps(acc1[t]);
+        }
+        lo = hi;
+    }
+}
+
+/// Tokens per tile in the AVX2 two-row K-quant/Q8_0 kernels: half
+/// [`MULTI_TILE`], because a pair holds `2 rows * tile * 2` parity accumulators
+/// (`8` `__m256`) and the two rows' decoded weight operands beside them.
+pub const MULTI_TILE_KPAIR: usize = 2;
+
+/// Q8_0: two rows against every activation in `sel`, one tile of
+/// [`MULTI_TILE_KPAIR`] tokens per pass. The activation bytes of a token are
+/// loaded once and dotted against both rows, which halves the shared activation
+/// read traffic of a 6-thread prefill (each row keeps its own `acc0`/`acc1`
+/// parity chain over ascending blocks, exactly as [`multi_q8_act_q8_0`] does),
+/// so both outputs are bit-identical to two single-row calls.
+///
+/// # Safety
+/// AVX2; both rows the same width, every activation matching it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q8_0_pair(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    o0: &mut [f32],
+    o1: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let (b0, _) = r0.as_chunks::<34>();
+    let (b1, _) = r1.as_chunks::<34>();
+    let n = b0.len().min(b1.len());
+    let ntok = o0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE_KPAIR).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_KPAIR];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_KPAIR];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        // [row][token][parity]
+        let mut acc = [[[_mm256_setzero_ps(); 2]; MULTI_TILE_KPAIR]; 2];
+        let mut b = 0;
+        while b + 1 < n {
+            let (x0, x1) = (&b0[b], &b0[b + 1]);
+            let (y0, y1) = (&b1[b], &b1[b + 1]);
+            let d = [
+                [
+                    f16::from_bits(u16::from_le_bytes([x0[0], x0[1]])).to_f32(),
+                    f16::from_bits(u16::from_le_bytes([x1[0], x1[1]])).to_f32(),
+                ],
+                [
+                    f16::from_bits(u16::from_le_bytes([y0[0], y0[1]])).to_f32(),
+                    f16::from_bits(u16::from_le_bytes([y1[0], y1[1]])).to_f32(),
+                ],
+            ];
+            let w = [
+                [
+                    _mm256_loadu_si256(x0.as_ptr().add(2).cast::<__m256i>()),
+                    _mm256_loadu_si256(x1.as_ptr().add(2).cast::<__m256i>()),
+                ],
+                [
+                    _mm256_loadu_si256(y0.as_ptr().add(2).cast::<__m256i>()),
+                    _mm256_loadu_si256(y1.as_ptr().add(2).cast::<__m256i>()),
+                ],
+            ];
+            for t in 0..tile {
+                // The reuse the pair exists for: two activation loads feed four
+                // maddubs (two rows x two blocks).
+                let xa = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
+                let xb = _mm256_loadu_si256(aq[t].add((b + 1) * 32) as *const __m256i);
+                for r in 0..2 {
+                    for p in 0..2 {
+                        let xv = if p == 0 { xa } else { xb };
+                        let s = _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(
+                                _mm256_abs_epi8(w[r][p]),
+                                _mm256_sign_epi8(xv, w[r][p]),
+                            ),
+                            ones,
+                        );
+                        let k = _mm256_set1_ps(d[r][p] * *ad[t].add(b + p));
+                        acc[r][t][p] =
+                            _mm256_add_ps(acc[r][t][p], _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
+                    }
+                }
+            }
+            b += 2;
+        }
+        if b < n {
+            let (x0, y0) = (&b0[b], &b1[b]);
+            let d0 = f16::from_bits(u16::from_le_bytes([x0[0], x0[1]])).to_f32();
+            let d1 = f16::from_bits(u16::from_le_bytes([y0[0], y0[1]])).to_f32();
+            let w0 = _mm256_loadu_si256(x0.as_ptr().add(2).cast::<__m256i>());
+            let w1 = _mm256_loadu_si256(y0.as_ptr().add(2).cast::<__m256i>());
+            for t in 0..tile {
+                let x = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
+                let s0 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x, w0)),
+                    ones,
+                );
+                let s1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x, w1)),
+                    ones,
+                );
+                let a = *ad[t].add(b);
+                let k0 = _mm256_set1_ps(d0 * a);
+                let k1 = _mm256_set1_ps(d1 * a);
+                acc[0][t][0] =
+                    _mm256_add_ps(acc[0][t][0], _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                acc[1][t][0] =
+                    _mm256_add_ps(acc[1][t][0], _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
+            }
+        }
+        for t in 0..tile {
+            o0[lo + t] = hsum_ps(_mm256_add_ps(acc[0][t][0], acc[0][t][1]));
+            o1[lo + t] = hsum_ps(_mm256_add_ps(acc[1][t][0], acc[1][t][1]));
+        }
+        lo = hi;
+    }
+}
+
+/// Q8_0: two rows against [`MULTI_TILE`] activations, AVX-512 + VNNI.
+///
+/// The 32-register file leaves room for the full token tile *and* a second
+/// weight row: `2 rows * 4 tokens * 2` parity accumulators (`16` `__m256`) sit
+/// beside the two 512-bit weight operands and their absolutes. One 512-bit
+/// activation load per token therefore feeds four `vpdpbusd` (two rows x two
+/// blocks) instead of two, so the activation read traffic of the shared
+/// prefill act set halves without shrinking the token tile -- the weight
+/// bytes are still read once per tile. Per row and token the accumulator
+/// chains are the ones [`multi_q8_act_q8_0_avx512`] keeps, so both outputs are
+/// bit-identical to two single-row calls.
+///
+/// # Safety
+/// AVX512F/BW/VL/VNNI; both rows the same width, every activation matching it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn multi_q8_act_q8_0_pair_avx512(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    o0: &mut [f32],
+    o1: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    let (b0, _) = r0.as_chunks::<34>();
+    let (b1, _) = r1.as_chunks::<34>();
+    let n = b0.len().min(b1.len());
+    let ntok = o0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [[[_mm256_setzero_ps(); 2]; MULTI_TILE]; 2];
+        let mut b = 0;
+        while b + 1 < n {
+            let (x0, x1) = (&b0[b], &b0[b + 1]);
+            let (y0, y1) = (&b1[b], &b1[b + 1]);
+            let d = [
+                [
+                    f16::from_bits(u16::from_le_bytes([x0[0], x0[1]])).to_f32(),
+                    f16::from_bits(u16::from_le_bytes([x1[0], x1[1]])).to_f32(),
+                ],
+                [
+                    f16::from_bits(u16::from_le_bytes([y0[0], y0[1]])).to_f32(),
+                    f16::from_bits(u16::from_le_bytes([y1[0], y1[1]])).to_f32(),
+                ],
+            ];
+            let w = [
+                join512(
+                    _mm256_loadu_si256(x0.as_ptr().add(2).cast::<__m256i>()),
+                    _mm256_loadu_si256(x1.as_ptr().add(2).cast::<__m256i>()),
+                ),
+                join512(
+                    _mm256_loadu_si256(y0.as_ptr().add(2).cast::<__m256i>()),
+                    _mm256_loadu_si256(y1.as_ptr().add(2).cast::<__m256i>()),
+                ),
+            ];
+            let aw = [_mm512_abs_epi8(w[0]), _mm512_abs_epi8(w[1])];
+            for t in 0..tile {
+                let x = _mm512_loadu_si512(aq[t].add(b * 32) as *const __m512i);
+                let a = *ad[t].add(b);
+                let a2 = *ad[t].add(b + 1);
+                for r in 0..2 {
+                    let dots = _mm512_dpbusd_epi32(zero, aw[r], signb(x, w[r]));
+                    let k0 = _mm256_set1_ps(d[r][0] * a);
+                    let k1 = _mm256_set1_ps(d[r][1] * a2);
+                    acc[r][t][0] = _mm256_add_ps(
+                        acc[r][t][0],
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(dots)), k0),
+                    );
+                    acc[r][t][1] = _mm256_add_ps(
+                        acc[r][t][1],
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(hi256(dots)), k1),
+                    );
+                }
+            }
+            b += 2;
+        }
+        if b < n {
+            let (x0, y0) = (&b0[b], &b1[b]);
+            let d0 = f16::from_bits(u16::from_le_bytes([x0[0], x0[1]])).to_f32();
+            let d1 = f16::from_bits(u16::from_le_bytes([y0[0], y0[1]])).to_f32();
+            let w0 = _mm256_loadu_si256(x0.as_ptr().add(2).cast::<__m256i>());
+            let w1 = _mm256_loadu_si256(y0.as_ptr().add(2).cast::<__m256i>());
+            let aw0 = _mm256_abs_epi8(w0);
+            let aw1 = _mm256_abs_epi8(w1);
+            for t in 0..tile {
+                let x = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
+                let s0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw0, signb256(x, w0));
+                let s1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw1, signb256(x, w1));
+                let a = *ad[t].add(b);
+                let k0 = _mm256_set1_ps(d0 * a);
+                let k1 = _mm256_set1_ps(d1 * a);
+                acc[0][t][0] =
+                    _mm256_add_ps(acc[0][t][0], _mm256_mul_ps(_mm256_cvtepi32_ps(s0), k0));
+                acc[1][t][0] =
+                    _mm256_add_ps(acc[1][t][0], _mm256_mul_ps(_mm256_cvtepi32_ps(s1), k1));
+            }
+        }
+        for t in 0..tile {
+            o0[lo + t] = hsum_ps(_mm256_add_ps(acc[0][t][0], acc[0][t][1]));
+            o1[lo + t] = hsum_ps(_mm256_add_ps(acc[1][t][0], acc[1][t][1]));
+        }
+        lo = hi;
+    }
+}
+
+/// Q6_K: two rows against [`MULTI_TILE_KPAIR`] activations.
+///
+/// Mirrors [`multi_q8_act_q6_k`] per row: the block's `ql`/`qh`/`sc` bytes are
+/// decoded once for both rows, then every token's 32 activation bytes are
+/// loaded once and dotted against both rows' group quants (`2` rows x `2`
+/// tokens of parity accumulators = `8` `__m256`), so the shared activation read
+/// traffic halves. Per row and token the accumulator chains, the group order
+/// and the float order are the single-row kernel's, so both outputs are
+/// bit-identical to two [`dot_row_q8_act_multi_k`] calls.
+///
+/// # Safety
+/// AVX2; both rows the same width, every activation matching it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q6_k_pair(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    o0: &mut [f32],
+    o1: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let high2 = _mm256_set1_epi8(0x30);
+    let c32 = _mm256_set1_epi8(32);
+    let (b0, _) = r0.as_chunks::<210>();
+    let (b1, _) = r1.as_chunks::<210>();
+    let n = b0.len().min(b1.len());
+    let ntok = o0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE_KPAIR).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_KPAIR];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_KPAIR];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [[[_mm256_setzero_ps(); 2]; MULTI_TILE_KPAIR]; 2];
+        for b in 0..n {
+            let rows = [&b0[b], &b1[b]];
+            let d = [
+                f16::from_bits(u16::from_le_bytes([rows[0][208], rows[0][209]])).to_f32(),
+                f16::from_bits(u16::from_le_bytes([rows[1][208], rows[1][209]])).to_f32(),
+            ];
+            for nn in 0..2usize {
+                for q in 0..4usize {
+                    // Group quants of both rows for this 32-value group.
+                    let mut qs = [_mm256_setzero_si256(); 2];
+                    let mut kv = [_mm256_setzero_ps(); 2];
+                    for r in 0..2 {
+                        // The high bits live in *this* row's `qh` plane, so every
+                        // row shifts its own word.
+                        let hw = _mm256_loadu_si256(
+                            rows[r].as_ptr().add(128 + nn * 32).cast::<__m256i>(),
+                        );
+                        let hv = match q {
+                            0 => _mm256_and_si256(_mm256_slli_epi16(hw, 4), high2),
+                            1 => _mm256_and_si256(_mm256_slli_epi16(hw, 2), high2),
+                            2 => _mm256_and_si256(hw, high2),
+                            _ => _mm256_and_si256(_mm256_srli_epi16(hw, 2), high2),
+                        };
+                        let ql = rows[r].as_ptr();
+                        let lw =
+                            _mm256_loadu_si256(ql.add(nn * 64 + (q & 1) * 32).cast::<__m256i>());
+                        let nib = if q < 2 {
+                            _mm256_and_si256(lw, low4)
+                        } else {
+                            _mm256_and_si256(_mm256_srli_epi16(lw, 4), low4)
+                        };
+                        let qu = _mm256_or_si256(nib, hv);
+                        qs[r] = _mm256_sub_epi8(qu, c32);
+                        let base = nn * 8 + 2 * q;
+                        let sc = rows[r].as_ptr().add(192);
+                        let k0 = d[r] * (*sc.add(base) as i8) as f32;
+                        let k1 = d[r] * (*sc.add(base + 1) as i8) as f32;
+                        kv[r] = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(_mm_set1_ps(k0)),
+                            _mm_set1_ps(k1),
+                            1,
+                        );
+                    }
+                    let g = b * 8 + nn * 4 + q;
+                    for t in 0..tile {
+                        // One activation load, two rows.
+                        let x = _mm256_loadu_si256(aq[t].add(g * 32) as *const __m256i);
+                        let a = *ad[t].add(g);
+                        for r in 0..2 {
+                            let pairs = _mm256_maddubs_epi16(
+                                _mm256_abs_epi8(qs[r]),
+                                _mm256_sign_epi8(x, qs[r]),
+                            );
+                            let s = _mm256_madd_epi16(pairs, ones);
+                            let k = _mm256_mul_ps(kv[r], _mm256_set1_ps(a));
+                            let term = _mm256_mul_ps(_mm256_cvtepi32_ps(s), k);
+                            acc[r][t][q & 1] = _mm256_add_ps(acc[r][t][q & 1], term);
+                        }
+                    }
+                }
+            }
+        }
+        for t in 0..tile {
+            o0[lo + t] = hsum_ps(_mm256_add_ps(acc[0][t][0], acc[0][t][1]));
+            o1[lo + t] = hsum_ps(_mm256_add_ps(acc[1][t][0], acc[1][t][1]));
+        }
+        lo = hi;
+    }
+}
+
+/// Q5_K: two rows against [`MULTI_TILE_KPAIR`] activations.
+///
+/// Mirrors [`multi_q8_act_q5_k`] per row: a 64-value group's high-bit plane,
+/// six-bit scale/min pair and low nibbles are decoded once for both rows, then
+/// each token's activation bytes are loaded once and used for both rows'
+/// `sq` term *and* the (row-independent) `sx` sum. So the shared activation
+/// read traffic halves and one `maddubs(ones, x)` serves two rows. Per row and
+/// token the accumulator chains and float order are the single-row kernel's
+/// (`term = sq*(d*sc*a) - sx*(dmin*m*a)`, parity by `qi`), so both outputs are
+/// bit-identical to two [`dot_row_q8_act_multi_k`] calls.
+///
+/// # Safety
+/// AVX2; both rows the same width, every activation matching it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q5_k_pair(
+    r0: &[u8],
+    r1: &[u8],
+    sel: ActSel<'_>,
+    o0: &mut [f32],
+    o1: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let c16 = _mm256_set1_epi8(16);
+    let (b0, _) = r0.as_chunks::<176>();
+    let (b1, _) = r1.as_chunks::<176>();
+    let n = b0.len().min(b1.len());
+    let ntok = o0.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE_KPAIR).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE_KPAIR];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE_KPAIR];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc = [[[_mm256_setzero_ps(); 2]; MULTI_TILE_KPAIR]; 2];
+        for b in 0..n {
+            let rows = [&b0[b], &b1[b]];
+            let d = [
+                f16::from_bits(u16::from_le_bytes([rows[0][0], rows[0][1]])).to_f32(),
+                f16::from_bits(u16::from_le_bytes([rows[1][0], rows[1][1]])).to_f32(),
+            ];
+            let dmin = [
+                f16::from_bits(u16::from_le_bytes([rows[0][2], rows[0][3]])).to_f32(),
+                f16::from_bits(u16::from_le_bytes([rows[1][2], rows[1][3]])).to_f32(),
+            ];
+            for g in 0..4usize {
+                let mut q = [[_mm256_setzero_si256(); 2]; 2]; // [row][qi]
+                let mut kq = [[0.0f32; 2]; 2];
+                let mut km = [[0.0f32; 2]; 2];
+                for r in 0..2 {
+                    let bit0 = _mm256_set1_epi8((1u8 << (2 * g)) as i8);
+                    let bit1 = _mm256_set1_epi8((2u8 << (2 * g)) as i8);
+                    // The high-bit plane is this row's own `qh`.
+                    let hw = _mm256_loadu_si256(rows[r].as_ptr().add(16).cast::<__m256i>());
+                    let hi0 =
+                        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit0), bit0), c16);
+                    let hi1 =
+                        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit1), bit1), c16);
+                    for qi in 0..2usize {
+                        let scales = &rows[r][4..16];
+                        let (sc, m) = get_scale_min_k4(2 * g + qi, scales);
+                        kq[r][qi] = d[r] * sc as f32;
+                        km[r][qi] = dmin[r] * m as f32;
+                        let ql =
+                            _mm256_loadu_si256(rows[r].as_ptr().add(48 + g * 32).cast::<__m256i>());
+                        q[r][qi] = if qi == 0 {
+                            _mm256_or_si256(_mm256_and_si256(ql, low4), hi0)
+                        } else {
+                            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql, 4), low4), hi1)
+                        };
+                    }
+                }
+                for qi in 0..2usize {
+                    let gi = b * 8 + 2 * g + qi;
+                    for t in 0..tile {
+                        let adg = *ad[t].add(gi);
+                        let x = _mm256_loadu_si256(aq[t].add(gi * 32) as *const __m256i);
+                        // Row-independent: the activation sum feeds both rows.
+                        let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones);
+                        let sxv = _mm256_cvtepi32_ps(sx);
+                        for r in 0..2 {
+                            let sq = _mm256_madd_epi16(_mm256_maddubs_epi16(q[r][qi], x), ones);
+                            let term = _mm256_sub_ps(
+                                _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(sq),
+                                    _mm256_set1_ps(kq[r][qi] * adg),
+                                ),
+                                _mm256_mul_ps(sxv, _mm256_set1_ps(km[r][qi] * adg)),
+                            );
+                            acc[r][t][qi] = _mm256_add_ps(acc[r][t][qi], term);
+                        }
+                    }
+                }
+            }
+        }
+        for t in 0..tile {
+            o0[lo + t] = hsum_ps(_mm256_add_ps(acc[0][t][0], acc[0][t][1]));
+            o1[lo + t] = hsum_ps(_mm256_add_ps(acc[1][t][0], acc[1][t][1]));
         }
         lo = hi;
     }
