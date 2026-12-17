@@ -75,6 +75,14 @@ impl std::fmt::Debug for CudaHead {
 /// Printed once per process: device identity and how long NVRTC took.
 static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Printed once per process when the first resident projection is uploaded.
+///
+/// Separate from [`ANNOUNCED`] on purpose: [`CudaDevice::open`] consumes that
+/// flag to print the device line, so a head placed afterwards never announced
+/// itself and a log with no "CUDA head" line looked like the head had stayed on
+/// the host.
+static HEAD_ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// One CUDA context and one compiled kernel module, shared by every
 /// [`CudaHead`] built from it.
 ///
@@ -204,11 +212,12 @@ impl CudaHead {
             .alloc_zeros::<f32>(rows)
             .map_err(|e| format!("CUDA output: {e}"))?;
 
-        if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if !HEAD_ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
-                "CUDA head: {:?} {rows}x{cols}, {} packed bytes",
+                "CUDA head: {:?} {rows}x{cols}, {} packed bytes ({} MiB resident)",
                 w.ty(),
-                w.data().len()
+                w.data().len(),
+                weights.len() >> 20
             );
         }
 

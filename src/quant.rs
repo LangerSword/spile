@@ -863,6 +863,7 @@ pub fn dot_row_q8_act(ty: GgmlType, row: &[u8], act: &Q8Act) -> Option<f32> {
                 GgmlType::Q8_0 => q8_act_dot_q8_0(row, act),
                 GgmlType::Q6_K => q8_act_dot_q6_k(row, act),
                 GgmlType::Q5_K => q8_act_dot_q5_k(row, act),
+                GgmlType::Q4_K => q8_act_dot_q4_k(row, act),
                 _ => return None,
             }
         });
@@ -1273,6 +1274,65 @@ pub unsafe fn q8_act_dot_q5_k(row: &[u8], act: &Q8Act) -> f32 {
     hsum_ps(_mm256_add_ps(acc0, acc1))
 }
 
+/// Q4_K against a Q8_0 activation: 144 bytes per block, 256 values in eight
+/// 32-value subblocks (`q` in `[0, 15]`, scale `d*sc_g`, min `dmin*m_g`).
+///
+/// Structurally [`q8_act_dot_q5_k`] without the high-bit plane: the two nibble
+/// planes of a 64-value group are subblocks `2g` and `2g+1`, and every subblock
+/// needs the same one-lane-wide correction for its min. Subblocks alternate
+/// between `acc0` and `acc1` by parity and the result is `hsum(acc0 + acc1)`,
+/// so a multi-activation kernel can mirror this chain exactly.
+///
+/// # Safety
+/// The CPU must support AVX2 and `act` must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn q8_act_dot_q4_k(row: &[u8], act: &Q8Act) -> f32 {
+    use std::arch::x86_64::*;
+    let aq = act.quants().as_ptr();
+    let ad = act.scales().as_ptr();
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (blocks, _) = row.as_chunks::<144>();
+    for (b, block) in blocks.iter().enumerate() {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+        let scales = &block[4..16];
+        let qs = block.as_ptr().add(16);
+        for g in 0..4usize {
+            let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+            let ql = _mm256_loadu_si256(qs.add(g * 32).cast::<__m256i>());
+            let q0 = _mm256_and_si256(ql, low4);
+            let q1 = _mm256_and_si256(_mm256_srli_epi16(ql, 4), low4);
+            for (qi, q) in [q0, q1].into_iter().enumerate() {
+                let gi = b * 8 + 2 * g + qi;
+                let adg = *ad.add(gi);
+                let (sc, m) = if qi == 0 { (sc0, m0) } else { (sc1, m1) };
+                let x = _mm256_loadu_si256(aq.add(gi * 32).cast::<__m256i>());
+                // q is 0..15 unsigned and x is signed: `maddubs` takes it
+                // directly, and a pair sums to <= 2*15*127 = 3810.
+                let sq = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones);
+                let kq = _mm256_set1_ps(d * sc as f32 * adg);
+                let km = _mm256_set1_ps(dmin * m as f32 * adg);
+                let term = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(sq), kq),
+                    _mm256_mul_ps(_mm256_cvtepi32_ps(sx), km),
+                );
+                if qi == 0 {
+                    acc0 = _mm256_add_ps(acc0, term);
+                } else {
+                    acc1 = _mm256_add_ps(acc1, term);
+                }
+            }
+        }
+    }
+    hsum_ps(_mm256_add_ps(acc0, acc1))
+}
+
 // ---------------------------------------------------------------------------
 // AVX-512 + VNNI int8 kernels (`SPILE_QUANT_ACT=1` fast path).
 //
@@ -1325,6 +1385,79 @@ fn avx512_q8_act_available() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| avx512_q8_act_hw() && std::env::var("SPILE_AVX512").is_ok_and(|v| v == "1"))
+}
+
+/// The activation half of the [`dpbusd_precharge`] bias trick: a signed `i8`
+/// activation as the *unsigned* operand `x + 128` (one `xor`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn act_biased(x: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    _mm512_xor_si512(x, _mm512_set1_epi8(0x80u8 as i8))
+}
+
+/// `vpdpbusd` multiplies an **unsigned** first operand by a signed second one,
+/// and these rows' weight operands are signed. Biasing the activations by +128
+/// (`xor 0x80`, exact in u8) makes them unsigned, at the price of `128 * Σw`
+/// added to every i32 lane. This is that correction *negated*, ready to be the
+/// accumulator the dot starts from, so the lane sum is exactly `Σ x*w` - the
+/// same i32 `maddubs` + `madd` produce - and it is paid once per weight operand
+/// instead of once per activation (the sign trick's `vpmovb2m` + masked
+/// `vpsubb` had to run per token, because `psignb` has no 512-bit form).
+///
+/// # Safety
+/// AVX512F + BW; `w` is a full 64-byte weight vector (magnitudes <= 127).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dpbusd_precharge(w: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let ones = _mm512_set1_epi16(1);
+    let ones8 = _mm512_set1_epi8(1);
+    // A four-value lane sum of signed weights is <= 508 in magnitude, so the
+    // saturating `maddubs` step is exact here too.
+    let s = _mm512_madd_epi16(_mm512_maddubs_epi16(ones8, w), ones);
+    _mm512_slli_epi32(_mm512_sub_epi32(_mm512_setzero_si512(), s), 7)
+}
+
+/// 256-bit [`dpbusd_precharge`], for a kernel's odd tail block.
+///
+/// # Safety
+/// AVX2 + AVX512VL/VNNI; `w` is a full 32-byte weight vector.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
+unsafe fn dpbusd_precharge256(w: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let s = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, w), ones);
+    _mm256_slli_epi32(_mm256_sub_epi32(_mm256_setzero_si256(), s), 7)
+}
+
+/// The 7-bit IQ3 sign codes as 0xff/0x00 bytes: `(mag ^ mask) - mask` is `-mag`
+/// where the mask is 0xff and `mag` where it is 0x00, which turns a gathered
+/// grid *magnitude* into the signed weight `vpdpbusd` wants, once per group.
+#[cfg(target_arch = "x86_64")]
+const fn iq3_neg_masks() -> [u64; 256] {
+    use crate::iq_tables::KSIGNS_IQ2XS;
+    let mut t = [0u64; 256];
+    let mut c = 0;
+    while c < 256 {
+        let mask = if c < 128 { KSIGNS_IQ2XS[c] } else { 0 };
+        let mut b = [0u8; 8];
+        let mut j = 0;
+        while j < 8 {
+            if (mask >> j) & 1 != 0 {
+                b[j] = 0xff;
+            }
+            j += 1;
+        }
+        t[c] = u64::from_le_bytes(b);
+        c += 1;
+    }
+    t
 }
 
 /// Two 256-bit integer vectors into one 512-bit register (low half, high half).
@@ -1669,7 +1802,12 @@ pub fn multi_q8_act_supported(ty: GgmlType) -> bool {
     {
         matches!(
             ty,
-            GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q6_K | GgmlType::Q5_K
+            GgmlType::Q8_0
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ4_XS
+                | GgmlType::Q6_K
+                | GgmlType::Q5_K
+                | GgmlType::Q4_K
         ) && avx2_available()
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1714,6 +1852,8 @@ pub enum MultiActKernel {
     Q6KAvx2,
     #[cfg(target_arch = "x86_64")]
     Q5KAvx2,
+    #[cfg(target_arch = "x86_64")]
+    Q4KAvx2,
     /// Placeholder so the enum exists on non-x86 targets.
     #[cfg(not(target_arch = "x86_64"))]
     None,
@@ -1738,6 +1878,7 @@ pub fn multi_act_kernel(ty: GgmlType) -> Option<MultiActKernel> {
             GgmlType::IQ4_XS => MultiActKernel::Iq4Avx2,
             GgmlType::Q6_K => MultiActKernel::Q6KAvx2,
             GgmlType::Q5_K => MultiActKernel::Q5KAvx2,
+            GgmlType::Q4_K => MultiActKernel::Q4KAvx2,
             _ => return None,
         })
     }
@@ -1785,6 +1926,7 @@ pub fn dot_row_q8_act_multi_k(k: MultiActKernel, row: &[u8], sel: ActSel<'_>, ou
             MultiActKernel::Iq4Avx2 => multi_q8_act_iq4_xs(row, sel, out),
             MultiActKernel::Q6KAvx2 => multi_q8_act_q6_k(row, sel, out),
             MultiActKernel::Q5KAvx2 => multi_q8_act_q5_k(row, sel, out),
+            MultiActKernel::Q4KAvx2 => multi_q8_act_q4_k(row, sel, out),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1805,6 +1947,7 @@ fn multi_act_kernel_block(k: MultiActKernel) -> (usize, usize) {
             MultiActKernel::Iq4Avx512 | MultiActKernel::Iq4Avx2 => GgmlType::IQ4_XS.block(),
             MultiActKernel::Q6KAvx2 => GgmlType::Q6_K.block(),
             MultiActKernel::Q5KAvx2 => GgmlType::Q5_K.block(),
+            MultiActKernel::Q4KAvx2 => GgmlType::Q4_K.block(),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -2273,6 +2416,83 @@ unsafe fn multi_q8_act_q5_k(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
                     _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hw, bit1), bit1), c16);
                 let q0 = _mm256_or_si256(_mm256_and_si256(ql, low4), hi0);
                 let q1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql, 4), low4), hi1);
+                for (qi, q) in [q0, q1].into_iter().enumerate() {
+                    let gi = b * 8 + 2 * g + qi;
+                    let (sc, m) = if qi == 0 { (sc0, m0) } else { (sc1, m1) };
+                    let kq0 = d * sc as f32;
+                    let km0 = dmin * m as f32;
+                    for t in 0..tile {
+                        let adg = *ad[t].add(gi);
+                        let x = _mm256_loadu_si256(aq[t].add(gi * 32) as *const __m256i);
+                        let sq = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), ones);
+                        let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x), ones);
+                        let kq = _mm256_set1_ps(kq0 * adg);
+                        let km = _mm256_set1_ps(km0 * adg);
+                        let term = _mm256_sub_ps(
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(sq), kq),
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(sx), km),
+                        );
+                        if qi == 0 {
+                            acc0[t] = _mm256_add_ps(acc0[t], term);
+                        } else {
+                            acc1[t] = _mm256_add_ps(acc1[t], term);
+                        }
+                    }
+                }
+            }
+        }
+        for (t, o) in out[lo..hi].iter_mut().enumerate() {
+            *o = hsum_ps(_mm256_add_ps(acc0[t], acc1[t]));
+        }
+        lo = hi;
+    }
+}
+
+/// Q4_K weights against `MULTI_TILE` Q8_0 activations.
+///
+/// Mirrors [`q8_act_dot_q4_k`]: the two six-bit scale/min pairs and the two
+/// nibble planes of a 64-value group are decoded once per tile, and every token
+/// adds `sq*(d*sc*ad[g]) - sx*(dmin*m*ad[g])` to its own `acc0`/`acc1` (subblock
+/// parity), with one `hsum(acc0 + acc1)` per tile. Layer 39's experts are Q4_K
+/// and used to fall back to the per-token loop on every chunk; the integer sums,
+/// their lane placement and the float order are the per-token kernel's, so the
+/// values are bit-identical to `dot_row_q8_act`.
+///
+/// # Safety
+/// AVX2; every activation must match this row's length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multi_q8_act_q4_k(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let low4 = _mm256_set1_epi8(0x0F);
+    let (blocks, _) = row.as_chunks::<144>();
+    let ntok = out.len();
+    let mut lo = 0;
+    while lo < ntok {
+        let hi = (lo + MULTI_TILE).min(ntok);
+        let tile = hi - lo;
+        let mut aq = [std::ptr::null::<i8>(); MULTI_TILE];
+        let mut ad = [std::ptr::null::<f32>(); MULTI_TILE];
+        for t in 0..tile {
+            let act = sel.get(lo + t);
+            aq[t] = act.quants().as_ptr();
+            ad[t] = act.scales().as_ptr();
+        }
+        let mut acc0 = [_mm256_setzero_ps(); MULTI_TILE];
+        let mut acc1 = [_mm256_setzero_ps(); MULTI_TILE];
+        for (b, block) in blocks.iter().enumerate() {
+            let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+            let dmin = f16::from_bits(u16::from_le_bytes([block[2], block[3]])).to_f32();
+            let scales = &block[4..16];
+            let qs = block.as_ptr().add(16);
+            for g in 0..4usize {
+                let (sc0, m0) = get_scale_min_k4(2 * g, scales);
+                let (sc1, m1) = get_scale_min_k4(2 * g + 1, scales);
+                let ql = _mm256_loadu_si256(qs.add(g * 32).cast::<__m256i>());
+                let q0 = _mm256_and_si256(ql, low4);
+                let q1 = _mm256_and_si256(_mm256_srli_epi16(ql, 4), low4);
                 for (qi, q) in [q0, q1].into_iter().enumerate() {
                     let gi = b * 8 + 2 * g + qi;
                     let (sc, m) = if qi == 0 { (sc0, m0) } else { (sc1, m1) };
@@ -3307,18 +3527,19 @@ unsafe fn multi_f32_iq4_xs(row: &[u8], xs: &[f32], cols: usize, out: &mut [f32])
 
 /// Master switch for the AVX-512 multi kernels: **off by default**.
 ///
-/// The kernels win single-threaded on Q8_0/IQ4_XS q8-act (+17% / +9%) but the
-/// target model's batched prefill does not cash it in: on `lakshaya-gpt`
-/// (512-token prefill, chunk 64, 6 threads, `--expert-cache-mb 0`) two
-/// interleaved rounds put `moe.compute` at 29.21/29.62 ms per token (old,
-/// `spile-w32`) vs 29.01/29.52 (new, SPILE_QUANT_ACT=1) and the base arm at
-/// 41.07 old vs 42.41 new - i.e. flat to slightly negative, prefill 15.81/12.22
-/// -> 15.59/11.92 tok/s. The experts there are IQ3_XXS, which keeps its AVX2
-/// kernel (see below), and at 512 tokens across 6 threads the prefill is
-/// bandwidth-bound, so a faster ALU loop has nothing to buy.
+/// Re-measured on the target part (i5-11400H, single thread, 2048 wide, 256
+/// rows, 64 activations, GMAC/s, multi kernel only): AVX2 -> AVX-512 VNNI
+/// Q8_0 55.5 -> 50.9, IQ4_XS 61.8 -> 52.0, IQ3_XXS 40.6 -> 27.9 (forced).
+/// The bias-trick rewrite of the int8 step (`dpbusd_precharge` + `act_biased`:
+/// one `xor` per token per group instead of `vpmovb2m` + masked `vpsubb`) is
+/// bit-exact but does not change that - these 512-bit forms split into two
+/// 256-bit uops on this part, so the wide path pays a width tax the AVX2
+/// kernels never see, and IQ3_XXS additionally pays the grid gather. Every
+/// type therefore keeps its AVX2 multi kernel, and Q4_K (whose experts used to
+/// miss the multi path entirely) has no 512-bit form at all.
 /// `SPILE_MULTI_AVX512=0` turns the whole family off, `=1` turns it on with the
-/// per-type tables below (exactly the configuration measured end to end), and
-/// `=all` forces every kernel including the types that lost here.
+/// per-type tables below, and `=all` forces every kernel including the types
+/// that lost here - the way to re-measure another part without touching code.
 #[cfg(target_arch = "x86_64")]
 const MULTI_AVX512_DEFAULT: bool = false;
 
@@ -3402,7 +3623,6 @@ fn multi_avx512_f32(ty: GgmlType) -> bool {
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     use std::arch::x86_64::*;
-    let zero = _mm512_setzero_si512();
     let (blocks, _) = row.as_chunks::<34>();
     let n = blocks.len();
     let ntok = out.len();
@@ -3430,10 +3650,12 @@ unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32])
                 _mm256_loadu_si256(blk0.as_ptr().add(2).cast::<__m256i>()),
                 _mm256_loadu_si256(blk1.as_ptr().add(2).cast::<__m256i>()),
             );
-            let aw = _mm512_abs_epi8(w);
+            // Signed weights stay the signed operand; the +128 bias on the
+            // activations is paid for once here, not once per token.
+            let pre = dpbusd_precharge(w);
             for t in 0..tile {
                 let x = _mm512_loadu_si512(aq[t].add(b * 32) as *const __m512i);
-                let dots = _mm512_dpbusd_epi32(zero, aw, signb(x, w));
+                let dots = _mm512_dpbusd_epi32(pre, act_biased(x), w);
                 let k0 = _mm256_set1_ps(d0 * *ad[t].add(b));
                 let k1 = _mm256_set1_ps(d1 * *ad[t].add(b + 1));
                 acc0[t] = _mm256_add_ps(
@@ -3449,10 +3671,11 @@ unsafe fn multi_q8_act_q8_0_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32])
             let blk = &blocks[b];
             let d = f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
             let w = _mm256_loadu_si256(blk.as_ptr().add(2).cast::<__m256i>());
-            let aw = _mm256_abs_epi8(w);
+            let pre = dpbusd_precharge256(w);
             for (t, a0) in acc0[..tile].iter_mut().enumerate() {
                 let x = _mm256_loadu_si256(aq[t].add(b * 32) as *const __m256i);
-                let s = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw, signb256(x, w));
+                let xb = _mm256_xor_si256(x, _mm256_set1_epi8(0x80u8 as i8));
+                let s = _mm256_dpbusd_epi32(pre, xb, w);
                 let k = _mm256_set1_ps(d * *ad[t].add(b));
                 *a0 = _mm256_add_ps(*a0, _mm256_mul_ps(_mm256_cvtepi32_ps(s), k));
             }
@@ -3493,7 +3716,7 @@ unsafe fn signb256(
 unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32]) {
     use crate::iq_tables::IQ3XXS_GRID;
     use std::arch::x86_64::*;
-    static SIGN: [u64; 256] = iq3_sign_bytes();
+    static NEG: [u64; 256] = iq3_neg_masks();
     let grid = IQ3XXS_GRID.as_ptr() as *const i32;
     let (blocks, _) = row.as_chunks::<98>();
     let ntok = out.len();
@@ -3527,19 +3750,23 @@ unsafe fn multi_q8_act_iq3_xxs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f3
                     _mm256_i32gather_epi32::<4>(grid, _mm256_cvtepu8_epi32(_mm_srli_si128(idx, 8))),
                 );
                 let sg = _mm512_setr_epi64(
-                    SIGN[(aux0 & 127) as usize] as i64,
-                    SIGN[((aux0 >> 7) & 127) as usize] as i64,
-                    SIGN[((aux0 >> 14) & 127) as usize] as i64,
-                    SIGN[((aux0 >> 21) & 127) as usize] as i64,
-                    SIGN[(aux1 & 127) as usize] as i64,
-                    SIGN[((aux1 >> 7) & 127) as usize] as i64,
-                    SIGN[((aux1 >> 14) & 127) as usize] as i64,
-                    SIGN[((aux1 >> 21) & 127) as usize] as i64,
+                    NEG[(aux0 & 127) as usize] as i64,
+                    NEG[((aux0 >> 7) & 127) as usize] as i64,
+                    NEG[((aux0 >> 14) & 127) as usize] as i64,
+                    NEG[((aux0 >> 21) & 127) as usize] as i64,
+                    NEG[(aux1 & 127) as usize] as i64,
+                    NEG[((aux1 >> 7) & 127) as usize] as i64,
+                    NEG[((aux1 >> 14) & 127) as usize] as i64,
+                    NEG[((aux1 >> 21) & 127) as usize] as i64,
                 );
+                // `(mag ^ mask) - mask` signs the gathered magnitude once per
+                // group instead of `psignb`-ing every token's activation.
+                let ws = _mm512_sub_epi8(_mm512_xor_si512(w, sg), sg);
+                let pre = dpbusd_precharge(ws);
                 let g = b * 8 + 2 * ib;
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
                     let x = _mm512_loadu_si512(aq[t].add(g * 32) as *const __m512i);
-                    let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, signb_nonzero(x, sg));
+                    let dots = _mm512_dpbusd_epi32(pre, act_biased(x), ws);
                     let s0 = _mm256_set1_ps(db0 * *ad[t].add(g));
                     let s1 = _mm256_set1_ps(db1 * *ad[t].add(g + 1));
                     *a = _mm256_add_ps(
@@ -3607,7 +3834,9 @@ unsafe fn multi_q8_act_iq4_xs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32
                 let qhi = _mm512_and_si512(_mm512_srli_epi16(q, 4), low4);
                 let nib = _mm512_mask_blend_epi32(0xF0F0, qlo, qhi);
                 let w = _mm512_shuffle_epi8(table, nib);
-                let aw = _mm512_abs_epi8(w);
+                // The codebook values are already signed: they are the signed
+                // operand, and the +128 activation bias is charged once here.
+                let pre = dpbusd_precharge(w);
                 let g = b * 8 + 2 * ib;
                 let ls0 = ((scales_l >> (4 * (2 * ib))) & 0xF)
                     | (((scales_h >> (2 * (2 * ib))) & 3) << 4);
@@ -3617,7 +3846,7 @@ unsafe fn multi_q8_act_iq4_xs_avx512(row: &[u8], sel: ActSel<'_>, out: &mut [f32
                 let dl1 = d * (ls1 as i32 - 32) as f32;
                 for (t, a) in acc[..tile].iter_mut().enumerate() {
                     let x = _mm512_loadu_si512(aq[t].add(g * 32) as *const __m512i);
-                    let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), aw, signb_nonzero(x, w));
+                    let dots = _mm512_dpbusd_epi32(pre, act_biased(x), w);
                     let s0 = _mm256_set1_ps(dl0 * *ad[t].add(g));
                     let s1 = _mm256_set1_ps(dl1 * *ad[t].add(g + 1));
                     *a = _mm256_add_ps(
@@ -5672,6 +5901,7 @@ mod tests {
             GgmlType::IQ4_XS,
             GgmlType::Q6_K,
             GgmlType::Q5_K,
+            GgmlType::Q4_K,
         ] {
             for blocks in [1usize, 3, 7] {
                 let cols = blocks * ty.block().0;
@@ -5933,7 +6163,12 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             seed >> 11
         };
-        for ty in [GgmlType::Q8_0, GgmlType::IQ3_XXS, GgmlType::IQ4_XS] {
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q4_K,
+        ] {
             let (be, bb) = ty.block();
             let blocks = cols / be;
             let mut data = vec![0u8; blocks * bb * rows];
