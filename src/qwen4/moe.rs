@@ -57,8 +57,22 @@ mod sprof {
     pub static NAMES: [&str; N] = [
         "groups", "cache", "xs_q", "layout", "gate", "up", "act_q", "down", "scatter",
     ];
-    pub static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Two banks of the same stages, because the routed pass has two shapes and
+    /// averaging them together is what made the wave-45 readout ambiguous: `0`
+    /// is the chunked grouped pass (`grouped_routed`, prefill), `1` is the
+    /// per-token pass (`forward_rows` / `routed_cached`, decode and short
+    /// chunks). Each bank keeps its own call count and its own wall-clock total
+    /// around the whole routed call, so "sum of stages" can always be checked
+    /// against the real time the caller spent, per shape.
+    pub static NS: [[AtomicU64; N]; 2] = [
+        [const { AtomicU64::new(0) }; N],
+        [const { AtomicU64::new(0) }; N],
+    ];
+    /// Calls that reached a bank's routed pass (chunk-layers for bank 0,
+    /// token-layers for bank 1).
+    pub static CALLS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// Wall-clock nanoseconds around the whole routed call, per bank.
+    pub static WALL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static ON: OnceLock<bool> = OnceLock::new();
 
     pub fn on() -> bool {
@@ -84,33 +98,58 @@ mod sprof {
     }
 
     pub fn lap(t0: Option<Instant>, slot: usize) {
+        lap_b(0, t0, slot);
+    }
+
+    /// `lap` against a bank and stage of the two-shape table.
+    pub fn lap_b(bank: usize, t0: Option<Instant>, slot: usize) {
         if let Some(t0) = t0 {
-            NS[slot].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            NS[bank][slot].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// Charge one finished routed call to a bank: its wall-clock time and the
+    /// call count. `sum` is the stages that were stamped inside it, so the
+    /// printout can show what the stamps do not cover.
+    pub fn wall(bank: usize, t0: Option<Instant>) {
+        if let Some(t0) = t0 {
+            WALL[bank].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            CALLS[bank].fetch_add(1, Relaxed);
         }
     }
 
     extern "C" fn dump() {
-        let calls = CALLS.load(Relaxed).max(1);
-        let mut line = String::new();
-        let mut total = 0f64;
-        for (i, name) in NAMES.iter().enumerate() {
-            let ms = NS[i].load(Relaxed) as f64 / 1e6 / calls as f64;
-            total += ms;
-            line.push_str(&format!("{name} {ms:.2} | "));
+        for (bank, label) in ["grouped", "per-token"].iter().enumerate() {
+            let calls = CALLS[bank].load(Relaxed);
+            if calls == 0 {
+                continue;
+            }
+            let mut line = String::new();
+            let mut total = 0f64;
+            for (i, name) in NAMES.iter().enumerate() {
+                let ms = NS[bank][i].load(Relaxed) as f64 / 1e6 / calls as f64;
+                total += ms;
+                line.push_str(&format!("{name} {ms:.2} | "));
+            }
+            let wall = WALL[bank].load(Relaxed) as f64 / 1e6 / calls as f64;
+            eprintln!(
+                "moe sub-stage profile [{label}]: {calls} calls, ms per call: {line}sum {total:.2} | wall {wall:.2} | unstamped {:.2}",
+                (wall - total).max(0.0)
+            );
         }
-        eprintln!(
-            "moe sub-stage profile: {calls} chunk-layers, ms per chunk-layer: {line}sum {total:.2}"
-        );
     }
 
+    /// Record one call to a bank without a wall time; kept for callers that
+    /// only want the count (the stamps themselves are the profile's cost).
+    #[allow(dead_code)]
     pub fn count_call() {
         if on() {
-            CALLS.fetch_add(1, Relaxed);
+            CALLS[0].fetch_add(1, Relaxed);
         }
     }
 }
 
-use sprof::{lap, stamp};
+use sprof::{lap, lap_b, stamp, wall};
 
 // ---------------------------------------------------------------------------
 // Expert popularity instrumentation (`SPILE_MOE_POPULARITY=1`).
@@ -457,6 +496,7 @@ fn forward_rows(
     let mut out = vec![0.0f32; cfg.hidden];
     let mut down = vec![0.0f32; cfg.hidden];
     let prof = profiling();
+    let t_pt = stamp();
     let mut times = MoeTimes::default();
 
     // Each picked expert runs its own SwiGLU over a row window of the stacked
@@ -490,7 +530,9 @@ fn forward_rows(
             GgmlType::IQ3_XXS | GgmlType::IQ4_XS | GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
         )
     };
+    let t_q = stamp();
     let ax = (qact && qact_ty(&w.gate_exps)).then(|| Q8Act::quantize(x));
+    lap_b(1, t_q, sprof::XS_Q);
     let dot_q = |t: &Qt, r: usize, input: &[f32], act: Option<&Q8Act>| -> f32 {
         let stride = t.ty().n_bytes_for(t.cols()).unwrap();
         let row = &t.data()[r * stride..(r + 1) * stride];
@@ -502,6 +544,7 @@ fn forward_rows(
         }
     };
     let t = prof.then(Instant::now);
+    let t_g = stamp();
     let mut activated = vec![0.; picked.len() * f];
     // gate and up of one row are independent dots, so an item with `r` rows
     // keeps `2 * r` chains in flight and the out-of-order engine can overlap
@@ -530,7 +573,9 @@ fn forward_rows(
     if let Some(t) = t {
         times.gate_up = t.elapsed().as_secs_f64();
     }
+    lap_b(1, t_g, sprof::GATE);
     let t = prof.then(Instant::now);
+    let t_a = stamp();
     let aacts: Vec<Option<Q8Act>> = if qact && qact_ty(&w.down_exps) {
         (0..picked.len())
             .map(|s| Some(Q8Act::quantize(&activated[s * f..(s + 1) * f])))
@@ -538,7 +583,9 @@ fn forward_rows(
     } else {
         Vec::new()
     };
+    lap_b(1, t_a, sprof::ACT_Q);
     let mut outputs = vec![0.; picked.len() * hidden];
+    let t_d = stamp();
     let down_at = |i: usize| -> f32 {
         let slot = i / hidden;
         dot_q(
@@ -565,11 +612,15 @@ fn forward_rows(
     if let Some(t) = t {
         times.down = t.elapsed().as_secs_f64();
     }
+    lap_b(1, t_d, sprof::DOWN);
+    let t_s = stamp();
     for ((_, weight), values) in picked.into_iter().zip(outputs.chunks_exact(hidden)) {
         for (o, d) in out.iter_mut().zip(values) {
             *o += weight * d;
         }
     }
+    lap_b(1, t_s, sprof::SCATTER);
+    wall(1, t_pt);
 
     // The shared expert is always on; its own router is a projection to one
     // value, squashed by a sigmoid and used to scale the branch.
@@ -1530,7 +1581,7 @@ fn grouped_routed(
 ) {
     let hidden = cfg.hidden;
     let k = cfg.n_experts_used.min(cfg.n_experts);
-    sprof::count_call();
+    let t_all = stamp();
     let t = stamp();
     let groups = Groups::build(picks, cfg.n_experts, k);
     lap(t, sprof::GROUPS);
@@ -1574,6 +1625,10 @@ fn grouped_routed(
     } else {
         grouped_windows(cfg, w, xs, tokens, picks, &groups, out);
     }
+    // The wall clock of the whole routed pass, the same span `moe.routed`
+    // wraps in `block`: `sum` (the stamps) against `wall` is what says whether
+    // the stamps cover the pass or the number is hiding unattributed work.
+    wall(0, t_all);
 }
 
 /// The chunk's routed picks as flat per-expert token lists.

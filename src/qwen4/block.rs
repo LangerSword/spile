@@ -167,6 +167,28 @@ fn prefetch_on() -> bool {
     })
 }
 
+/// Smallest chunk (in tokens) the readahead may advise for, default 64
+/// (`SPILE_PREFETCH_MIN`).
+///
+/// The advice is `MADV_WILLNEED` over a layer's whole expert tensor window
+/// (~313 MiB), which is only a good trade when the chunk is large enough that
+/// the layer's routed rows are a real fraction of it. A short prompt (5
+/// tokens, the usual CLI decode probe) still runs one chunk through 39 layers,
+/// and advising 12.2 GiB of experts to stream has nothing to overlap with: it
+/// just walks the page cache and evicts the weights and KV the decode right
+/// after the prompt needs, which measured 4.75 tok/s base / 7.58 qact with the
+/// advice on against 9.44 / 7.13 with `SPILE_PREFETCH=0`. At chunk >= 256 a
+/// cold prefill still gains ~19%, so the gate sits well below that.
+fn prefetch_min() -> usize {
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("SPILE_PREFETCH_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
+    })
+}
+
 /// Next-layer expert-weight readahead for chunked prefill.
 ///
 /// A prefill streams every layer's expert tensors front to back once per chunk.
@@ -1183,9 +1205,12 @@ fn prefill_core(
     let mut logits = Vec::new();
     let mut history = st.tokens.clone();
     // One readahead thread for this prefill; dropped (and joined) on return.
-    // A copied model has no mapping to advise, so it skips the thread.
+    // A copied model has no mapping to advise, so it skips the thread, and so
+    // does a prefill whose chunks all sit under the size gate (a short prompt
+    // is one such chunk; advising its layers would only thrash the cache).
     let readahead = ReadAhead::new(
         prefetch_on()
+            && tokens.len().min(chunk) >= prefetch_min()
             && model
                 .layers
                 .first()
@@ -1241,7 +1266,13 @@ fn prefill_core(
                 None
             };
             if let Some(next) = next {
-                readahead.issue(&model.layers[next]);
+                // A short chunk (the prompt-tail chunk of a large prefill, or
+                // a whole small prompt) touches too few rows of a layer to pay
+                // for streaming its ~313 MiB window: skip the advice and let
+                // those rows fault in normally.
+                if n >= prefetch_min() {
+                    readahead.issue(&model.layers[next]);
+                }
             }
             let t_attn = prof.then(Instant::now);
             if cfg.ple_layers.contains(&(i as u32)) {

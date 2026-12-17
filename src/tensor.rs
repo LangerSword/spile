@@ -503,8 +503,15 @@ impl Qt {
         let ty = self.ty;
         let cols = self.cols;
         let window = &data[start * row_bytes..(start + rows) * row_bytes];
-        scratch.clear();
-        scratch.resize(rows * tokens, 0.0);
+        // Every kernel below writes all `rows * tokens` slots before
+        // `transpose_token_major` reads them, so a reused buffer's stale values
+        // are never observed. Grow only: `clear()` + `resize(_, 0.0)` rewrote
+        // the whole buffer (12.6 MB at 12288 x 256) with zeros the kernel then
+        // overwrote, and the clear forced the zero-fill to repeat on every
+        // reuse instead of only when the window outgrows the buffer.
+        if scratch.len() < rows * tokens {
+            scratch.resize(rows * tokens, 0.0);
+        }
         let tmp = &mut scratch[..rows * tokens];
         // Env-gated fast path for prefill: quantize each token's activation
         // once, then every row dots all of them with the int8 kernels. Unlike
@@ -696,8 +703,15 @@ impl Qt {
         let ty = self.ty;
         let cols = self.cols;
         let window = &data[start * row_bytes..(start + rows) * row_bytes];
-        scratch.clear();
-        scratch.resize(rows * tokens, 0.0);
+        // Every kernel below writes all `rows * tokens` slots before
+        // `transpose_token_major` reads them, so a reused buffer's stale values
+        // are never observed. Grow only: `clear()` + `resize(_, 0.0)` rewrote
+        // the whole buffer (12.6 MB at 12288 x 256) with zeros the kernel then
+        // overwrote, and the clear forced the zero-fill to repeat on every
+        // reuse instead of only when the window outgrows the buffer.
+        if scratch.len() < rows * tokens {
+            scratch.resize(rows * tokens, 0.0);
+        }
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N over the window's tokens: the row is decoded once
         // and dotted against every activation, bit-exact with the loop below.
@@ -794,8 +808,15 @@ impl Qt {
         let ty = self.ty;
         let cols = self.cols;
         let window = &data[start * row_bytes..(start + rows) * row_bytes];
-        scratch.clear();
-        scratch.resize(rows * tokens, 0.0);
+        // Every kernel below writes all `rows * tokens` slots before
+        // `transpose_token_major` reads them, so a reused buffer's stale values
+        // are never observed. Grow only: `clear()` + `resize(_, 0.0)` rewrote
+        // the whole buffer (12.6 MB at 12288 x 256) with zeros the kernel then
+        // overwrote, and the clear forced the zero-fill to repeat on every
+        // reuse instead of only when the window outgrows the buffer.
+        if scratch.len() < rows * tokens {
+            scratch.resize(rows * tokens, 0.0);
+        }
         let tmp = &mut scratch[..rows * tokens];
         // Decode-once/dot-N, activation looked up through `order` so a grouped
         // expert window dots its gathered rows in one pass over the weights.
@@ -1031,11 +1052,53 @@ fn dot_rows_multi_k(
 }
 
 /// Copy `rows x tokens` row-major scratch into the token-major layout callers read.
+///
+/// Pure copy, so it is bit-exact by construction; only the memory order
+/// changes. A prefill projection is `rows * tokens` f32 (12288 x 256 is
+/// 12.6 MB), and the naive column walk reads `tmp` with a stride of
+/// `tokens * 4` bytes: every element of a column touches a different cache
+/// line, so the 12.6 MB moves at main-memory latency and the output write of
+/// each row evicts the lines the next row needs (~10 ms per projection).
+///
+/// The blocked version stages 32x32 tiles (4 KB) on the stack: the load walks
+/// `tmp` contiguously row by row, the store walks `out` contiguously row by
+/// row, and each byte of both buffers is touched once. Small windows (grouped
+/// MoE hands over a few tokens per expert) fit in L1 anyway, so they keep the
+/// direct loop and skip the tile overhead.
 fn transpose_token_major(tmp: &[f32], tokens: usize, rows: usize, out: &mut [f32]) {
-    for (t, row) in out.chunks_exact_mut(rows).enumerate() {
-        for (r, o) in row.iter_mut().enumerate() {
-            *o = tmp[r * tokens + t];
+    debug_assert_eq!(tmp.len(), rows * tokens);
+    debug_assert_eq!(out.len(), rows * tokens);
+    const TILE: usize = 32;
+    if rows * tokens <= TILE * TILE {
+        for (t, row) in out.chunks_exact_mut(rows).enumerate() {
+            for (r, o) in row.iter_mut().enumerate() {
+                *o = tmp[r * tokens + t];
+            }
         }
+        return;
+    }
+    let mut tile = [[0.0f32; TILE]; TILE];
+    let mut r0 = 0;
+    while r0 < rows {
+        let r1 = (r0 + TILE).min(rows);
+        let mut t0 = 0;
+        while t0 < tokens {
+            let t1 = (t0 + TILE).min(tokens);
+            // Contiguous loads of every `tmp` row in the tile.
+            for r in r0..r1 {
+                let src = &tmp[r * tokens + t0..r * tokens + t1];
+                tile[r - r0][..t1 - t0].copy_from_slice(src);
+            }
+            // Contiguous stores along `out`'s row axis for every token.
+            for t in t0..t1 {
+                let dst = &mut out[t * rows + r0..t * rows + r1];
+                for (o, tr) in dst.iter_mut().zip(&tile[..r1 - r0]) {
+                    *o = tr[t - t0];
+                }
+            }
+            t0 = t1;
+        }
+        r0 = r1;
     }
 }
 
