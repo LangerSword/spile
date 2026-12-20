@@ -5857,6 +5857,216 @@ mod tests {
         }
     }
 
+    /// Decode-shape single-token q8-act microbench.
+    ///
+    /// Decode calls [`dot_row_q8_act`] once per weight row (no chunking), so
+    /// this measures the per-row kernel at the shapes the MoE decode path
+    /// actually uses: gate `IQ3_XXS` 2048 cols, up/down `IQ4_XS` 2048/512,
+    /// shared `Q8_0` 2048/512. Reported per shape: raw AVX2 kernel, dispatch,
+    /// the f32 `dot_row` reference and the AVX-512 single-act kernel, each
+    /// single-core and over a 6-thread row pool. A 256-column probe gives the
+    /// fixed per-call cost (the intercept) so a slow number can be attributed
+    /// to the kernel body or to the call/dispatch layer.
+    ///
+    /// Run: `SPILE_QUANT_ACT=1 ./spile-bench bench_decode_moe_shapes --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn bench_decode_moe_shapes() {
+        if !avx2_available() {
+            println!("no avx2 on this host");
+            return;
+        }
+        use std::time::Instant;
+        const REPEATS: usize = 25;
+        const THREADS: usize = 6;
+
+        fn best_serial(rows: &[&[u8]], f: &mut dyn FnMut(&[u8]) -> f32) -> (f64, f32) {
+            let mut best = f64::MAX;
+            let mut sink = 0f32;
+            for _ in 0..REPEATS {
+                let t = Instant::now();
+                let mut acc = 0f32;
+                for r in rows {
+                    acc += f(r);
+                }
+                best = best.min(t.elapsed().as_secs_f64());
+                sink += acc;
+            }
+            (best, sink)
+        }
+        fn best_par(
+            pool: &rayon::ThreadPool,
+            rows: &[&[u8]],
+            f: &(dyn Fn(&[u8]) -> f32 + Sync),
+        ) -> (f64, f32) {
+            use rayon::prelude::*;
+            let mut best = f64::MAX;
+            let mut sink = 0f32;
+            for _ in 0..REPEATS {
+                let t = Instant::now();
+                let acc: f32 = pool.install(|| rows.par_iter().map(|r| f(r)).sum());
+                best = best.min(t.elapsed().as_secs_f64());
+                sink += acc;
+            }
+            (best, sink)
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(THREADS)
+            .build()
+            .expect("pool");
+        println!(
+            "avx512 hw={} selected={} threads={THREADS} repeats={REPEATS}",
+            avx512_q8_act_hw(),
+            avx512_q8_act_available()
+        );
+        println!(
+            "{:>8} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9}",
+            "type",
+            "cols",
+            "rows",
+            "kern1c",
+            "disp1c",
+            "f32_1c",
+            "k512_1c",
+            "kern6t",
+            "disp6t",
+            "k512_6t",
+            "ns/row1c",
+            "ns/row6t"
+        );
+
+        let mut sink = 0f32;
+        for (ty, cols) in [
+            (GgmlType::IQ3_XXS, 2048usize),
+            (GgmlType::IQ4_XS, 2048),
+            (GgmlType::IQ4_XS, 512),
+            (GgmlType::Q8_0, 2048),
+            (GgmlType::Q8_0, 512),
+        ] {
+            let (be, bb) = ty.block();
+            let nb = cols / be;
+            let x = activation(cols, 7);
+            let act = Q8Act::quantize(&x);
+            for rows_n in [512usize, 2048] {
+                let (buf, _) = act_fixture(ty, nb * rows_n, 1);
+                let rows: Vec<&[u8]> = (0..rows_n)
+                    .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+                    .collect();
+                let macs = (rows_n * cols) as f64;
+                let gmac = |dt: f64| macs / dt / 1e9;
+
+                let raw = |r: &[u8]| -> f32 {
+                    unsafe {
+                        match ty {
+                            GgmlType::IQ3_XXS => q8_act_dot_iq3_xxs(r, &act),
+                            GgmlType::IQ4_XS => q8_act_dot_iq4_xs(r, &act),
+                            GgmlType::Q8_0 => q8_act_dot_q8_0(r, &act),
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                let disp = |r: &[u8]| -> f32 { dot_row_q8_act(ty, r, &act).expect("supported") };
+                let f32p = |r: &[u8]| -> f32 { dot_row(ty, r, &x) };
+
+                let (k1, s) = best_serial(&rows, &mut |r| raw(r));
+                sink += s;
+                let (d1, s) = best_serial(&rows, &mut |r| disp(r));
+                sink += s;
+                let (o1, s) = best_serial(&rows, &mut |r| f32p(r));
+                sink += s;
+                let (k6, s) = best_par(&pool, &rows, &raw);
+                sink += s;
+                let (d6, s) = best_par(&pool, &rows, &disp);
+                sink += s;
+
+                let (v1, v6);
+                if avx512_q8_act_hw() {
+                    let k512 = |r: &[u8]| -> f32 { unsafe { avx512_kernel(ty, r, &act) } };
+                    let (a1, s) = best_serial(&rows, &mut |r| k512(r));
+                    sink += s;
+                    let (a6, s) = best_par(&pool, &rows, &k512);
+                    sink += s;
+                    v1 = gmac(a1);
+                    v6 = gmac(a6);
+                } else {
+                    v1 = 0.0;
+                    v6 = 0.0;
+                }
+                println!(
+                    "{:>8} {:>5} {:>5} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>9.1} {:>9.1}",
+                    format!("{ty:?}"),
+                    cols,
+                    rows_n,
+                    gmac(k1),
+                    gmac(d1),
+                    gmac(o1),
+                    v1,
+                    gmac(k6),
+                    gmac(d6),
+                    v6,
+                    k1 * 1e9 / rows_n as f64,
+                    k6 * 1e9 / rows_n as f64
+                );
+            }
+        }
+
+        // Fixed per-call cost: 8 blocks per row, so the body is ~1/8 of the
+        // 2048-column shape and the per-row time is mostly dispatch + the
+        // reduction tail.
+        println!(
+            "{:>8} {:>5} {:>5} {:>8} {:>8} {:>8} {:>8} {:>9} {:>9}",
+            "type", "cols", "rows", "kern1c", "disp1c", "kern6t", "disp6t", "ns/row1c", "ns/call"
+        );
+        for ty in [GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::Q8_0] {
+            let (be, bb) = ty.block();
+            let cols = 8 * be;
+            let nb = cols / be;
+            let x = activation(cols, 7);
+            let act = Q8Act::quantize(&x);
+            let rows_n = 512usize;
+            let (buf, _) = act_fixture(ty, nb * rows_n, 1);
+            let rows: Vec<&[u8]> = (0..rows_n)
+                .map(|r| &buf[r * bb * nb..(r + 1) * bb * nb])
+                .collect();
+            let macs = (rows_n * cols) as f64;
+            let gmac = |dt: f64| macs / dt / 1e9;
+            let raw = |r: &[u8]| -> f32 {
+                unsafe {
+                    match ty {
+                        GgmlType::IQ3_XXS => q8_act_dot_iq3_xxs(r, &act),
+                        GgmlType::IQ4_XS => q8_act_dot_iq4_xs(r, &act),
+                        GgmlType::Q8_0 => q8_act_dot_q8_0(r, &act),
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let disp = |r: &[u8]| -> f32 { dot_row_q8_act(ty, r, &act).expect("supported") };
+            let (k1, s) = best_serial(&rows, &mut |r| raw(r));
+            sink += s;
+            let (d1, s) = best_serial(&rows, &mut |r| disp(r));
+            sink += s;
+            let (k6, s) = best_par(&pool, &rows, &raw);
+            sink += s;
+            let (d6, s) = best_par(&pool, &rows, &disp);
+            sink += s;
+            println!(
+                "{:>8} {:>5} {:>5} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>9.1} {:>9.1}",
+                format!("{ty:?}"),
+                cols,
+                rows_n,
+                gmac(k1),
+                gmac(d1),
+                gmac(k6),
+                gmac(d6),
+                k1 * 1e9 / rows_n as f64,
+                d1 * 1e9 / rows_n as f64
+            );
+        }
+        println!("sink {sink:.3}");
+    }
+
     /// Multi-activation row kernels vs the per-token kernels they mirror.
     ///
     /// `dot_row_q8_act_multi`/`dot_row_multi` exist to remove the per-token
