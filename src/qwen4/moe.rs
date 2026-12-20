@@ -1179,6 +1179,7 @@ const ROUTE_BLOCK_TOKENS: usize = 32;
 /// `4 * stride` for `x`); `target_feature avx2` must be available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn route_tile_2x4(
     w0: *const f32,
     w1: *const f32,
@@ -1187,6 +1188,7 @@ unsafe fn route_tile_2x4(
     cols: usize,
     o0: *mut f32,
     o1: *mut f32,
+    ostride: usize,
 ) {
     use std::arch::x86_64::*;
     let (mut a00, mut a01, mut a02, mut a03) = (
@@ -1227,8 +1229,8 @@ unsafe fn route_tile_2x4(
     {
         _mm256_storeu_ps(b0.as_mut_ptr(), *v0);
         _mm256_storeu_ps(b1.as_mut_ptr(), *v1);
-        *o0.add(t) = b0.iter().sum();
-        *o1.add(t) = b1.iter().sum();
+        *o0.add(t * ostride) = b0.iter().sum();
+        *o1.add(t * ostride) = b1.iter().sum();
     }
 }
 
@@ -1274,6 +1276,16 @@ fn route_tiled_ok(w: &Qt, tokens: usize) -> bool {
 
 /// [`route_logits`] through [`route_tile_2x4`], writing `out[t * rows + r]`.
 ///
+/// Workers split the token axis, not the row axis. A worker owns a whole
+/// `ROUTE_BLOCK_TOKENS`-token window of `out` and computes every router row
+/// for it, so the logits are written in place: the earlier row-parallel
+/// version had to land in a row-major scratch and then transpose
+/// `rows x tokens` floats, which at the served geometry (256 x 2048, chunk
+/// 256) cost as much as the dots themselves. The token window also keeps the
+/// activations a worker re-reads across all 256 rows down to
+/// `32 x 8 KiB = 256 KiB`, i.e. L2-resident, and the router rows it streams
+/// (2 MiB per layer) are shared through L3 by the other workers.
+///
 /// Returns `false` when the fast path does not apply (not F32, no AVX2, odd
 /// geometry), leaving `out` for the caller's matmul.
 fn route_f32_tiled(w: &Qt, xs: &[f32], tokens: usize, out: &mut [f32]) -> bool {
@@ -1290,56 +1302,44 @@ fn route_f32_tiled(w: &Qt, xs: &[f32], tokens: usize, out: &mut [f32]) -> bool {
         let rows = w.rows();
         let cols = w.cols();
         let wbase = RouteWeights(w.data().as_ptr() as *const f32);
-        // Row-major scratch: a worker owns whole rows of it, and the token
-        // blocking below writes a 32-token window into every row.
-        let mut tmp = vec![0f32; rows * tokens];
-        let mut block = vec![0f32; ROUTE_BLOCK_TOKENS * cols];
-        let mut t0 = 0;
-        while t0 < tokens {
-            let nt = (tokens - t0).min(ROUTE_BLOCK_TOKENS);
-            block[..nt * cols].copy_from_slice(&xs[t0 * cols..(t0 + nt) * cols]);
-            tmp.par_chunks_mut(2 * tokens)
-                .enumerate()
-                .for_each(|(p, chunk)| {
-                    let r0 = p * 2;
-                    let (row0, row1) = chunk.split_at_mut(tokens);
-                    let out0 = row0.as_mut_ptr().wrapping_add(t0);
-                    let out1 = row1.as_mut_ptr().wrapping_add(t0);
-                    // SAFETY: `block` is fully overwritten for `nt` rows above
-                    // and held across this parallel loop; each worker reads it
-                    // only, and writes its own two rows.
-                    unsafe {
-                        let w0 = wbase.row(r0, cols);
-                        let w1 = wbase.row(r0 + 1, cols);
-                        let mut t = 0;
-                        while t + 4 <= nt {
-                            route_tile_2x4(
-                                w0,
-                                w1,
-                                block.as_ptr().add(t * cols),
-                                cols,
-                                cols,
-                                out0.add(t),
-                                out1.add(t),
-                            );
-                            t += 4;
-                        }
-                        for t in t..nt {
-                            let x = &block[t * cols..(t + 1) * cols];
-                            let stride = cols * 4;
-                            let b0 = std::slice::from_raw_parts(w0 as *const u8, stride);
-                            let b1 = std::slice::from_raw_parts(w1 as *const u8, stride);
-                            *out0.add(t) = dot_row(GgmlType::F32, b0, x);
-                            *out1.add(t) = dot_row(GgmlType::F32, b1, x);
-                        }
+        let span = ROUTE_BLOCK_TOKENS * rows;
+        out.par_chunks_mut(span).enumerate().for_each(|(bi, dst)| {
+            let nt = dst.len() / rows;
+            let base = bi * ROUTE_BLOCK_TOKENS;
+            let xb = unsafe { xs.as_ptr().add(base * cols) };
+            let o = dst.as_mut_ptr();
+            let mut r = 0;
+            while r + 2 <= rows {
+                // SAFETY: `dst` is this worker's own `nt x rows` window of
+                // `out` and `xb` its own `nt x cols` window of `xs`; the tile
+                // writes only rows `r`, `r + 1` of each of its tokens.
+                unsafe {
+                    let w0 = wbase.row(r, cols);
+                    let w1 = wbase.row(r + 1, cols);
+                    let mut t = 0;
+                    while t + 4 <= nt {
+                        route_tile_2x4(
+                            w0,
+                            w1,
+                            xb.add(t * cols),
+                            cols,
+                            cols,
+                            o.add(t * rows + r),
+                            o.add(t * rows + r + 1),
+                            rows,
+                        );
+                        t += 4;
                     }
-                });
-            t0 += nt;
-        }
-        // Transpose into the token-major layout the router readers use.
-        out.par_chunks_mut(rows).enumerate().for_each(|(t, dst)| {
-            for (r, o) in dst.iter_mut().enumerate() {
-                *o = tmp[r * tokens + t];
+                    for t in t..nt {
+                        let x = std::slice::from_raw_parts(xb.add(t * cols), cols);
+                        let stride = cols * 4;
+                        let b0 = std::slice::from_raw_parts(w0 as *const u8, stride);
+                        let b1 = std::slice::from_raw_parts(w1 as *const u8, stride);
+                        *o.add(t * rows + r) = dot_row(GgmlType::F32, b0, x);
+                        *o.add(t * rows + r + 1) = dot_row(GgmlType::F32, b1, x);
+                    }
+                }
+                r += 2;
             }
         });
         !out.is_empty()
@@ -2277,6 +2277,72 @@ mod tests {
                 i / rows
             );
         }
+    }
+
+    /// Micro-bench for the tiled router at the served geometry (test-only).
+    ///
+    /// Splits the per-call time into the kernel itself (rows written to a
+    /// row-major scratch, no transpose, no allocation) and the full
+    /// `route_f32_tiled` call (allocations + block loop + transpose), so a
+    /// "route is slow" reading can be attributed.
+    #[test]
+    #[ignore]
+    fn bench_route_shape() {
+        let (rows, cols, tokens) = (256usize, 2048usize, 256usize);
+        let w = qt(rows, cols, &ramp(rows * cols, 0.013));
+        let xs: Vec<f32> = (0..tokens * cols)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.017)
+            .collect();
+        let reps = 20;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            let mut out = vec![0f32; tokens * rows];
+            assert!(route_f32_tiled(&w, &xs, tokens, &mut out));
+            std::hint::black_box(&out);
+        }
+        let full = t0.elapsed().as_secs_f64() / reps as f64;
+        // Kernel only: same tile loop, row-major output, no transpose.
+        let wbase = RouteWeights(w.data().as_ptr() as *const f32);
+        let mut tmp = vec![0f32; rows * tokens];
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            tmp.par_chunks_mut(2 * tokens)
+                .enumerate()
+                .for_each(|(p, chunk)| {
+                    let r0 = p * 2;
+                    unsafe {
+                        let w0 = wbase.row(r0, cols);
+                        let w1 = wbase.row(r0 + 1, cols);
+                        let (o0, o1) = chunk.split_at_mut(tokens);
+                        let (p0, p1) = (o0.as_mut_ptr(), o1.as_mut_ptr());
+                        let mut t = 0;
+                        while t + 4 <= tokens {
+                            route_tile_2x4(
+                                w0,
+                                w1,
+                                xs.as_ptr().add(t * cols),
+                                cols,
+                                cols,
+                                p0.add(t),
+                                p1.add(t),
+                                1,
+                            );
+                            t += 4;
+                        }
+                    }
+                });
+            std::hint::black_box(&tmp);
+        }
+        let kern = t1.elapsed().as_secs_f64() / reps as f64;
+        let macs = (rows * cols * tokens) as f64;
+        eprintln!(
+            "route bench rows={rows} cols={cols} tokens={tokens}: full {:.2} ms ({:.1} GMAC/s), kernel {:.2} ms ({:.1} GMAC/s), overhead {:.2} ms",
+            full * 1e3,
+            macs / full / 1e9,
+            kern * 1e3,
+            macs / kern / 1e9,
+            (full - kern) * 1e3
+        );
     }
 
     fn close(out: &[f32], expect: &[f32]) {

@@ -50,6 +50,14 @@ pub struct CudaHead {
     func_q8_rows: Option<CudaFunction>,
     /// Dynamic shared bytes for the row-staged path (8 rows), 0 when unused.
     shared_rows: u32,
+    /// Warp-per-row Q8_0 paths (wave 55): one warp owns a row, so the block
+    /// kernel's 8-warp reduce tree becomes eight registers per lane and the
+    /// hot path has no `__syncthreads`. `_staged` additionally stages the row
+    /// and `x` in shared. Same arithmetic as `func_q8_rows`, bit-for-bit.
+    func_q8_warp: Option<CudaFunction>,
+    func_q8_warp_staged: Option<CudaFunction>,
+    /// Dynamic shared bytes for the staged warp kernel (x + 8 rows), 0 unused.
+    shared_warp: u32,
     weights: CudaSlice<u8>,
     input: CudaSlice<f32>,
     output: CudaSlice<f32>,
@@ -201,6 +209,34 @@ impl CudaHead {
         } else {
             0
         };
+        // Warp-per-row paths (wave 55). Same arithmetic as the row-staged
+        // kernel, but one warp owns a row: 8 register accumulators instead of
+        // an 8-warp shared reduction, so no `__syncthreads` on the hot path.
+        // Gated on a word-addressable row stride (the quant byte and the block
+        // scale are cut out of an aligned 32-bit word), `cols % 256` for the
+        // `j = tid + 256k` partition, and a bounded `cols` so `x` plus 8 rows
+        // of staging fit the default dynamic-shared limit.
+        let warp_shape = kind == 3
+            && cols.is_multiple_of(256)
+            && cols <= 4096
+            && (row_bytes as usize).is_multiple_of(16)
+            && !opts.byte;
+        let func_q8_warp = if warp_shape && opts.warp {
+            module.load_function("spile_matvec_q8_warp").ok()
+        } else {
+            None
+        };
+        let func_q8_warp_staged =
+            if func_q8_warp.is_some() && row_bytes as usize * 8 + cols * 4 <= 48 << 10 {
+                module.load_function("spile_matvec_q8_warp_staged").ok()
+            } else {
+                None
+            };
+        let shared_warp = if func_q8_warp_staged.is_some() {
+            (row_bytes as usize * 8 + cols * 4) as u32
+        } else {
+            0
+        };
 
         let weights = stream
             .clone_htod(w.data())
@@ -226,6 +262,9 @@ impl CudaHead {
             func,
             func_q8,
             func_q8_rows,
+            func_q8_warp,
+            func_q8_warp_staged,
+            shared_warp,
             shared_rows,
             weights,
             input,
@@ -289,7 +328,43 @@ impl CudaHead {
             .memcpy_htod(x, &mut self.input)
             .map_err(|e| format!("CUDA upload: {e}"))?;
         {
-            if let Some(f) = &self.func_q8_rows {
+            if let Some(f) = &self.func_q8_warp_staged {
+                // Warp-per-row, staged: 8 rows per block, x plus the rows in
+                // shared; the grid covers ceil(rows/8) block starts.
+                let cfg = LaunchConfig {
+                    grid_dim: ((self.rows.div_ceil(8) as u32).min(MAX_GRID), 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: self.shared_warp,
+                };
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(&self.weights)
+                    .arg(&self.input)
+                    .arg(&mut self.output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: argument shapes as the generic launch below; the
+                // dynamic shared bytes are exactly x + 8 rows, checked at
+                // construction against the default limit.
+                unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            } else if let Some(f) = &self.func_q8_warp {
+                let cfg = LaunchConfig {
+                    grid_dim: ((self.rows.div_ceil(8) as u32).min(MAX_GRID), 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(&self.weights)
+                    .arg(&self.input)
+                    .arg(&mut self.output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: a warp per row, no shared use; shapes as above.
+                unsafe { launch.launch(cfg) }.map_err(|e| format!("CUDA launch: {e}"))?;
+            } else if let Some(f) = &self.func_q8_rows {
                 // Row-staged path: 8 rows per block, so the grid covers
                 // ceil(rows/8) block starts and the kernel strides.
                 let cfg = LaunchConfig {
@@ -406,6 +481,9 @@ pub fn token_stream(ctx: &Arc<CudaContext>) -> Result<Arc<CudaStream>, String> {
 struct MatvecOpts {
     fast: bool,
     byte: bool,
+    /// `SPILE_Q8_WARP=0` opts out of the warp-per-row Q8_0 kernels (default on
+    /// once they are bit-exact and faster; the switch exists for the A/B).
+    warp: bool,
 }
 
 #[cfg(not(test))]
@@ -414,6 +492,7 @@ fn matvec_opts() -> MatvecOpts {
     *OPTS.get_or_init(|| MatvecOpts {
         fast: std::env::var_os("SPILE_Q8_FAST").is_some(),
         byte: std::env::var_os("SPILE_Q8_BYTE").is_some(),
+        warp: std::env::var("SPILE_Q8_WARP").map_or(true, |v| v != "0"),
     })
 }
 
@@ -422,6 +501,7 @@ fn matvec_opts() -> MatvecOpts {
     MatvecOpts {
         fast: std::env::var_os("SPILE_Q8_FAST").is_some(),
         byte: std::env::var_os("SPILE_Q8_BYTE").is_some(),
+        warp: std::env::var("SPILE_Q8_WARP").map_or(true, |v| v != "0"),
     }
 }
 
@@ -631,6 +711,9 @@ impl CudaHead {
             func,
             func_q8,
             func_q8_rows,
+            func_q8_warp,
+            func_q8_warp_staged,
+            shared_warp,
             weights,
             input,
             output,
@@ -648,6 +731,11 @@ impl CudaHead {
                 grid_dim: (((rows as usize).div_ceil(8) as u32).min(MAX_GRID), 1, 1),
                 block_dim: (BLOCK, 1, 1),
                 shared_mem_bytes: *shared_rows,
+            },
+            3 | 4 => LaunchConfig {
+                grid_dim: (((rows as usize).div_ceil(8) as u32).min(MAX_GRID), 1, 1),
+                block_dim: (BLOCK, 1, 1),
+                shared_mem_bytes: if which == 4 { *shared_warp } else { 0 },
             },
             _ => LaunchConfig {
                 grid_dim: (*grid, 1, 1),
@@ -667,6 +755,25 @@ impl CudaHead {
                     .arg(&*kind)
                     .arg(&rows);
                 // SAFETY: one 256-thread block per row, arguments match.
+                unsafe { launch.launch(cfg) }.map(|_| ())
+            }
+            3 | 4 => {
+                let f = match which {
+                    3 => func_q8_warp.as_ref().ok_or("no warp kernel")?,
+                    _ => func_q8_warp_staged
+                        .as_ref()
+                        .ok_or("no staged warp kernel")?,
+                };
+                let mut launch = stream.launch_builder(f);
+                launch
+                    .arg(weights)
+                    .arg(input)
+                    .arg(output)
+                    .arg(&cols)
+                    .arg(&row_bytes)
+                    .arg(&rows);
+                // SAFETY: warp-per-row kernels share the byte kernel's
+                // signature; 4's shared bytes are the staged layout size.
                 unsafe { launch.launch(cfg) }.map(|_| ())
             }
             1 => {
@@ -739,7 +846,7 @@ fn q8_rows_bit_exact_at_head_shape() {
     assert!(head.func_q8.is_some(), "byte kernel not loaded");
     let x: Vec<f32> = (0..cols).map(|i| ((i % 37) as f32 - 18.) / 23.).collect();
     head.stream.memcpy_htod(&x, &mut head.input).unwrap();
-    let mut bits = [Vec::new(), Vec::new(), Vec::new()];
+    let mut bits = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (k, slot) in bits.iter_mut().enumerate() {
         head.launch_which(k as u8).unwrap();
         head.stream.synchronize().unwrap();
@@ -753,6 +860,8 @@ fn q8_rows_bit_exact_at_head_shape() {
     }
     assert_eq!(bits[1], bits[0], "byte kernel vs generic drifted");
     assert_eq!(bits[2], bits[0], "row-staged kernel vs generic drifted");
+    assert_eq!(bits[3], bits[0], "warp-per-row kernel vs generic drifted");
+    assert_eq!(bits[4], bits[0], "staged warp kernel vs generic drifted");
 }
 
 /// The row-staged kernel's arithmetic replayed on the host: 256 lanes each
@@ -878,7 +987,10 @@ fn head_shape_bandwidth() {
         std::env::var("SPILE_NVRTC_OPTS").unwrap_or_default(),
         std::env::var("SPILE_NVRTC_ARCH").unwrap_or_default()
     );
-    for (k, name) in ["generic", "q8_byte", "q8_rows"].into_iter().enumerate() {
+    for (k, name) in ["generic", "q8_byte", "q8_rows", "q8_warp", "q8_warp_staged"]
+        .into_iter()
+        .enumerate()
+    {
         let k = k as u8;
         for _ in 0..3 {
             head.launch_which(k).unwrap();

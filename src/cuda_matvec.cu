@@ -177,6 +177,136 @@ extern "C" __global__ void spile_matvec_q8_rows(const unsigned char* __restrict_
     }
 }
 
+// ---------------------------------------------------------------------------
+// Warp-per-row Q8_0 path (wave 55).
+//
+// Same arithmetic as spile_matvec_q8_rows, different thread layout: the 256
+// element partials of one row are tid = 32v + lane (v = 0..7) and
+// j = tid + 256k accumulated in ascending k, reduced by the same 8-warp lane
+// tree. Here ONE warp owns a row and keeps all 8 warp-partials in registers,
+// so the cross-warp step is ((w0+w4)+(w2+w6)) + ((w1+w5)+(w3+w7)) - exactly
+// the 8-value lane tree of the block kernel - and no __syncthreads on the hot
+// path. Element (v,k) lives in Q8_0 block b = 8k+v at byte 2+lane, so a warp
+// reads one 32-byte quant run per step; the scale and the quant byte are
+// extracted from an aligned 32-bit word instead of two byte loads, which is
+// what the 43 GB/s version was spending its memory pipeline on.
+//
+// Bit-exactness: the per-accumulator operation (`sum += sc * (float)q * xa`)
+// and the per-accumulator iteration order are the block kernel's, and the
+// reduction tree is the block kernel's. Only loads and lane placement change.
+#define SPILE_Q8_WARPS 8
+
+__device__ __forceinline__ float spile_q8_warp_sum(float* acc, int lane) {
+    #pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        float s = acc[v];
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        // Broadcast so every lane holds the same warp partial; lane 0 writes.
+        acc[v] = __shfl_sync(0xffffffffu, s, 0);
+    }
+    // The block kernel's 8-warp lane tree, closed form.
+    return ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]));
+}
+
+// Global-only variant: no shared memory, no barriers at all.
+extern "C" __global__ void spile_matvec_q8_warp(const unsigned char* __restrict__ w,
+                                               const float* __restrict__ x,
+                                               float* __restrict__ y, int cols,
+                                               long long row_bytes, int rows) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int nk = cols >> 8;
+    const int boff = 2 + lane;                      // byte inside a 34-byte block
+    for (int row = blockIdx.x * SPILE_Q8_WARPS + wid; row < rows;
+         row += gridDim.x * SPILE_Q8_WARPS) {
+        const unsigned int* __restrict__ rp =
+            (const unsigned int*)(w + (long long)row * row_bytes);
+        float acc[8];
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) acc[v] = 0.0f;
+        #pragma unroll 1
+        for (int k = 0; k < nk; ++k) {
+            const int kb = k << 8;
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int soff = ((k << 3) + v) * 34;
+                const int off = soff + boff;
+                unsigned int qw = __ldg(rp + (off >> 2));
+                int q = (int)(signed char)((qw >> ((off & 3) << 3)) & 0xffu);
+                unsigned int sw = __ldg(rp + (soff >> 2));
+                float sc = spile_h2f((unsigned short)((sw >> ((soff & 3) << 3)) & 0xffffu));
+                float xa = __ldg(x + (((v << 5) + lane) + kb));
+                acc[v] += sc * (float)q * xa;
+            }
+        }
+        float s = spile_q8_warp_sum(acc, lane);
+        if (lane == 0) y[row] = s;
+    }
+}
+
+// Staged variant: the block stages x once (8 KiB) and each warp stages its own
+// row with 16-byte loads before its compute, so every byte of the row leaves
+// DRAM exactly once and the compute reads shared memory. Only __syncwarp
+// separates the copy from the use (the copy is warp-local).
+extern "C" __global__ void spile_matvec_q8_warp_staged(const unsigned char* __restrict__ w,
+                                                       const float* __restrict__ x,
+                                                       float* __restrict__ y, int cols,
+                                                       long long row_bytes, int rows) {
+    extern __shared__ __align__(16) unsigned char sbuf[];
+    float* sx = (float*)sbuf;                        // cols floats
+    unsigned char* rows_buf = sbuf + (cols << 2);     // SPILE_Q8_WARPS rows
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nk = cols >> 8;
+    const int boff = 2 + lane;
+    for (int i = tid; i < (cols >> 2); i += blockDim.x) {
+        ((float4*)sx)[i] = ((const float4*)x)[i];
+    }
+    const int per_row = (int)(row_bytes >> 4);
+    __syncthreads();
+    const int groups = rows_buf ? per_row : 0;
+    for (int row = blockIdx.x * SPILE_Q8_WARPS + wid; row < rows;
+         row += gridDim.x * SPILE_Q8_WARPS) {
+        unsigned char* mine = rows_buf + (long long)wid * row_bytes;
+        const uint4* __restrict__ src = (const uint4*)(w + (long long)row * row_bytes);
+        uint4* __restrict__ dst = (uint4*)mine;
+        for (int i = lane; i < groups; i += 32) dst[i] = __ldg(src + i);
+        __syncwarp();
+        const unsigned int* __restrict__ rp = (const unsigned int*)mine;
+        float acc[8];
+        #pragma unroll
+        for (int v = 0; v < 8; ++v) acc[v] = 0.0f;
+        #pragma unroll 1
+        for (int k = 0; k < nk; ++k) {
+            const int kb = k << 8;
+            // One scale decode per block for the whole warp: lane v reads and
+            // converts block (8k+v)'s scale, then the accumulation broadcasts
+            // it. The 34-byte stride makes the 16-bit scale word-aligned but
+            // never 4-byte aligned, so it is cut out of a 32-bit word exactly
+            // as before - same halves in, same spile_h2f, same floats out.
+            float scK = 0.0f;
+            if (lane < 8) {
+                const int sb = ((k << 3) + lane) * 34;
+                unsigned int sw = rp[sb >> 2];
+                scK = spile_h2f((unsigned short)((sw >> ((sb & 3) << 3)) & 0xffffu));
+            }
+            #pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int off = ((k << 3) + v) * 34 + boff;
+                unsigned int qw = rp[off >> 2];
+                int q = (int)(signed char)((qw >> ((off & 3) << 3)) & 0xffu);
+                float sc = __shfl_sync(0xffffffffu, scK, v);
+                float xa = sx[(v << 5) + lane + kb];
+                acc[v] += sc * (float)q * xa;
+            }
+        }
+        float s = spile_q8_warp_sum(acc, lane);
+        if (lane == 0) y[row] = s;
+        __syncwarp();                                 // staging reuse barrier
+    }
+}
+
 extern "C" __global__ void spile_matvec_q8(const unsigned char* __restrict__ w,
                                           const float* __restrict__ x,
                                           float* __restrict__ y, int cols,
@@ -210,3 +340,4 @@ extern "C" __global__ void spile_matvec_q8(const unsigned char* __restrict__ w,
         __syncthreads();
     }
 }
+
