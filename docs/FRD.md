@@ -238,6 +238,12 @@ Host for every number below: MSI `lakshaya-gpt`, RTX 3050 Laptop (4096 MiB), `RA
   full 30 min is **UNVERIFIED** — 2 samples is a floor, not a trend. **ON3 stays open**; the box
   needs exclusive use for the re-run (`bash soak20.sh 1800` on the host).
 
+### 2026-12-21 — wave 58: prefill prefetch (`SPILE_PF_AHEAD`) + GROUP_ROWS sweep are noise on the 3050; no source change
+
+- **Software prefetch of the next weight row in `dot_rows_multi_k`**: env-gated `SPILE_PF_AHEAD` rows ahead, `_mm_prefetch` T0 over the whole next row (64 B stride). Measured via `grouped_stream_bench` on the 3050 (real expert-set shapes: IQ3 gate 131072×2048 = 103 MB, IQ4 down 524288×512 = 143 MB, 8 members × 256 experts, 3 reps, t10): PF 0 → gate 104.6 / down 137.9 GMAC/s; PF 1 → 106.5 / 138.9; PF 2 → 105.4 / 136.6; PF 4 → 103.4 / 139.9. All within ±2–3 % run noise → **no prefetch win**; reverted (tree clean at `c62c525`).
+- **GROUP_ROWS sweep at t10**: 8 → 101.7 / 135.5; 16 → 94.5 / 127.9; 32 → 102.1 / 136.1; 64 → 104.7 / 137.5; 128 → 104.2 / 133.8 GMAC/s (gate / down). 32 stays; no lever in job-shape.
+- Takeaway: the routed kernel is not latency/prefetch-bound in the streaming shape — at t10 it already runs 104–138 GMAC/s on the expert-set; decode MoE (`forward_rows` single-token dots) is now the next lever (~33–38 ms/token at ~13–15 GB/s effective weight traffic). Subagent quota still out until 12-22 16:00 UTC.
+
 ### 2026-12-21 — wave 57: wide-row staged-warp head kernel for hc down (260×8192) measured **slower** → reverted; subagent quota hit (token-plan 429, resets 12-22 16:00 UTC); tree back at `8add683`
 
 - **cuda.rs wide-row staged warp — negative**: generalized the wave-55 warp kernel to pick the max warps (1..=8) that fit 48 KiB dynamic shared (`cols*4 + warps*row_bytes`), so the hc `down_inject` shape 260×8192 (1 warp = 41.5 KiB) and any other 256-multiple width could use it; kernel now derives warps from `blockDim.x >> 5`; new ignored test `q8_staged_warp_wide_rows_bit_exact` (260×8192, staged_warps==1, bit-identical to generic — 10/10 cuda ignored tests pass). **Measured on 3050** warm decode old w56 vs new w57 (3 interleaved rounds): 13.42/13.48/12.17 → 11.91/11.91/12.12 tok/s; **hc mixes 8.0/8.6 → 12.8/12.9 ms/tok** — one warp per block for the wide q8 row loses occupancy vs the old 8-rows/block `q8_rows` kernel. Reverted to `8add683`; ids unchanged throughout.
